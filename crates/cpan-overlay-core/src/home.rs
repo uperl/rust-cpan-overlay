@@ -21,7 +21,8 @@ pub fn render(manifest: &Manifest) -> String {
     html.push_str(
         "<style>body{font-family:system-ui,sans-serif;max-width:50rem;margin:2rem auto;padding:0 1rem;line-height:1.5}\
          code,pre{background:#f3f3f3;padding:.1rem .3rem}pre{padding:.6rem;overflow-x:auto}\
-         @media (prefers-color-scheme:dark){body{background:#111;color:#ddd}code,pre{background:#222}}</style>",
+         @media (prefers-color-scheme:dark){body{background:#111;color:#ddd}code,pre{background:#222}\
+         a:link{color:#8ab4f8}a:visited{color:#c58af9}}</style>",
     );
     html.push_str("</head><body>");
     html.push_str(&format!("<h1>{}</h1>", esc(title)));
