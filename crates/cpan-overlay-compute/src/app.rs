@@ -64,6 +64,7 @@ pub fn handle(req: Request) -> Response {
         Route::Index { compressed } => serve_index(&config, &req, compressed),
         Route::Checksums => text(StatusCode::OK, &checksums::render(&config.manifest)),
         Route::Artifact(d) => serve_artifact(&config.manifest, d, &req),
+        Route::Sha256(d) => text(StatusCode::OK, &d.sha256_line()),
         Route::Upstream(p) => serve_upstream(&config.manifest, p, &req),
         Route::NotFound => text(StatusCode::NOT_FOUND, "not found\n"),
         Route::MethodNotAllowed => text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n")

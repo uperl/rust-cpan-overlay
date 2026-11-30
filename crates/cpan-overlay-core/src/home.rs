@@ -3,6 +3,8 @@
 
 use crate::manifest::{Kind, Manifest};
 
+const REPO_URL: &str = "https://github.com/uperl/rust-cpan-overlay";
+
 pub fn render(manifest: &Manifest) -> String {
     let title = manifest.site.title.as_deref().unwrap_or("CPAN Overlay");
     let url = manifest
@@ -49,11 +51,17 @@ pub fn render(manifest: &Manifest) -> String {
         }
         html.push_str(&format!("<h2>{heading}</h2><ul>"));
         for d in dists {
+            // The name stays plain text; it will link to a details page.
+            let href = format!("/authors/id/{}", d.path);
             html.push_str(&format!(
-                "<li><a href=\"/authors/id/{}\">{} {}</a>",
-                esc(&d.path),
+                "<li>{} {} &mdash; <a href=\"{}\">{}</a> \
+                 (<a href=\"{}.sha256\" title=\"{}\">SHA-256</a>)",
                 esc(&d.name),
-                esc(&d.version)
+                esc(&d.version),
+                esc(&href),
+                esc(d.file_name()),
+                esc(&href),
+                esc(&d.sha256)
             ));
             if let Some(base) = &d.upstream {
                 html.push_str(&format!(" (replaces upstream {})", esc(&base.version)));
@@ -70,7 +78,8 @@ pub fn render(manifest: &Manifest) -> String {
         html.push_str("</ul>");
     }
     html.push_str(&format!(
-        "<p><small>CPAN Overlay {}</small></p></body></html>\n",
+        "<footer><p><small>Powered by <a href=\"{REPO_URL}\">CPAN Overlay</a> {}</small></p></footer>\
+         </body></html>\n",
         crate::VERSION
     ));
     html
@@ -106,5 +115,10 @@ mod tests {
         assert!(html.contains("&lt;script&gt;"));
         assert!(html.contains("cpanm --from https://cpan.example.com Some::Module"));
         assert!(html.contains("Fix Perl 5.42 compatibility"));
+        assert!(html.contains(
+            "<a href=\"/authors/id/L/LO/LOCAL/Personal-Tools-0.01.tar.gz\">Personal-Tools-0.01.tar.gz</a>"
+        ));
+        assert!(html.contains("href=\"/authors/id/L/LO/LOCAL/Personal-Tools-0.01.tar.gz.sha256\""));
+        assert!(html.contains("href=\"https://github.com/uperl/rust-cpan-overlay\""));
     }
 }

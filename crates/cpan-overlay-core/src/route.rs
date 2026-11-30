@@ -14,6 +14,8 @@ pub enum Route<'a> {
     Checksums,
     /// A custom artifact in the overlay namespace.
     Artifact(&'a Distribution),
+    /// `<artifact>.sha256`: the artifact's checksum in `sha256sum -c` format.
+    Sha256(&'a Distribution),
     /// Delegate to the upstream mirror unchanged (path keeps its leading `/`).
     Upstream(&'a str),
     /// Reserved local path with nothing at it (never delegated upstream).
@@ -47,10 +49,16 @@ pub fn route<'a>(manifest: &'a Manifest, method: &str, path: &'a str) -> Route<'
             return Route::Checksums;
         }
         let rel = &path["/authors/id/".len()..];
-        return match manifest.distribution_by_path(rel) {
-            Some(d) => Route::Artifact(d),
-            None => Route::NotFound,
-        };
+        if let Some(d) = manifest.distribution_by_path(rel) {
+            return Route::Artifact(d);
+        }
+        if let Some(d) = rel
+            .strip_suffix(".sha256")
+            .and_then(|r| manifest.distribution_by_path(r))
+        {
+            return Route::Sha256(d);
+        }
+        return Route::NotFound;
     }
     if path.trim_end_matches('/') == ns_prefix.trim_end_matches('/') {
         return Route::NotFound;
@@ -110,6 +118,14 @@ mod tests {
             route(&m, "GET", "/authors/id/L/LO/LOCAL/Personal-Tools-0.01.tar.gz"),
             Route::Artifact(d) if d.name == "Personal-Tools"
         ));
+        assert!(matches!(
+            route(&m, "GET", "/authors/id/L/LO/LOCAL/Personal-Tools-0.01.tar.gz.sha256"),
+            Route::Sha256(d) if d.name == "Personal-Tools"
+        ));
+        assert_eq!(
+            route(&m, "GET", "/authors/id/L/LO/LOCAL/Nope-1.0.tar.gz.sha256"),
+            Route::NotFound
+        );
         assert_eq!(
             route(&m, "GET", "/authors/id/L/LO/LOCAL/Nope-1.0.tar.gz"),
             Route::NotFound
