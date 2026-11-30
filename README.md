@@ -51,6 +51,44 @@ generation can be reselected to roll back.
 Logical backend names in the manifest are Fastly backend names (HTTP) or
 KV store names (`kv` backends name their store explicitly).
 
+### HTTP backends: delivery and redirects
+
+Two independent settings control an HTTP backend:
+
+* `delivery` decides what clients get: `"proxy"` (the default) streams the
+  bytes through the overlay; `"redirect"` answers with a 302 to the origin URL
+  and the client follows it.
+* `redirects` decides whether the overlay itself follows redirects when it
+  fetches from the backend (proxied artifacts and the upstream index).
+  Without it, an origin redirect is a 502.
+
+```json
+"github": {
+  "type": "http",
+  "base_url": "https://github.com",
+  "delivery": "proxy",
+  "redirects": {
+    "max_hops": 5,
+    "allow": [{"host": "release-assets.githubusercontent.com"}]
+  }
+}
+```
+
+Redirects to the backend's own origin (same scheme, host and port) are
+always allowed under a policy. Any other destination must be HTTPS on the
+default port, with a host listed exactly in `allow`. HTTPS never downgrades to
+HTTP, URLs with credentials are rejected, `max_hops` is at most 10, and
+revisiting a URL counts as a loop. Every hop gets the same method (GET or HEAD)
+and the client's range and conditional headers, but never `Authorization` or
+`Cookie`. Only hops to the origin are eligible for origin credentials.
+
+An allowed host uses a Fastly dynamic backend (TLS to `host:443`, with SNI,
+`Host` and certificate checks for that host) unless the entry names a static
+backend: `{"host": "…", "backend": "assets"}`. Name a static backend when the
+service doesn't have dynamic backends enabled.
+
+### KV Store backends
+
 KV Store backends are **best effort, patches welcome**. They are implemented
 and tested under Viceroy, but can't be tested on Fastly itself (KV Stores need a
 paid account). For hosted deployments, prefer an HTTP backend, such as GitHub

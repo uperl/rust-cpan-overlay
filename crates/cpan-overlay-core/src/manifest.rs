@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::redirect::RedirectPolicy;
 use crate::{Error, distname};
 
 /// The only manifest schema version this build understands.
@@ -84,8 +85,14 @@ fn default_refresh_seconds() -> u32 {
 pub enum Backend {
     Http {
         base_url: String,
+        /// How clients get artifact bytes: proxied, or a 302 to the origin.
         #[serde(default)]
         delivery: Delivery,
+        /// Server-side redirect following when this backend is fetched
+        /// (proxy delivery, upstream index). Absent: redirects are errors.
+        /// Independent of `delivery`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        redirects: Option<RedirectPolicy>,
     },
     Kv {
         store: String,
@@ -265,11 +272,30 @@ impl Manifest {
                 p.push(format!("backend name {name:?} is invalid"));
             }
             match backend {
-                Backend::Http { base_url, .. } => {
-                    if !valid_http_url(base_url) {
+                Backend::Http {
+                    base_url,
+                    redirects,
+                    ..
+                } => {
+                    if !valid_http_url(base_url) || url::Url::parse(base_url).is_err() {
                         p.push(format!(
                             "backend {name}: base_url {base_url:?} must be an http(s) URL without query or fragment"
                         ));
+                    }
+                    if let Some(policy) = redirects {
+                        for problem in policy.problems() {
+                            p.push(format!("backend {name}: redirects: {problem}"));
+                        }
+                        for a in &policy.allow {
+                            if let Some(b) = &a.backend
+                                && !valid_identifier(b)
+                            {
+                                p.push(format!(
+                                    "backend {name}: redirects: backend name {b:?} for {} is invalid",
+                                    a.host
+                                ));
+                            }
+                        }
                     }
                 }
                 Backend::Kv { store } => {
@@ -573,6 +599,43 @@ mod tests {
         for needle in ["namespace", "upstream backend", "safe object", "sha256"] {
             assert!(all.contains(needle), "missing {needle:?} in:\n{all}");
         }
+    }
+
+    #[test]
+    fn redirect_policy() {
+        let mut v: serde_json::Value = serde_json::from_str(sample()).unwrap();
+        v["backends"]["cpan"]["redirects"] = serde_json::json!({
+            "allow": [{"host": "release-assets.githubusercontent.com"},
+                      {"host": "objects.example.net", "backend": "objects"}]
+        });
+        let m = Manifest::from_json(&v.to_string()).unwrap();
+        let Some(Backend::Http {
+            redirects: Some(policy),
+            ..
+        }) = m.backends.get("cpan")
+        else {
+            panic!("no policy");
+        };
+        assert_eq!(policy.max_hops, 5);
+        assert_eq!(policy.allow[1].backend.as_deref(), Some("objects"));
+
+        v["backends"]["cpan"]["redirects"] = serde_json::json!({
+            "max_hops": 50,
+            "allow": [{"host": "https://evil.example"}, {"host": "a.example", "backend": "no good"}]
+        });
+        let err = Manifest::from_json(&v.to_string()).unwrap_err().to_string();
+        assert!(err.contains("backend cpan: redirects: max_hops"), "{err}");
+        assert!(
+            err.contains("\"https://evil.example\" must be a lowercase DNS name"),
+            "{err}"
+        );
+        assert!(
+            err.contains("backend name \"no good\" for a.example is invalid"),
+            "{err}"
+        );
+
+        v["backends"]["cpan"]["redirects"] = serde_json::json!({"follow": true});
+        assert!(Manifest::from_json(&v.to_string()).is_err());
     }
 
     #[test]

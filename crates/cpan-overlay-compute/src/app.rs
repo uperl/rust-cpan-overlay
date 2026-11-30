@@ -5,7 +5,9 @@ use std::io::{Read, Write};
 use std::time::Duration;
 
 use cpan_overlay_core::manifest::{Backend, Delivery, Distribution, Manifest};
+use cpan_overlay_core::redirect::{self, FollowError, Followed, Hop, Reply, Target, Url};
 use cpan_overlay_core::{Route, checksums, home, index, sha256_hex};
+use fastly::backend::{Backend as FastlyBackend, BackendCreationError};
 use fastly::cache::{core as cache_core, simple as cache};
 use fastly::http::{Method, StatusCode, header};
 use fastly::{Body, ConfigStore, KVStore, Request, Response};
@@ -215,16 +217,19 @@ fn serve_index(config: &Config, req: &Request, compressed: bool) -> Response {
 }
 
 fn build_index(manifest: &Manifest) -> Result<Vec<u8>, fastly::Error> {
-    let (backend, base_url) = http_backend(manifest, &manifest.upstream.backend)
+    let name = &manifest.upstream.backend;
+    let (_, base_url) = http_backend(manifest, name)
         .ok_or_else(|| fastly::Error::msg("upstream backend is not http"))?;
     let url = format!("{base_url}/modules/02packages.details.txt.gz");
-    let resp = Request::get(&url).send(backend)?;
-    if resp.get_status() != StatusCode::OK {
+    let resp = fetch(manifest, name, &Method::GET, &url, None)
+        .map_err(|e| fastly::Error::msg(format!("upstream index: {e}")))?;
+    if resp.status != 200 {
         return Err(fastly::Error::msg(format!(
-            "upstream index {url} returned {}",
-            resp.get_status()
+            "upstream index {} returned {}",
+            resp.url, resp.status
         )));
     }
+    let resp = resp.response;
     // Keep peak memory down: drop each stage's input as soon as possible.
     let text = {
         let gz = resp.into_body_bytes();
@@ -268,11 +273,13 @@ fn http_backend<'a>(manifest: &'a Manifest, name: &'a str) -> Option<(&'a str, &
 
 fn serve_artifact(manifest: &Manifest, d: &Distribution, req: &Request) -> Response {
     match manifest.backends.get(&d.backend) {
-        Some(Backend::Http { base_url, delivery }) => {
+        Some(Backend::Http {
+            base_url, delivery, ..
+        }) => {
             let url = format!("{}/{}", base_url.trim_end_matches('/'), d.object);
             match delivery {
                 Delivery::Redirect => redirect(&url),
-                Delivery::Proxy => proxy(&d.backend, &url, req, true),
+                Delivery::Proxy => proxy(manifest, &d.backend, &url, req, true),
             }
         }
         Some(Backend::Kv { store }) => serve_kv(store, d),
@@ -319,7 +326,10 @@ fn serve_kv(store: &str, d: &Distribution) -> Response {
 
 fn serve_upstream(manifest: &Manifest, path: &str, req: &Request) -> Response {
     let name = &manifest.upstream.backend;
-    let Some(Backend::Http { base_url, delivery }) = manifest.backends.get(name) else {
+    let Some(Backend::Http {
+        base_url, delivery, ..
+    }) = manifest.backends.get(name)
+    else {
         return text(
             StatusCode::INTERNAL_SERVER_ERROR,
             "upstream misconfigured\n",
@@ -332,44 +342,46 @@ fn serve_upstream(manifest: &Manifest, path: &str, req: &Request) -> Response {
     }
     match delivery {
         Delivery::Redirect => redirect(&url),
-        Delivery::Proxy => proxy(name, &url, req, false),
+        Delivery::Proxy => proxy(manifest, name, &url, req, false),
     }
 }
 
 /// Fetch `url` from `backend` and stream it back. For overlay artifacts
 /// (`custom`), any failure is a 502: an indexed custom artifact that cannot
 /// be fetched is a fault, not a "not found".
-fn proxy(backend: &str, url: &str, req: &Request, custom: bool) -> Response {
-    let mut out = Request::new(req.get_method().clone(), url);
-    for name in FORWARD_REQUEST_HEADERS {
-        if let Some(v) = req.get_header(*name) {
-            out.set_header(*name, v.clone());
-        }
-    }
-    let resp = match out.send(backend) {
-        Ok(r) => r,
+fn proxy(manifest: &Manifest, backend: &str, url: &str, req: &Request, custom: bool) -> Response {
+    let fetched = match fetch(manifest, backend, req.get_method(), url, Some(req)) {
+        Ok(f) => f,
         Err(e) => {
-            eprintln!("backend {backend} request for {url} failed: {e}");
-            return text(StatusCode::BAD_GATEWAY, "upstream request failed\n");
+            eprintln!("backend {backend}: {e}");
+            let msg = match e {
+                FollowError::Transport { .. } => "upstream request failed\n",
+                _ if custom => "configured artifact is unavailable\n",
+                _ => "upstream redirected unexpectedly\n",
+            };
+            return text(StatusCode::BAD_GATEWAY, msg);
         }
     };
-    let status = resp.get_status();
+    let status = StatusCode::from_u16(fetched.status).unwrap_or(StatusCode::BAD_GATEWAY);
     let ok = status.is_success() || status == StatusCode::NOT_MODIFIED;
     if custom && !ok {
-        eprintln!("backend {backend} returned {status} for custom artifact {url}");
+        eprintln!(
+            "backend {backend} returned {status} for custom artifact {}",
+            fetched.url
+        );
         return text(
             StatusCode::BAD_GATEWAY,
             "configured artifact is unavailable\n",
         );
     }
-    if status.is_redirection() && status != StatusCode::NOT_MODIFIED {
-        // Do not hand clients an origin redirect we have not vetted.
-        eprintln!("backend {backend} redirected {url}; not followed");
-        return text(
-            StatusCode::BAD_GATEWAY,
-            "upstream redirected unexpectedly\n",
+    if fetched.redirects > 0 {
+        eprintln!(
+            "backend {backend}: {url} served from {} after {} redirect(s)",
+            fetched.url.host_str().unwrap_or("?"),
+            fetched.redirects
         );
     }
+    let resp = fetched.response;
     let mut client = Response::from_status(status);
     for name in FORWARD_RESPONSE_HEADERS {
         if let Some(v) = resp.get_header(*name) {
@@ -378,6 +390,80 @@ fn proxy(backend: &str, url: &str, req: &Request, custom: bool) -> Response {
     }
     client.set_body(resp.into_body());
     client
+}
+
+/// Request `url` from the HTTP backend `name`, following redirects only as
+/// that backend's `redirects` policy allows. Every hop gets the same method
+/// and the same client-safe headers (range and conditionals included, never
+/// `Authorization` or `Cookie`). The final response is returned whatever its
+/// status; redirect responses that are not followed are errors.
+fn fetch(
+    manifest: &Manifest,
+    name: &str,
+    method: &Method,
+    url: &str,
+    client: Option<&Request>,
+) -> Result<Followed<Response>, FollowError<fastly::Error>> {
+    let (base_url, policy) = match manifest.backends.get(name) {
+        Some(Backend::Http {
+            base_url,
+            redirects,
+            ..
+        }) => (base_url.as_str(), redirects.as_ref()),
+        _ => ("", None),
+    };
+    let (Ok(base), Ok(start)) = (Url::parse(base_url), Url::parse(url)) else {
+        return Err(FollowError::Transport {
+            url: url.to_string(),
+            error: fastly::Error::msg(format!("backend {name} cannot fetch {url:?}")),
+        });
+    };
+    redirect::follow(&base, policy, start, |hop: &Hop| {
+        let mut out = Request::new(method.clone(), hop.url.as_str());
+        if let Some(client) = client {
+            for h in FORWARD_REQUEST_HEADERS {
+                if let Some(v) = client.get_header(*h) {
+                    out.set_header(*h, v.clone());
+                }
+            }
+        }
+        // Origin-specific credentials, when backends gain them, may only be
+        // attached when hop.is_origin().
+        let resp = match &hop.target {
+            Target::Origin => out.send(name)?,
+            Target::Static { backend, .. } => out.send(*backend)?,
+            Target::Dynamic { host } => out.send(dynamic_backend(host)?)?,
+        };
+        Ok(Reply {
+            status: resp.get_status().as_u16(),
+            location: resp.get_header_str(header::LOCATION).map(str::to_string),
+            response: resp,
+        })
+    })
+}
+
+/// A TLS backend for an allow-listed redirect host: port 443, SNI, `Host`
+/// and certificate verification all for `host`. Needs dynamic backends to be
+/// enabled for the service; otherwise name a static backend in the allow
+/// list entry.
+fn dynamic_backend(host: &str) -> Result<FastlyBackend, fastly::Error> {
+    let name = format!("redirect-{host}");
+    match FastlyBackend::builder(&name, format!("{host}:443"))
+        .override_host(host)
+        .enable_ssl()
+        .sni_hostname(host)
+        .check_certificate(host)
+        .connect_timeout(Duration::from_secs(5))
+        .first_byte_timeout(Duration::from_secs(30))
+        .finish()
+    {
+        Ok(b) => Ok(b),
+        Err(BackendCreationError::NameInUse) => Ok(FastlyBackend::from_name(&name)?),
+        Err(BackendCreationError::Disallowed) => Err(fastly::Error::msg(format!(
+            "dynamic backends are not enabled for this service; add a static backend for {host} and name it in the redirect allow list"
+        ))),
+        Err(e) => Err(fastly::Error::msg(format!("backend for {host}: {e}"))),
+    }
 }
 
 fn redirect(url: &str) -> Response {
