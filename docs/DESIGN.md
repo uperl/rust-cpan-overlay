@@ -109,7 +109,7 @@ Investigate other index files (`03modlist.data.gz`, author metadata, RECENT file
 
 ## 5. Index construction and override semantics
 
-Fetch the upstream `02packages.details.txt.gz`, decompress with bounded resources, parse the header and package rows, and merge the active overlay manifest. A row associates a package name, version (possibly `undef`), and distribution path. Preserve valid upstream semantics, including unusual versions, rather than interpreting Perl versions as SemVer.
+Fetch the upstream `02packages.details.txt.gz`, decompress with bounded resources, parse the header and package rows, and merge the active overlay manifest. A row associates a package name, version (possibly `undef`), and distribution path. Preserve valid upstream semantics, including unusual versions, rather than interpreting Perl versions as SemVer. Treat an upstream index as incomplete, and reject it before merging, unless it has a header/body boundary, exactly one well-formed `Line-Count` equal to the number of package rows, and a final newline. Truncated input, whether plain or a cut gzip stream, therefore never reaches the cache. The previous last-known-good merged index is served instead, or a 503 when there is none.
 
 1. Obtain a validated configuration snapshot and upstream index snapshot.
 2. Determine active distribution entries and their exact package claims.

@@ -39,6 +39,25 @@ pub fn decode_index(data: &[u8], max_bytes: u64) -> Result<String, Error> {
     Ok(text)
 }
 
+/// The single, well-formed `Line-Count` header value.
+fn declared_line_count(header: &[(&str, String)]) -> Result<usize, Error> {
+    let mut values = header
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("Line-Count"))
+        .map(|(_, v)| v.as_str());
+    let v = values
+        .next()
+        .ok_or_else(|| Error::Index("missing Line-Count header".into()))?;
+    if values.next().is_some() {
+        return Err(Error::Index("more than one Line-Count header".into()));
+    }
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::Index(format!("malformed Line-Count {v:?}")));
+    }
+    v.parse()
+        .map_err(|_| Error::Index(format!("malformed Line-Count {v:?}")))
+}
+
 /// One package row. `version` is the literal field, so `undef` stays `undef`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Row<'a> {
@@ -63,11 +82,23 @@ pub struct Index<'a> {
 }
 
 impl<'a> Index<'a> {
+    /// Parse an upstream index. Rejects anything that may be incomplete: a
+    /// missing header/body boundary, a missing, repeated or malformed
+    /// `Line-Count`, a row count that differs from it, or text that does not
+    /// end with a newline. An index that fails here must never be merged,
+    /// cached or served.
     pub fn parse(text: &'a str) -> Result<Self, Error> {
+        if !text.ends_with('\n') {
+            return Err(Error::Index(
+                "index does not end with a newline (truncated?)".into(),
+            ));
+        }
         let mut lines = text.lines().enumerate();
         let mut header = Vec::new();
+        let mut boundary = false;
         for (n, line) in &mut lines {
             if line.trim().is_empty() {
+                boundary = true;
                 break;
             }
             let (k, v) = line
@@ -75,14 +106,13 @@ impl<'a> Index<'a> {
                 .ok_or_else(|| Error::Index(format!("invalid header line {}: {line:?}", n + 1)))?;
             header.push((k.trim(), v.trim().to_string()));
         }
-        let mut rows = Vec::with_capacity(
-            header
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("Line-Count"))
-                .and_then(|(_, v)| v.parse().ok())
-                .unwrap_or(0usize)
-                .min(1 << 20),
-        );
+        if !boundary {
+            return Err(Error::Index(
+                "no blank line between header and package lines (truncated?)".into(),
+            ));
+        }
+        let declared = declared_line_count(&header)?;
+        let mut rows = Vec::with_capacity(declared.min(1 << 20));
         for (n, line) in lines {
             let mut f = line.split_ascii_whitespace();
             match (f.next(), f.next(), f.next(), f.next()) {
@@ -99,6 +129,12 @@ impl<'a> Index<'a> {
                     )));
                 }
             }
+        }
+        if rows.len() != declared {
+            return Err(Error::Index(format!(
+                "Line-Count declares {declared} package lines but {} were found (truncated or corrupt index)",
+                rows.len()
+            )));
         }
         rows.sort_by(|a, b| package_order(a.package, b.package));
         if let Some(w) = rows.windows(2).find(|w| w[0].package == w[1].package) {
@@ -743,23 +779,91 @@ mod tests {
         );
     }
 
+    /// FIXTURE plus `extra` rows, with Line-Count kept accurate.
+    fn fixture_with(extra: &[&str]) -> String {
+        let n = Index::parse(FIXTURE).unwrap().len() + extra.len();
+        let mut text = FIXTURE.replace("Line-Count:   8\n", &format!("Line-Count:   {n}\n"));
+        for row in extra {
+            text.push_str(row);
+            text.push('\n');
+        }
+        text
+    }
+
+    fn parse_err(text: &str) -> String {
+        Index::parse(text).unwrap_err().to_string()
+    }
+
     #[test]
     fn invalid_upstream() {
-        let dup = format!("{FIXTURE}Foo::Bar 1.0 X/XX/XXX/Foo-Bar-1.0.tar.gz\n");
-        assert!(
-            Index::parse(&dup)
-                .unwrap_err()
-                .to_string()
-                .contains("duplicate package Foo::Bar")
-        );
-        let bad = format!("{FIXTURE}Foo::Baz 1.0\n");
-        assert!(
-            Index::parse(&bad)
-                .unwrap_err()
-                .to_string()
-                .contains("invalid package line")
-        );
+        let dup = fixture_with(&["Foo::Bar 1.0 X/XX/XXX/Foo-Bar-1.0.tar.gz"]);
+        assert!(parse_err(&dup).contains("duplicate package Foo::Bar"));
+        let bad = fixture_with(&["Foo::Baz 1.0"]);
+        assert!(parse_err(&bad).contains("invalid package line"));
         assert!(try_manifest_with(|_| {}).is_ok());
+    }
+
+    #[test]
+    fn line_count_must_match() {
+        assert_eq!(Index::parse(&fixture_with(&[])).unwrap().len(), 8);
+        let extra = fixture_with(&["Zzz 1.0 Z/ZZ/ZZZ/Zzz-1.0.tar.gz"]);
+        assert_eq!(Index::parse(&extra).unwrap().len(), 9);
+
+        // A row too many or too few for the declared count.
+        let more = format!("{FIXTURE}Zzz 1.0 Z/ZZ/ZZZ/Zzz-1.0.tar.gz\n");
+        assert!(parse_err(&more).contains("Line-Count declares 8 package lines but 9"));
+        let fewer = FIXTURE.replace("Line-Count:   8", "Line-Count:   9");
+        assert!(parse_err(&fewer).contains("declares 9 package lines but 8"));
+
+        for (value, want) in [
+            ("", "malformed Line-Count \"\""),
+            ("8x", "malformed Line-Count \"8x\""),
+            ("-8", "malformed Line-Count \"-8\""),
+            ("8 8", "malformed Line-Count \"8 8\""),
+            ("+8", "malformed Line-Count \"+8\""),
+            ("99999999999999999999999", "malformed Line-Count"),
+        ] {
+            let text = FIXTURE.replace("Line-Count:   8", &format!("Line-Count: {value}"));
+            let err = parse_err(&text);
+            assert!(err.contains(want), "{value:?}: {err}");
+        }
+
+        let missing = FIXTURE.replace("Line-Count:   8\n", "");
+        assert!(parse_err(&missing).contains("missing Line-Count header"));
+        let twice = FIXTURE.replace("Line-Count:   8\n", "Line-Count:   8\nline-count: 8\n");
+        assert!(parse_err(&twice).contains("more than one Line-Count header"));
+    }
+
+    #[test]
+    fn header_body_boundary() {
+        let header_end = FIXTURE.find("\n\n").unwrap() + 1;
+        let header_only = &FIXTURE[..header_end];
+        assert!(parse_err(header_only).contains("no blank line between header"));
+        // The boundary itself with no rows: a count mismatch, not "empty".
+        let no_rows = &FIXTURE[..header_end + 1];
+        assert!(parse_err(no_rows).contains("declares 8 package lines but 0"));
+        let empty = "Line-Count: 0\n\n";
+        assert!(Index::parse(empty).unwrap().is_empty());
+    }
+
+    /// Cutting the index anywhere must be detected, whether the cut lands
+    /// between rows, inside a row, inside the header or in the gzip stream.
+    #[test]
+    fn truncated_input_is_rejected() {
+        assert!(parse_err(FIXTURE.trim_end()).contains("does not end with a newline"));
+        for cut in 0..FIXTURE.len() {
+            assert!(
+                Index::parse(&FIXTURE[..cut]).is_err(),
+                "accepted plain index truncated to {cut} bytes"
+            );
+        }
+        let gz = Index::parse(FIXTURE).unwrap().to_gz_bytes().unwrap();
+        for cut in 0..gz.len() {
+            let accepted = decode_index(&gz[..cut], DEFAULT_MAX_INDEX_BYTES)
+                .ok()
+                .is_some_and(|text| Index::parse(&text).is_ok());
+            assert!(!accepted, "accepted gzip index truncated to {cut} bytes");
+        }
     }
 
     #[test]
