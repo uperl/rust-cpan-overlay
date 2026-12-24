@@ -120,6 +120,8 @@ Fetch the upstream `02packages.details.txt.gz`, decompress with bounded resource
 
 A distribution can provide multiple packages. Overriding only its principal package may cause other packages to resolve to the original archive, or introduce mixed versions in a dependency graph. Default to replacing the complete package set of a patched release after comparison with its upstream package set. Explicitly represent removed or intentionally unindexed packages, and fail validation on unexplained omissions. Never remove packages belonging to unrelated upstream distributions merely because of a similar name. New personal distributions that collide with upstream package names must be explicitly marked as overrides rather than silently shadowing them.
 
+A `suppressed` entry removes a whole upstream distribution without a replacement. It names the distribution, not a release path, so later releases stay suppressed until the entry is removed. Matching is exact on the distribution name parsed from the indexed path. Suppressions apply before every other rule: the remaining entries are merged as if upstream did not index those packages, so a different local distribution may claim them without a collision, and lifting the suppression makes that collision an error again. The same distribution cannot be both suppressed and patched or personal. In a chain, a suppression applies to whatever the immediate upstream indexes, including that overlay's own patched release. A suppression that matches nothing is a warning, not an error, because upstream may drop the distribution first. Only the index changes: direct artifact paths still delegate upstream.
+
 ### 5.1 Policies
 
 | Policy | Meaning |
@@ -189,7 +191,7 @@ Configuration is versioned, validated and portable. The following illustrative J
 }
 ```
 
-`removes` lists upstream packages of the replaced distribution that the patched release deliberately drops; any other upstream package not in `provides` fails the merge. Records carry the artifact SHA-256 (required), and optionally MD5, byte size and date (used in `CHECKSUMS`); production records should also carry timestamps, licensing information where known, and upstream digest when available. Example URLs and revisions are fictional placeholders.
+`removes` lists upstream packages of the replaced distribution that the patched release deliberately drops; any other upstream package not in `provides` fails the merge. It drops individual packages of a distribution that is being replaced; to drop a whole distribution with no replacement, use an entry with `kind` `suppressed`, which has only `name`, a required `rationale`, and an optional informational `upstream`. Release records carry the artifact SHA-256 (required), and optionally MD5, byte size and date (used in `CHECKSUMS`); production records should also carry timestamps, licensing information where known, and upstream digest when available. Example URLs and revisions are fictional placeholders.
 
 Fastly Config Store is the authoritative hosted configuration source. Do not assume the entire manifest fits into a single entry. Evaluate current entry, store and propagation limits. Use versioned immutable manifest shards or a manifest object in KV/HTTP referenced by an active Config Store generation pointer if necessary. Distinguish linked Fastly resources from logical backend names; provisioning/linking a new backend may require platform setup even when adding a distribution to an existing backend does not. Never store passwords, tokens or private keys in the public manifest.
 
@@ -259,7 +261,7 @@ Expose a versioned, read-only JSON API. Its data comes from the same effective s
 | Endpoint (GET) | Purpose |
 |---|---|
 | `/api/v1/overlay` | Identity, description, upstream, generation, counts and capabilities |
-| `/api/v1/distributions` | Personal and patched distributions, with active/inactive status |
+| `/api/v1/distributions` | Personal, patched and suppressed distributions, with active/inactive status and the rationale of suppressions |
 | `/api/v1/distributions/{name}` | Detailed metadata, version, artifact path and provenance |
 | `/api/v1/patches` | Patch descriptions and override policy, including inactive overrides |
 | `/api/v1/packages/{package}` | Effective package resolution and origin (local, inherited or upstream) |

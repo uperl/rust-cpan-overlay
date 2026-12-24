@@ -32,7 +32,7 @@ pub struct Manifest {
     pub upstream: Upstream,
     pub backends: BTreeMap<String, Backend>,
     #[serde(default)]
-    pub distributions: Vec<Distribution>,
+    pub distributions: Vec<Entry>,
 }
 
 fn default_namespace() -> String {
@@ -123,6 +123,66 @@ pub enum Policy {
     Force,
     UntilNewer,
     ExactUpstream,
+}
+
+/// One element of `distributions`, told apart by its `kind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum Entry {
+    /// `personal` or `patched`: a release this overlay publishes.
+    Release(Box<Distribution>),
+    /// `suppressed`: an upstream distribution left out of the index.
+    Suppressed(Suppression),
+}
+
+impl Entry {
+    pub fn name(&self) -> &str {
+        match self {
+            Entry::Release(d) => &d.name,
+            Entry::Suppressed(s) => &s.name,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Entry {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let v = serde_json::Value::deserialize(de)?;
+        let name = v["name"].as_str().unwrap_or("(unnamed)").to_string();
+        let entry = match v["kind"].as_str() {
+            Some("suppressed") => serde_json::from_value(v).map(Entry::Suppressed),
+            Some("personal" | "patched") => serde_json::from_value(v).map(Entry::Release),
+            _ => {
+                return Err(D::Error::custom(format!(
+                    "distribution {name}: kind must be \"personal\", \"patched\" or \"suppressed\""
+                )));
+            }
+        };
+        entry.map_err(|e| D::Error::custom(format!("distribution {name}: {e}")))
+    }
+}
+
+/// An upstream distribution whose packages are all left out of the merged
+/// index, whatever release upstream currently indexes. Index policy only:
+/// its archives stay downloadable at their upstream paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Suppression {
+    /// Upstream distribution name, matched exactly (`Foo-Bar`).
+    pub name: String,
+    pub kind: SuppressedKind,
+    /// Why it is suppressed, for humans.
+    pub rationale: String,
+    /// The upstream release current when the suppression was written.
+    /// Informational: it does not limit what is suppressed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<UpstreamBase>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SuppressedKind {
+    Suppressed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,7 +301,23 @@ impl Manifest {
     }
 
     pub fn distribution_by_path(&self, path: &str) -> Option<&Distribution> {
-        self.distributions.iter().find(|d| d.path == path)
+        self.releases().find(|d| d.path == path)
+    }
+
+    /// The personal and patched distributions, in manifest order.
+    pub fn releases(&self) -> impl Iterator<Item = &Distribution> {
+        self.distributions.iter().filter_map(|e| match e {
+            Entry::Release(d) => Some(&**d),
+            Entry::Suppressed(_) => None,
+        })
+    }
+
+    /// The suppressed upstream distributions, in manifest order.
+    pub fn suppressions(&self) -> impl Iterator<Item = &Suppression> {
+        self.distributions.iter().filter_map(|e| match e {
+            Entry::Release(_) => None,
+            Entry::Suppressed(s) => Some(s),
+        })
     }
 
     /// Check every structural rule that does not need the upstream index.
@@ -320,15 +396,37 @@ impl Manifest {
 
         let ns_dir = self.namespace_dir();
         let mut names = BTreeSet::new();
-        let mut paths = BTreeSet::new();
-        for d in &self.distributions {
-            let who = format!("distribution {}", d.name);
-            if !names.insert(d.name.as_str()) {
-                p.push(format!("{who}: duplicate distribution name"));
+        for e in &self.distributions {
+            let who = format!("distribution {}", e.name());
+            if !names.insert(e.name()) {
+                p.push(format!(
+                    "{who}: duplicate distribution name (a distribution is personal, patched or suppressed, and listed once)"
+                ));
             }
-            if !valid_dist_name(&d.name) {
+            if !valid_dist_name(e.name()) {
                 p.push(format!("{who}: invalid distribution name"));
             }
+        }
+
+        for s in self.suppressions() {
+            let who = format!("distribution {}", s.name);
+            if s.rationale.trim().is_empty() {
+                p.push(format!("{who}: suppressed distributions need a rationale"));
+            }
+            if let Some(base) = &s.upstream {
+                check_upstream_path(&who, base, &ns_dir, &mut p);
+                if distname::parse(&base.path).is_none_or(|i| i.name != s.name) {
+                    p.push(format!(
+                        "{who}: upstream path {:?} does not look like a release of {}",
+                        base.path, s.name
+                    ));
+                }
+            }
+        }
+
+        let mut paths = BTreeSet::new();
+        for d in self.releases() {
+            let who = format!("distribution {}", d.name);
             if d.version.is_empty() || d.version.chars().any(char::is_whitespace) {
                 p.push(format!("{who}: invalid version {:?}", d.version));
             }
@@ -440,18 +538,7 @@ impl Manifest {
                         None => p.push(format!(
                             "{who}: patched distributions need an upstream base"
                         )),
-                        Some(base) => {
-                            if !valid_author_path(&base.path) {
-                                p.push(format!(
-                                    "{who}: upstream path {:?} is not a valid author path",
-                                    base.path
-                                ));
-                            } else if base.path.starts_with(&format!("{ns_dir}/")) {
-                                p.push(format!(
-                                    "{who}: upstream path must not be inside the overlay namespace"
-                                ));
-                            }
-                        }
+                        Some(base) => check_upstream_path(&who, base, &ns_dir, &mut p),
                     }
                 }
             }
@@ -462,6 +549,19 @@ impl Manifest {
         } else {
             Err(Error::Manifest(p))
         }
+    }
+}
+
+fn check_upstream_path(who: &str, base: &UpstreamBase, ns_dir: &str, p: &mut Vec<String>) {
+    if !valid_author_path(&base.path) {
+        p.push(format!(
+            "{who}: upstream path {:?} is not a valid author path",
+            base.path
+        ));
+    } else if base.path.starts_with(&format!("{ns_dir}/")) {
+        p.push(format!(
+            "{who}: upstream path must not be inside the overlay namespace"
+        ));
     }
 }
 
@@ -572,8 +672,77 @@ mod tests {
         let m = Manifest::from_json(sample()).unwrap();
         assert_eq!(m.namespace_dir(), "L/LO/LOCAL");
         assert_eq!(m.distributions.len(), 2);
-        assert_eq!(m.distributions[0].effective_policy(), Policy::Force);
-        assert_eq!(m.distributions[1].effective_policy(), Policy::Private);
+        let policies: Vec<_> = m.releases().map(Distribution::effective_policy).collect();
+        assert_eq!(policies, [Policy::Force, Policy::Private]);
+    }
+
+    /// The sample manifest plus one more `distributions` element.
+    fn with_entry(entry: serde_json::Value) -> Result<Manifest, Error> {
+        let mut v: serde_json::Value = serde_json::from_str(sample()).unwrap();
+        v["distributions"].as_array_mut().unwrap().push(entry);
+        Manifest::from_json(&v.to_string())
+    }
+
+    #[test]
+    fn suppressed_needs_only_name_and_rationale() {
+        let m = with_entry(serde_json::json!({
+            "name": "Foo-Barista", "kind": "suppressed", "rationale": "Broken"
+        }))
+        .unwrap();
+        assert_eq!(m.releases().count(), 2);
+        let s: Vec<_> = m.suppressions().collect();
+        assert_eq!(s.len(), 1);
+        assert_eq!(
+            (s[0].name.as_str(), s[0].rationale.as_str()),
+            ("Foo-Barista", "Broken")
+        );
+        let json = serde_json::to_string(&m).unwrap();
+        assert_eq!(Manifest::from_json(&json).unwrap(), m);
+    }
+
+    #[test]
+    fn invalid_suppressions() {
+        use serde_json::json;
+        for (entry, want) in [
+            (
+                json!({"name": "X", "kind": "suppressed"}),
+                "distribution X: missing field `rationale`",
+            ),
+            (
+                json!({"name": "X", "kind": "suppressed", "rationale": " "}),
+                "need a rationale",
+            ),
+            (
+                json!({"name": "X", "kind": "suppressed", "rationale": "r", "sha256": "00"}),
+                "unknown field `sha256`",
+            ),
+            (
+                json!({"name": "X::Y", "kind": "suppressed", "rationale": "r"}),
+                "invalid distribution name",
+            ),
+            (
+                json!({"name": "X", "kind": "hidden", "rationale": "r"}),
+                "kind must be",
+            ),
+            // One distribution cannot be both replaced and suppressed.
+            (
+                json!({"name": "Foo-Bar", "kind": "suppressed", "rationale": "r"}),
+                "Foo-Bar: duplicate distribution name",
+            ),
+            (
+                json!({"name": "X", "kind": "suppressed", "rationale": "r",
+                       "upstream": {"path": "A/AU/AUTHOR/Y-1.0.tar.gz", "version": "1.0"}}),
+                "does not look like a release of X",
+            ),
+            (
+                json!({"name": "X", "kind": "suppressed", "rationale": "r",
+                       "upstream": {"path": "X-1.0.tar.gz", "version": "1.0"}}),
+                "not a valid author path",
+            ),
+        ] {
+            let err = with_entry(entry.clone()).unwrap_err().to_string();
+            assert!(err.contains(want), "{entry}: {err}");
+        }
     }
 
     #[test]

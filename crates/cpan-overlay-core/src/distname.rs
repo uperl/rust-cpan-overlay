@@ -25,7 +25,7 @@ pub fn parse(path: &str) -> Option<DistInfo<'_>> {
     // The version starts after the last '-' that is followed by a digit or
     // by 'v' and a digit.
     let bytes = stem.as_bytes();
-    let split = (0..bytes.len()).rev().find(|&i| {
+    let mut split = (0..bytes.len()).rev().find(|&i| {
         bytes[i] == b'-'
             && match bytes.get(i + 1) {
                 Some(b) if b.is_ascii_digit() => true,
@@ -33,8 +33,23 @@ pub fn parse(path: &str) -> Option<DistInfo<'_>> {
                 _ => false,
             }
     })?;
+    // `Foo-0.6-1` is Foo 0.6-1, not a distribution called `Foo-0.6`.
+    while let Some(i) = stem[..split].rfind('-')
+        && is_dotted_version(&stem[i + 1..split])
+    {
+        split = i;
+    }
     let (name, version) = (&stem[..split], &stem[split + 1..]);
     (!name.is_empty()).then_some(DistInfo { name, version })
+}
+
+/// `1.2`, `v1.2.3`: digits with at least one dot. A bare number is not
+/// enough, because distribution names can end in one.
+fn is_dotted_version(s: &str) -> bool {
+    let s = s.strip_prefix('v').unwrap_or(s);
+    s.contains('.')
+        && s.split('.')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 #[cfg(test)]
@@ -62,6 +77,14 @@ mod tests {
             p("A1z-HTML5-Template-0.22.tar.gz"),
             Some(("A1z-HTML5-Template", "0.22"))
         );
+    }
+
+    #[test]
+    fn version_with_a_numeric_suffix() {
+        assert_eq!(p("Foo-Bar-0.6-1.tar.gz"), Some(("Foo-Bar", "0.6-1")));
+        assert_eq!(p("Foo-v1.2.3-2.tar.gz"), Some(("Foo", "v1.2.3-2")));
+        assert_eq!(p("Foo-89-1.0.tar.gz"), Some(("Foo-89", "1.0")));
+        assert_eq!(p("1.0-2.tar.gz"), Some(("1.0", "2")));
     }
 
     #[test]

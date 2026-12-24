@@ -144,6 +144,19 @@ mod tests {
     }
 
     #[test]
+    fn suppressed_distributions_stay_downloadable() {
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/manifest.json")).unwrap();
+        v["distributions"] = serde_json::json!([
+            {"name": "Foo-Bar", "kind": "suppressed", "rationale": "Broken",
+             "upstream": {"path": "A/AU/AUTHOR/Foo-Bar-1.24.tar.gz", "version": "1.24"}}
+        ]);
+        let m = Manifest::from_json(&v.to_string()).unwrap();
+        let path = "/authors/id/A/AU/AUTHOR/Foo-Bar-1.24.tar.gz";
+        assert_eq!(route(&m, "GET", path), Route::Upstream(path));
+    }
+
+    #[test]
     fn rejects() {
         let m = m();
         assert_eq!(route(&m, "POST", "/"), Route::MethodNotAllowed);
