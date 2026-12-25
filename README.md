@@ -1,8 +1,8 @@
 # CPAN Overlay
 
 A CPAN mirror overlay: it serves the public CPAN index with explicit
-amendments (personal distributions, and patched replacements for upstream
-ones) and delegates everything else upstream. Ordinary CPAN clients work
+amendments (personal distributions, patched replacements for upstream ones,
+and suppressed upstream distributions) and delegates everything else upstream. Ordinary CPAN clients work
 unmodified:
 
 ```sh
@@ -50,6 +50,46 @@ generation can be reselected to roll back.
 
 Logical backend names in the manifest are Fastly backend names (HTTP) or
 KV store names (`kv` backends name their store explicitly).
+
+### Suppressing an upstream distribution
+
+An entry of kind `suppressed` leaves an upstream distribution out of the index
+without replacing it:
+
+```json
+{
+  "name": "Foo-Bar",
+  "kind": "suppressed",
+  "rationale": "Deletes files it does not own; use Foo-Baz",
+  "upstream": {"path": "A/AU/AUTHOR/Foo-Bar-1.24.tar.gz", "version": "1.24"}
+}
+```
+
+* `name` is the upstream distribution name, matched exactly. Every package
+  indexed from any release of it is dropped, including releases published
+  later, until the entry is removed from the manifest.
+* `rationale` is required and shown on the homepage.
+* `upstream` is optional and informational: it records the release that was
+  current, and the homepage links to it. It doesn't limit what is suppressed.
+
+An archive such as `Foo-1.2-3.tar.gz` is normally read as `Foo` 1.2-3, but a
+manifest entry named `Foo-1.2` claims it as release 3 of that distribution.
+
+This is an index policy, not access control: the tarballs can still be
+downloaded from their usual paths, so pinned URLs keep working.
+
+A distribution can be patched or suppressed, not both. Packages of a suppressed
+distribution can be provided by a different personal or patched distribution.
+With an upstream that is itself an overlay, a suppression also covers that
+overlay's own release of the distribution. If the name matches nothing
+upstream, the merge logs a warning. Archives not named `Name-Version.ext`
+(`YARN.tar.gz`) have no recognizable distribution name and can't be suppressed.
+
+To drop only some packages of a distribution you patch, use `removes` in the
+`patched` entry instead.
+
+Builds without this feature reject a manifest containing a `suppressed` entry
+and answer 503, so deploy the new build before activating one.
 
 ### HTTP backends: delivery and redirects
 

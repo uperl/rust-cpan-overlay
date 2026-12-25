@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 
 use serde::Serialize;
 
-use crate::manifest::{Distribution, Kind, Manifest, Policy};
+use crate::manifest::{Distribution, Entry, Kind, Manifest, Policy};
 use crate::{Error, distname, version};
 
 /// Default ceiling for a decompressed upstream index (the real one is
@@ -258,6 +258,8 @@ impl Change {
 pub struct DistributionStatus {
     pub name: String,
     pub active: bool,
+    /// Why the distribution is suppressed; `None` for one that is not.
+    pub suppressed: Option<String>,
     /// Why an override is inactive, when it is.
     pub reason: Option<String>,
     /// Upstream release path(s) currently indexed for this distribution.
@@ -291,22 +293,26 @@ struct UpstreamDist<'a> {
 
 /// Apply `manifest` to `upstream`. Ambiguities and unexplained omissions
 /// fail the whole merge: a partially applied overlay is never produced.
+///
+/// Suppressions come first: the remaining rules treat the packages of a
+/// suppressed distribution as if upstream did not index them, so another
+/// distribution may provide them.
 pub fn merge<'a>(upstream: &Index<'a>, manifest: &'a Manifest) -> Result<Merged<'a>, Error> {
     let mut problems = Vec::new();
 
-    // Upstream package sets of every distribution we patch, by dist name.
-    let patched: BTreeSet<&str> = manifest
-        .distributions
-        .iter()
+    // Upstream package sets of every distribution we patch or suppress, by
+    // dist name. A name is never both: validation rejects duplicates.
+    let overridden: BTreeSet<&str> = manifest
+        .releases()
         .filter(|d| d.kind == Kind::Patched)
         .map(|d| d.name.as_str())
+        .chain(manifest.suppressions().map(|s| s.name.as_str()))
         .collect();
     let mut by_dist: HashMap<&str, UpstreamDist<'a>> = HashMap::new();
-    if !patched.is_empty() {
+    if !overridden.is_empty() {
         for r in &upstream.rows {
-            if let Some(info) = distname::parse(r.path)
-                && let Some(&name) = patched.get(info.name)
-            {
+            // Where a file name is ambiguous, a name in the manifest decides.
+            if let Some(&name) = distname::readings(r.path).find_map(|i| overridden.get(i.name)) {
                 let d = by_dist.entry(name).or_default();
                 d.packages.insert(r.package, *r);
                 d.paths.insert(r.path);
@@ -314,20 +320,49 @@ pub fn merge<'a>(upstream: &Index<'a>, manifest: &'a Manifest) -> Result<Merged<
         }
     }
 
+    let suppressed: BTreeSet<&str> = manifest
+        .suppressions()
+        .filter_map(|s| by_dist.get(s.name.as_str()))
+        .flat_map(|up| up.packages.keys().copied())
+        .collect();
+
     // Decide which distributions are active, and what each one claims.
+    let mut warnings = Vec::new();
     let mut statuses = Vec::new();
     let mut claims: BTreeMap<&'a str, &'a Distribution> = BTreeMap::new();
     let mut removals: BTreeMap<&'a str, &'a Distribution> = BTreeMap::new();
-    for d in &manifest.distributions {
-        let up = by_dist.get(d.name.as_str());
+    for entry in &manifest.distributions {
+        let up = by_dist.get(entry.name());
+        let upstream_paths = up
+            .map(|u| u.paths.iter().map(|p| p.to_string()).collect())
+            .unwrap_or_default();
+        let d = match entry {
+            Entry::Release(d) => &**d,
+            Entry::Suppressed(s) => {
+                if up.is_none() {
+                    warnings.push(format!(
+                        "{}: suppressed, but upstream indexes no distribution of that name",
+                        s.name
+                    ));
+                }
+                statuses.push(DistributionStatus {
+                    name: s.name.clone(),
+                    active: true,
+                    suppressed: Some(s.rationale.clone()),
+                    reason: None,
+                    upstream_paths,
+                    newer_upstream: None,
+                });
+                continue;
+            }
+        };
         let (active, reason, newer) = decide(d, up, &mut problems);
         statuses.push(DistributionStatus {
             name: d.name.clone(),
             active,
+            suppressed: None,
             reason,
-            upstream_paths: up
-                .map(|u| u.paths.iter().map(|p| p.to_string()).collect())
-                .unwrap_or_default(),
+            upstream_paths,
             newer_upstream: newer,
         });
         if !active {
@@ -344,6 +379,7 @@ pub fn merge<'a>(upstream: &Index<'a>, manifest: &'a Manifest) -> Result<Merged<
             let owned_here = up.is_some_and(|u| u.packages.contains_key(pkg.as_str()));
             if let Some(r) = upstream.get(pkg)
                 && !owned_here
+                && !suppressed.contains(pkg.as_str())
             {
                 let owner = distname::parse(r.path).map_or(r.path, |i| i.name);
                 problems.push(match d.kind {
@@ -391,7 +427,6 @@ pub fn merge<'a>(upstream: &Index<'a>, manifest: &'a Manifest) -> Result<Merged<
     // A replacement whose version does not sort above what it replaces is
     // allowed (some patches keep versions on purpose) but clients that
     // already have the upstream version installed will skip it.
-    let mut warnings = Vec::new();
     for (pkg, d) in &claims {
         let (Some(new), Some(old)) = (
             d.provides[*pkg].as_deref(),
@@ -432,7 +467,7 @@ pub fn merge<'a>(upstream: &Index<'a>, manifest: &'a Manifest) -> Result<Merged<
                 path: new.path.to_string(),
             });
             rows.push(new);
-        } else if removals.contains_key(r.package) {
+        } else if removals.contains_key(r.package) || suppressed.contains(r.package) {
             changes.push(Change::Removed {
                 package: r.package.to_string(),
                 from_version: r.version().map(str::to_string),
@@ -512,7 +547,9 @@ fn decide(
     // Compare every currently indexed upstream release against the base.
     let mut newer = Some(false);
     for path in &up.paths {
-        match distname::parse(path).and_then(|i| version::compare(i.version, &base.version)) {
+        match distname::parse_as(path, &d.name)
+            .and_then(|i| version::compare(i.version, &base.version))
+        {
             Some(Ordering::Greater) => {
                 if newer.is_some() {
                     newer = Some(true);
@@ -788,6 +825,142 @@ mod tests {
             text.push('\n');
         }
         text
+    }
+
+    fn suppress(name: &str) -> impl FnOnce(&mut serde_json::Value) {
+        let entry = serde_json::json!({"name": name, "kind": "suppressed", "rationale": "Broken"});
+        move |v| v["distributions"].as_array_mut().unwrap().push(entry)
+    }
+
+    /// Only a suppression of Foo-Bar, which has three packages upstream.
+    fn suppress_foo_bar() -> Manifest {
+        manifest_with(|v| {
+            v["distributions"] = serde_json::json!([]);
+            suppress("Foo-Bar")(v);
+        })
+    }
+
+    #[test]
+    fn suppression_removes_the_whole_distribution_only() {
+        let m = suppress_foo_bar();
+        let up = Index::parse(FIXTURE).unwrap();
+        let merged = merge(&up, &m).unwrap();
+        // Everything else is untouched, including Foo::Barista.
+        let expected: Vec<_> = up
+            .rows
+            .iter()
+            .filter(|r| !r.path.contains("/Foo-Bar-"))
+            .copied()
+            .collect();
+        assert_eq!(expected.len(), up.len() - 3);
+        assert_eq!(merged.index.rows, expected);
+        assert_eq!(merged.index.header("Line-Count"), Some("5"));
+        assert_eq!(merged.changes.len(), 3);
+        assert!(
+            merged
+                .changes
+                .iter()
+                .all(|c| matches!(c, Change::Removed { .. }))
+        );
+        assert_eq!(
+            merged.distributions,
+            [DistributionStatus {
+                name: "Foo-Bar".into(),
+                active: true,
+                suppressed: Some("Broken".into()),
+                reason: None,
+                upstream_paths: vec!["A/AU/AUTHOR/Foo-Bar-1.24.tar.gz".into()],
+                newer_upstream: None,
+            }]
+        );
+        assert!(merged.warnings.is_empty(), "{:?}", merged.warnings);
+    }
+
+    #[test]
+    fn suppression_covers_every_release_until_lifted() {
+        // Other versions, another author, packages split over two releases,
+        // and a release inherited from an upstream overlay.
+        for text in [
+            with_upstream_version("1.25"),
+            with_upstream_version("2.0-1"),
+            FIXTURE.replace("A/AU/AUTHOR/Foo-Bar-1.24", "N/NE/NEWBIE/Foo-Bar-3.0"),
+            FIXTURE.replace("A/AU/AUTHOR/Foo-Bar-1.24", "L/LO/LOCAL/Foo-Bar-1.2401"),
+            fixture_with(&["Foo::Bar::Old 0.9 A/AU/AUTHOR/Foo-Bar-0.9.tar.gz"]),
+        ] {
+            let (merged, ..) = merge_text(&text, &suppress_foo_bar()).unwrap();
+            assert!(!merged.contains("Foo-Bar-"), "{merged}");
+            assert!(merged.contains("Foo::Barista"));
+        }
+        let lifted = manifest_with(|v| v["distributions"] = serde_json::json!([]));
+        let up = Index::parse(FIXTURE).unwrap();
+        assert_eq!(merge(&up, &lifted).unwrap().index.rows, up.rows);
+    }
+
+    #[test]
+    fn a_configured_name_settles_ambiguous_paths() {
+        let text = with_upstream_version("1.2-3");
+        let paths = |names: &[&str]| -> Vec<usize> {
+            let m = manifest_with(|v| {
+                v["distributions"] = serde_json::json!([]);
+                for name in names {
+                    suppress(name)(v);
+                }
+            });
+            let (_, _, statuses, _) = merge_text(&text, &m).unwrap();
+            statuses.iter().map(|s| s.upstream_paths.len()).collect()
+        };
+        assert_eq!(paths(&["Foo-Bar"]), [1]);
+        assert_eq!(paths(&["Foo-Bar-1.2"]), [1]);
+        // With both configured, the longer name is the more specific.
+        assert_eq!(paths(&["Foo-Bar", "Foo-Bar-1.2"]), [0, 1]);
+
+        // Versions are compared under the configured name: 3 against 2.
+        let m = manifest_with(|v| {
+            let d = &mut v["distributions"][0];
+            d["name"] = "Foo-Bar-1.2".into();
+            d["path"] = "L/LO/LOCAL/Foo-Bar-1.2-2.1.tar.gz".into();
+            d["upstream"] =
+                serde_json::json!({"path": "A/AU/AUTHOR/Foo-Bar-1.2-2.tar.gz", "version": "2"});
+        });
+        let (_, _, statuses, _) = merge_text(&text, &m).unwrap();
+        assert_eq!(statuses[0].newer_upstream, Some(true));
+    }
+
+    #[test]
+    fn suppressing_something_not_indexed_warns() {
+        // Names match exactly: neither a prefix nor another case will do.
+        for name in ["Foo", "foo-barista"] {
+            let (text, _, statuses, warnings) =
+                merge_text(FIXTURE, &manifest_with(suppress(name))).unwrap();
+            assert!(text.contains("Foo::Barista"));
+            assert!(statuses[2].upstream_paths.is_empty());
+            assert!(
+                warnings[0].contains("indexes no distribution"),
+                "{warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn packages_of_a_suppressed_distribution_can_be_provided_locally() {
+        let provide = |v: &mut serde_json::Value| {
+            v["distributions"][1]["provides"]["Foo::Barista"] = "3.0".into();
+        };
+        // An error without the suppression: see personal_collision_fails.
+        let m = manifest_with(|v| {
+            provide(v);
+            suppress("Foo-Barista")(v);
+        });
+        let up = Index::parse(FIXTURE).unwrap();
+        let merged = merge(&up, &m).unwrap();
+        assert_eq!(
+            merged.index.get("Foo::Barista").unwrap().path,
+            "L/LO/LOCAL/Personal-Tools-0.01.tar.gz"
+        );
+        assert!(merged.changes.iter().any(|c| matches!(
+            c,
+            Change::Replaced { from_path, .. } if from_path == "B/BA/BARISTA/Foo-Barista-2.0.tar.gz"
+        )));
     }
 
     fn parse_err(text: &str) -> String {

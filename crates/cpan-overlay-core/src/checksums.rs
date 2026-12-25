@@ -8,7 +8,7 @@
 use crate::manifest::Manifest;
 
 pub fn render(manifest: &Manifest) -> String {
-    let mut dists: Vec<_> = manifest.distributions.iter().collect();
+    let mut dists: Vec<_> = manifest.releases().collect();
     dists.sort_by(|a, b| a.file_name().cmp(b.file_name()));
 
     let mut out = String::new();
@@ -51,7 +51,10 @@ mod tests {
         let foo = text.find("'Foo-Bar-1.24.1.tar.gz' => {").unwrap();
         let personal = text.find("'Personal-Tools-0.01.tar.gz' => {").unwrap();
         assert!(foo < personal);
-        assert!(text.contains(&format!("'sha256' => '{}'", m.distributions[0].sha256)));
+        assert!(text.contains(&format!(
+            "'sha256' => '{}'",
+            m.releases().next().unwrap().sha256
+        )));
         assert!(text.contains("'size' => 1234"));
         assert!(text.trim_end().ends_with("};\n__END__"));
     }
