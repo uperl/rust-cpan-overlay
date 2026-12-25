@@ -21,7 +21,8 @@ pub fn render(manifest: &Manifest) -> String {
     html.push_str(
         "<style>body{font-family:system-ui,sans-serif;max-width:50rem;margin:2rem auto;padding:0 1rem;line-height:1.5}\
          code,pre{background:#f3f3f3;padding:.1rem .3rem}pre{padding:.6rem;overflow-x:auto}\
-         table{border-collapse:collapse;width:100%}th,td{text-align:left;vertical-align:top;padding:.3rem .6rem .3rem 0;overflow-wrap:anywhere}\
+         table{border-collapse:collapse;width:100%}th,td{text-align:left;vertical-align:top;padding:.3rem .6rem .3rem 0}\
+         td:nth-child(3),td[colspan]{overflow-wrap:anywhere}@media (max-width:30rem){table{font-size:.85rem}}\
          tbody{border-top:1px solid #8886}td ul{margin:0;padding-left:1.2rem}\
          @media (prefers-color-scheme:dark){body{background:#111;color:#ddd}code,pre{background:#222}\
          a:link{color:#8ab4f8}a:visited{color:#c58af9}}</style>",
