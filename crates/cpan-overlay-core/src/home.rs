@@ -87,9 +87,13 @@ fn row(entry: &Entry) -> String {
             Some(esc(&s.rationale)),
         ),
     };
-    let replaces = upstream
-        .as_ref()
-        .map_or("&mdash;".to_string(), |u| esc(&u.version));
+    let replaces = upstream.as_ref().map_or("&mdash;".to_string(), |u| {
+        format!(
+            "<a href=\"{}\">{}</a>",
+            esc(&format!("/authors/id/{}", u.path)),
+            esc(&u.version)
+        )
+    });
     // The name stays plain text; it will link to a details page.
     let mut html = format!(
         "<tbody><tr><td>{}</td><td>{version}</td><td>{download}</td><td>{replaces}</td></tr>",
@@ -136,6 +140,11 @@ mod tests {
             "<a href=\"/authors/id/L/LO/LOCAL/Personal-Tools-0.01.tar.gz\">Personal-Tools-0.01.tar.gz</a>"
         ));
         assert!(html.contains("href=\"/authors/id/L/LO/LOCAL/Personal-Tools-0.01.tar.gz.sha256\""));
+        // The patched release links to what it replaces; the personal one has nothing to.
+        assert!(html.contains(
+            "<td><a href=\"/authors/id/A/AU/AUTHOR/Foo-Bar-1.24.tar.gz\">1.24</a></td></tr>"
+        ));
+        assert!(html.contains("SHA-256</a>)</td><td>&mdash;</td></tr>"));
         assert!(html.contains("href=\"https://github.com/uperl/rust-cpan-overlay\""));
     }
     #[test]
@@ -148,7 +157,8 @@ mod tests {
             {"name": "Baz", "kind": "suppressed", "rationale": "Deprecated"}
         ]);
         let html = render(&Manifest::from_json(&v.to_string()).unwrap());
-        let foo = "<tr><td>Foo-Bar</td><td>Suppressed</td><td>&mdash;</td><td>1.24</td></tr>\
+        let foo = "<tr><td>Foo-Bar</td><td>Suppressed</td><td>&mdash;</td>\
+                   <td><a href=\"/authors/id/A/AU/AUTHOR/Foo-Bar-1.24.tar.gz\">1.24</a></td></tr>\
                    <tr><td colspan=\"4\">Eats &lt;files&gt;</td></tr>";
         let baz = "<tr><td>Baz</td><td>Suppressed</td><td>&mdash;</td><td>&mdash;</td></tr>\
                    <tr><td colspan=\"4\">Deprecated</td></tr>";

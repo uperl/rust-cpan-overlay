@@ -311,9 +311,8 @@ pub fn merge<'a>(upstream: &Index<'a>, manifest: &'a Manifest) -> Result<Merged<
     let mut by_dist: HashMap<&str, UpstreamDist<'a>> = HashMap::new();
     if !overridden.is_empty() {
         for r in &upstream.rows {
-            if let Some(info) = distname::parse(r.path)
-                && let Some(&name) = overridden.get(info.name)
-            {
+            // Where a file name is ambiguous, a name in the manifest decides.
+            if let Some(&name) = distname::readings(r.path).find_map(|i| overridden.get(i.name)) {
                 let d = by_dist.entry(name).or_default();
                 d.packages.insert(r.package, *r);
                 d.paths.insert(r.path);
@@ -548,7 +547,9 @@ fn decide(
     // Compare every currently indexed upstream release against the base.
     let mut newer = Some(false);
     for path in &up.paths {
-        match distname::parse(path).and_then(|i| version::compare(i.version, &base.version)) {
+        match distname::parse_as(path, &d.name)
+            .and_then(|i| version::compare(i.version, &base.version))
+        {
             Some(Ordering::Greater) => {
                 if newer.is_some() {
                     newer = Some(true);
@@ -893,6 +894,36 @@ mod tests {
         let lifted = manifest_with(|v| v["distributions"] = serde_json::json!([]));
         let up = Index::parse(FIXTURE).unwrap();
         assert_eq!(merge(&up, &lifted).unwrap().index.rows, up.rows);
+    }
+
+    #[test]
+    fn a_configured_name_settles_ambiguous_paths() {
+        let text = with_upstream_version("1.2-3");
+        let paths = |names: &[&str]| -> Vec<usize> {
+            let m = manifest_with(|v| {
+                v["distributions"] = serde_json::json!([]);
+                for name in names {
+                    suppress(name)(v);
+                }
+            });
+            let (_, _, statuses, _) = merge_text(&text, &m).unwrap();
+            statuses.iter().map(|s| s.upstream_paths.len()).collect()
+        };
+        assert_eq!(paths(&["Foo-Bar"]), [1]);
+        assert_eq!(paths(&["Foo-Bar-1.2"]), [1]);
+        // With both configured, the longer name is the more specific.
+        assert_eq!(paths(&["Foo-Bar", "Foo-Bar-1.2"]), [0, 1]);
+
+        // Versions are compared under the configured name: 3 against 2.
+        let m = manifest_with(|v| {
+            let d = &mut v["distributions"][0];
+            d["name"] = "Foo-Bar-1.2".into();
+            d["path"] = "L/LO/LOCAL/Foo-Bar-1.2-2.1.tar.gz".into();
+            d["upstream"] =
+                serde_json::json!({"path": "A/AU/AUTHOR/Foo-Bar-1.2-2.tar.gz", "version": "2"});
+        });
+        let (_, _, statuses, _) = merge_text(&text, &m).unwrap();
+        assert_eq!(statuses[0].newer_upstream, Some(true));
     }
 
     #[test]

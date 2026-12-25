@@ -415,7 +415,7 @@ impl Manifest {
             }
             if let Some(base) = &s.upstream {
                 check_upstream_path(&who, base, &ns_dir, &mut p);
-                if distname::parse(&base.path).is_none_or(|i| i.name != s.name) {
+                if distname::parse_as(&base.path, &s.name).is_none() {
                     p.push(format!(
                         "{who}: upstream path {:?} does not look like a release of {}",
                         base.path, s.name
@@ -437,12 +437,11 @@ impl Manifest {
                 .and_then(|r| r.strip_prefix('/'))
             {
                 Some(file) if valid_file_name(file) && file != "CHECKSUMS" => {
-                    match distname::parse(file) {
-                        Some(info) if info.name == d.name => {}
-                        _ => p.push(format!(
+                    if distname::parse_as(file, &d.name).is_none() {
+                        p.push(format!(
                             "{who}: file name {file:?} does not look like a release of {}",
                             d.name
-                        )),
+                        ));
                     }
                 }
                 _ => p.push(format!(
@@ -698,6 +697,20 @@ mod tests {
         );
         let json = serde_json::to_string(&m).unwrap();
         assert_eq!(Manifest::from_json(&json).unwrap(), m);
+    }
+
+    #[test]
+    fn dotted_numbers_in_distribution_names() {
+        let mut v: serde_json::Value = serde_json::from_str(sample()).unwrap();
+        for (name, file) in [
+            ("Foo-1.2", "Foo-1.2-3.0.tar.gz"),
+            ("Foo-1.2", "Foo-1.2-3.tar.gz"),
+            ("Foo", "Foo-1.2-3.tar.gz"),
+        ] {
+            v["distributions"][1]["name"] = name.into();
+            v["distributions"][1]["path"] = format!("L/LO/LOCAL/{file}").into();
+            Manifest::from_json(&v.to_string()).unwrap();
+        }
     }
 
     #[test]

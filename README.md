@@ -70,7 +70,10 @@ without replacing it:
   later, until the entry is removed from the manifest.
 * `rationale` is required and shown on the homepage.
 * `upstream` is optional and informational: it records the release that was
-  current, for the homepage. It doesn't limit what is suppressed.
+  current, and the homepage links to it. It doesn't limit what is suppressed.
+
+An archive such as `Foo-1.2-3.tar.gz` is normally read as `Foo` 1.2-3, but a
+manifest entry named `Foo-1.2` claims it as release 3 of that distribution.
 
 This is an index policy, not access control: the tarballs can still be
 downloaded from their usual paths, so pinned URLs keep working.
