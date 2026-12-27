@@ -16,7 +16,8 @@ pub enum Route<'a> {
     Artifact(&'a Distribution),
     /// `<artifact>.sha256`: the artifact's checksum in `sha256sum -c` format.
     Sha256(&'a Distribution),
-    /// Delegate to the upstream mirror unchanged (path keeps its leading `/`).
+    /// Delegate to the upstream mirror (path as requested, with its leading `/`;
+    /// see [`origin_url`]).
     Upstream(&'a str),
     /// Reserved local path with nothing at it (never delegated upstream).
     NotFound,
@@ -48,8 +49,11 @@ pub fn route<'a>(manifest: &'a Manifest, method: &str, path: &'a str) -> Route<'
         if file == "CHECKSUMS" {
             return Route::Checksums;
         }
-        let rel = &path["/authors/id/".len()..];
-        if let Some(d) = manifest.distribution_by_path(rel) {
+        // The manifest has it unescaped.
+        let rel = path["/authors/id/".len()..]
+            .replace("%2B", "+")
+            .replace("%2b", "+");
+        if let Some(d) = manifest.distribution_by_path(&rel) {
             return Route::Artifact(d);
         }
         if let Some(d) = rel
@@ -65,6 +69,26 @@ pub fn route<'a>(manifest: &'a Manifest, method: &str, path: &'a str) -> Route<'
     }
 
     Route::Upstream(path)
+}
+
+/// The URL of `path` at an origin: a request path, or the `object` of an
+/// artifact. A `+` in it is sent as `%2B`, which means the same in a path, but
+/// some origins (S3, and so `cpan.metacpan.org`) take a literal one for a space.
+/// The `query` is left alone, since a `+` can really be a space there.
+pub fn origin_url(base_url: &str, path: &str, query: Option<&str>) -> String {
+    let mut url = format!(
+        "{}/{}",
+        base_url.trim_end_matches('/'),
+        path.strip_prefix('/')
+            .unwrap_or(path)
+            .replace("%2b", "%2B")
+            .replace('+', "%2B")
+    );
+    if let Some(q) = query {
+        url.push('?');
+        url.push_str(q);
+    }
+    url
 }
 
 /// Absolute, normalised, printable ASCII path with no traversal, empty
@@ -162,6 +186,55 @@ mod tests {
     }
 
     #[test]
+    fn artifacts_are_found_with_an_escaped_plus() {
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/manifest.json")).unwrap();
+        v["distributions"][1]["name"] = "Personal+Tools".into();
+        v["distributions"][1]["path"] = "L/LO/LOCAL/Personal+Tools-0.01.tar.gz".into();
+        let m = Manifest::from_json(&v.to_string()).unwrap();
+        for plus in ["+", "%2B", "%2b"] {
+            let path = format!("/authors/id/L/LO/LOCAL/Personal{plus}Tools-0.01.tar.gz");
+            assert!(
+                matches!(route(&m, "GET", &path), Route::Artifact(d) if d.name == "Personal+Tools"),
+                "{path}"
+            );
+            let path = format!("{path}.sha256");
+            assert!(
+                matches!(route(&m, "GET", &path), Route::Sha256(d) if d.name == "Personal+Tools"),
+                "{path}"
+            );
+        }
+        // Nothing else is decoded, nor is an escaped `%`.
+        for name in ["Personal+Tool%73", "Personal%252BTools"] {
+            let path = format!("/authors/id/L/LO/LOCAL/{name}-0.01.tar.gz");
+            assert_eq!(route(&m, "GET", &path), Route::NotFound, "{path}");
+        }
+    }
+
+    #[test]
+    fn origin_urls_have_an_escaped_plus() {
+        for plus in ["+", "%2B", "%2b"] {
+            let path = format!("/authors/id/I/IL/ILYAZ/os2/582{plus}/a{plus}b.zip");
+            assert_eq!(
+                origin_url("https://cpan.example/", &path, None),
+                "https://cpan.example/authors/id/I/IL/ILYAZ/os2/582%2B/a%2Bb.zip"
+            );
+        }
+        assert_eq!(
+            origin_url("https://h.example/sub", "/a+b", Some("q=c+d%2be")),
+            "https://h.example/sub/a%2Bb?q=c+d%2be"
+        );
+        assert_eq!(
+            origin_url("https://h.example", "v1/a+b%20c", None),
+            "https://h.example/v1/a%2Bb%20c"
+        );
+        assert_eq!(
+            origin_url("https://h.example", "/a/", None),
+            "https://h.example/a/"
+        );
+    }
+
+    #[test]
     fn rejects() {
         let m = m();
         assert_eq!(route(&m, "POST", "/"), Route::MethodNotAllowed);
@@ -172,6 +245,8 @@ mod tests {
             "/authors//id",
             "/authors/./id",
             "/authors/%2e%2e/x",
+            "/authors/a+%2Fb",
+            "/authors/%2B%2e%2e",
             "/authors/id\\x",
             "/a b",
         ] {

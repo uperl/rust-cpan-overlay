@@ -17,7 +17,7 @@ pub mod version;
 
 pub use index::{Change, DistributionStatus, Index, Merged, decode_index, merge};
 pub use manifest::Manifest;
-pub use route::{Route, route};
+pub use route::{Route, origin_url, route};
 
 /// Crate version, used in generated headers.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
