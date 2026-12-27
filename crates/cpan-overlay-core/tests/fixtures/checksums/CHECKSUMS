@@ -1,0 +1,19 @@
+# CHECKSUMS file written on Sun Dec 27 16:49:30 2026 GMT by CPAN::Checksums (v2.14)
+$cksum = {
+  'Foo-Bar-1.2401.zip' => {
+    'cpan_path' => 'L/LO/LOCAL',
+    'md5' => '91140c22fca25d2d80069385739d224e',
+    'mtime' => '2026-11-26',
+    'sha256' => 'a60595dd18b4b3e3157dcc389a981469c6bbb2f8109f7f040bc4529d9440c968',
+    'size' => 260
+  },
+  'Personal-Tools-0.01.tar.gz' => {
+    'cpan_path' => 'L/LO/LOCAL',
+    'md5' => 'e09d0e69f83b745f20ea2768c47d7d50',
+    'md5-ungz' => '00a44032d0920fa57b734040d917dcea',
+    'mtime' => '2026-11-26',
+    'sha256' => '0721e8980e6bb797e698a0fcb116ebdbb49c695f78723b28a0975d24f97c0aec',
+    'sha256-ungz' => '71dac52d848e75959c0b397f5a76f6afa85d52af2583e3fb9d120ac691154a91',
+    'size' => 856
+  }
+};

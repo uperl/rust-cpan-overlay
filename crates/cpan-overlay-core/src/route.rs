@@ -141,6 +141,11 @@ mod tests {
             route(&m, "GET", "/modules/03modlist.data.gz"),
             Route::Upstream("/modules/03modlist.data.gz")
         );
+        // Other authors' (signed) CHECKSUMS are upstream's business.
+        assert_eq!(
+            route(&m, "GET", "/authors/id/A/AU/AUTHOR/CHECKSUMS"),
+            Route::Upstream("/authors/id/A/AU/AUTHOR/CHECKSUMS")
+        );
     }
 
     #[test]

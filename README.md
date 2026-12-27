@@ -91,6 +91,42 @@ To drop only some packages of a distribution you patch, use `removes` in the
 Builds without this feature reject a manifest containing a `suppressed` entry
 and answer 503, so deploy the new build before activating one.
 
+### `CHECKSUMS` and `cpanm --verify`
+
+The overlay generates `authors/id/L/LO/LOCAL/CHECKSUMS` for its own archives,
+in the format CPAN::Checksums writes. It is rendered from the active manifest
+on each request, so adding, replacing or removing a distribution updates it
+together with the index. Other authors' `CHECKSUMS` come from upstream
+unchanged, signatures included.
+
+Record the archive metadata from the archives themselves rather than by hand:
+
+```sh
+cargo run -p cpan-overlay-core --example archive-metadata -- \
+    manifest.json archive-dir > new-manifest.json
+```
+
+This sets `size`, `md5` and `sha256`, plus `md5_ungz` and `sha256_ungz` (digests
+of the decompressed data) for gzip archives. Set `mtime` (`YYYY-MM-DD`)
+yourself. Only `sha256` is required; `CHECKSUMS` leaves out whatever the
+manifest doesn't have. Older builds reject a manifest containing the `_ungz`
+fields and answer 503, so deploy the new build before activating one.
+
+It fails if the archive of any personal or patched distribution is not in
+`archive-dir`. To update only some of them, give `--allow-missing`: the others
+keep the metadata they have, and are listed on stderr.
+
+```sh
+cpanm --mirror https://your-overlay.example --mirror-only --verify Some::Module
+```
+
+* The file is **not signed**. It lets clients check that an archive is intact,
+  but it is not PAUSE authentication: whoever controls the overlay controls
+  both the archive and its checksum. Clients that require a trusted PGP
+  signature on `CHECKSUMS` may reject it.
+* `cpanm --verify` needs Module::Signature. Without it, cpanm prints a warning
+  and installs **without verifying anything**.
+
 ### HTTP backends: delivery and redirects
 
 Two independent settings control an HTTP backend:
@@ -140,6 +176,11 @@ release assets with `"delivery": "redirect"`.
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo clippy --target wasm32-wasip1 -p cpan-overlay-compute -- -D warnings
+
+# End to end: cpanm --verify against the example overlay
+# (needs cpanm and Module::Signature; run "fastly compute serve" once first,
+# which downloads Viceroy)
+examples/viceroy/prepare.sh && examples/viceroy/verify.sh
 
 # Merge benchmark against a real index
 curl -O https://cpan.metacpan.org/modules/02packages.details.txt.gz

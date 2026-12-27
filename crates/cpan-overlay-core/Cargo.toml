@@ -9,8 +9,13 @@ license.workspace = true
 
 [dependencies]
 flate2.workspace = true
+md-5 = "0.11"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
 thiserror.workspace = true
 url.workspace = true
+
+[[example]]
+name = "archive-metadata"
+test = true
