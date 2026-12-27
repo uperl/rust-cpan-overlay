@@ -38,7 +38,7 @@ pub fn render(manifest: &Manifest, suppressed: Option<&SuppressedPackages>) -> S
          button{display:none}.js button{display:block;position:absolute;left:0;top:.3rem;width:1.5rem;height:1.5em;\
          padding:0;border:0;background:none;color:inherit;font:inherit;cursor:pointer}\
          .js th:first-child,.js tr:not(.details)>td:first-child{position:relative;padding-left:1.6rem}\
-         button span{display:inline-block}button[aria-expanded=false] span{transform:rotate(90deg)}\
+         button span{display:inline-block}button[aria-expanded=false] span{transform:rotate(-90deg)}\
          .js .details>td{padding-left:1.6rem}.js tr:not(.open)+.details{display:none}\
          @media (prefers-color-scheme:dark){body{background:#111;color:#ddd}code,pre{background:#222}\
          a:link{color:#8ab4f8}a:visited{color:#c58af9}}</style>\
