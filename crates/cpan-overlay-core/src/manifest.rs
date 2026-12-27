@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::redirect::RedirectPolicy;
-use crate::{Error, distname};
+use crate::{Error, archive, distname};
 
 /// The only manifest schema version this build understands.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -212,6 +212,12 @@ pub struct Distribution {
     pub size: Option<u64>,
     #[serde(default)]
     pub md5: Option<String>,
+    /// Digests of the decompressed archive (gzip archives only), as used in
+    /// `CHECKSUMS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md5_ungz: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256_ungz: Option<String>,
     /// Artifact date as `YYYY-MM-DD`, as used in `CHECKSUMS`.
     #[serde(default)]
     pub mtime: Option<String>,
@@ -487,20 +493,22 @@ impl Manifest {
                 }
             }
 
-            if !(d.sha256.len() == 64
-                && d.sha256
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-            {
-                p.push(format!("{who}: sha256 must be 64 lowercase hex digits"));
+            for (field, value, len) in [
+                ("sha256", Some(&d.sha256), 64),
+                ("md5", d.md5.as_ref(), 32),
+                ("sha256_ungz", d.sha256_ungz.as_ref(), 64),
+                ("md5_ungz", d.md5_ungz.as_ref(), 32),
+            ] {
+                if value.is_some_and(|v| !valid_hex(v, len)) {
+                    p.push(format!("{who}: {field} must be {len} lowercase hex digits"));
+                }
             }
-            if let Some(md5) = &d.md5
-                && !(md5.len() == 32
-                    && md5
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            if (d.md5_ungz.is_some() || d.sha256_ungz.is_some())
+                && !archive::is_gzip_name(d.file_name())
             {
-                p.push(format!("{who}: md5 must be 32 lowercase hex digits"));
+                p.push(format!(
+                    "{who}: md5_ungz and sha256_ungz are only for gzip archives"
+                ));
             }
             if let Some(mtime) = &d.mtime
                 && !valid_date(mtime)
@@ -648,6 +656,12 @@ fn valid_http_url(s: &str) -> bool {
     }
 }
 
+fn valid_hex(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn valid_date(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 10
@@ -781,6 +795,23 @@ mod tests {
         for needle in ["namespace", "upstream backend", "safe object", "sha256"] {
             assert!(all.contains(needle), "missing {needle:?} in:\n{all}");
         }
+    }
+
+    #[test]
+    fn ungz_digests() {
+        let mut v: serde_json::Value = serde_json::from_str(sample()).unwrap();
+        v["distributions"][1]["md5_ungz"] = "0".repeat(32).into();
+        v["distributions"][1]["sha256_ungz"] = "0".repeat(64).into();
+        Manifest::from_json(&v.to_string()).unwrap();
+
+        v["distributions"][1]["md5_ungz"] = "0'".into();
+        let err = Manifest::from_json(&v.to_string()).unwrap_err().to_string();
+        assert!(err.contains("md5_ungz must be 32"), "{err}");
+
+        v["distributions"][1]["md5_ungz"] = "0".repeat(32).into();
+        v["distributions"][1]["path"] = "L/LO/LOCAL/Personal-Tools-0.01.zip".into();
+        let err = Manifest::from_json(&v.to_string()).unwrap_err().to_string();
+        assert!(err.contains("only for gzip archives"), "{err}");
     }
 
     #[test]

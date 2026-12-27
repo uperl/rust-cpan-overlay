@@ -5,6 +5,7 @@
 //! server. Runtime adapters fetch bytes and hand them in; the core decides
 //! what the overlay means.
 
+pub mod archive;
 pub mod checksums;
 pub mod distname;
 pub mod home;
@@ -34,8 +35,9 @@ pub enum Error {
 /// Hex-encoded SHA-256, used for ETags and cache identities.
 pub fn sha256_hex(data: &[u8]) -> String {
     use sha2::Digest;
-    sha2::Sha256::digest(data)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex(&sha2::Sha256::digest(data))
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

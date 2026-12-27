@@ -38,17 +38,11 @@ mv "$work/File-Which-1.27" "$work/File-Which-1.2701"
 )
 pack File-Which-1.2701
 
-# Fill digests into the manifest and publish it as generation "example-1".
-manifest=$(jq -c \
-  --arg pt_sha "$(sha256sum "$here/artifacts/Personal-Tools-0.01.tar.gz" | cut -d' ' -f1)" \
-  --arg pt_md5 "$(md5sum "$here/artifacts/Personal-Tools-0.01.tar.gz" | cut -d' ' -f1)" \
-  --argjson pt_size "$(wc -c < "$here/artifacts/Personal-Tools-0.01.tar.gz")" \
-  --arg fw_sha "$(sha256sum "$here/artifacts/File-Which-1.2701.tar.gz" | cut -d' ' -f1)" \
-  --arg fw_md5 "$(md5sum "$here/artifacts/File-Which-1.2701.tar.gz" | cut -d' ' -f1)" \
-  --argjson fw_size "$(wc -c < "$here/artifacts/File-Which-1.2701.tar.gz")" \
-  '(.distributions[] | select(.name == "Personal-Tools")) |= (.sha256 = $pt_sha | .md5 = $pt_md5 | .size = $pt_size)
-   | (.distributions[] | select(.name == "File-Which")) |= (.sha256 = $fw_sha | .md5 = $fw_md5 | .size = $fw_size)' \
-  "$here/manifest.json")
+# Fill archive sizes and digests into the manifest and publish it as
+# generation "example-1".
+manifest=$(cargo run --quiet --locked --manifest-path "$here/../../Cargo.toml" \
+  -p cpan-overlay-core --example archive-metadata -- "$here/manifest.json" "$here/artifacts" | jq -c .)
+[ -n "$manifest" ]
 jq -n --arg m "$manifest" '{active: "example-1", "manifest_example-1": $m}' > "$here/config-store.json"
 
 jq -n '{
