@@ -269,12 +269,18 @@ pub struct DistributionStatus {
     pub newer_upstream: Option<bool>,
 }
 
+/// The upstream packages that each suppressed distribution keeps out of the index,
+/// by distribution name, with their upstream versions. A distribution that upstream
+/// does not index has none.
+pub type SuppressedPackages = BTreeMap<String, BTreeMap<String, Option<String>>>;
+
 /// The effective overlay index.
 #[derive(Debug, Clone)]
 pub struct Merged<'a> {
     pub index: Index<'a>,
     pub changes: Vec<Change>,
     pub distributions: Vec<DistributionStatus>,
+    pub suppressed_packages: SuppressedPackages,
     /// Non-fatal findings worth showing an operator.
     pub warnings: Vec<String>,
 }
@@ -324,6 +330,19 @@ pub fn merge<'a>(upstream: &Index<'a>, manifest: &'a Manifest) -> Result<Merged<
         .suppressions()
         .filter_map(|s| by_dist.get(s.name.as_str()))
         .flat_map(|up| up.packages.keys().copied())
+        .collect();
+
+    let suppressed_packages = manifest
+        .suppressions()
+        .map(|s| {
+            let rows = by_dist.get(s.name.as_str()).map(|up| up.packages.values());
+            let packages = rows
+                .into_iter()
+                .flatten()
+                .map(|r| (r.package.to_string(), r.version().map(str::to_string)))
+                .collect();
+            (s.name.clone(), packages)
+        })
         .collect();
 
     // Decide which distributions are active, and what each one claims.
@@ -517,6 +536,7 @@ pub fn merge<'a>(upstream: &Index<'a>, manifest: &'a Manifest) -> Result<Merged<
         index,
         changes,
         distributions: statuses,
+        suppressed_packages,
         warnings,
     })
 }
@@ -856,6 +876,23 @@ mod tests {
         assert_eq!(merged.index.rows, expected);
         assert_eq!(merged.index.header("Line-Count"), Some("5"));
         assert_eq!(merged.changes.len(), 3);
+        // What was removed, with the versions it has upstream.
+        let removed: BTreeMap<_, _> = merged
+            .changes
+            .iter()
+            .map(|c| match c {
+                Change::Removed {
+                    package,
+                    from_version,
+                    ..
+                } => (package.clone(), from_version.clone()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            merged.suppressed_packages,
+            BTreeMap::from([("Foo-Bar".to_string(), removed)])
+        );
         assert!(
             merged
                 .changes

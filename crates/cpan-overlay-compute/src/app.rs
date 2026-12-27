@@ -4,6 +4,7 @@
 use std::io::{Read, Write};
 use std::time::Duration;
 
+use cpan_overlay_core::index::SuppressedPackages;
 use cpan_overlay_core::manifest::{Backend, Delivery, Distribution, Manifest};
 use cpan_overlay_core::redirect::{self, FollowError, Followed, Hop, Reply, Target, Url};
 use cpan_overlay_core::{Route, checksums, home, index, origin_url, sha256_hex};
@@ -62,7 +63,10 @@ pub fn handle(req: Request) -> Response {
     let head = req.get_method() == Method::HEAD;
     let path = req.get_path().to_string();
     let mut resp = match cpan_overlay_core::route(&config.manifest, req.get_method_str(), &path) {
-        Route::Home => html(home::render(&config.manifest)),
+        Route::Home => html(home::render(
+            &config.manifest,
+            suppressed_packages(&config).as_ref(),
+        )),
         Route::Index { compressed } => serve_index(&config, &req, compressed),
         Route::Checksums => text(StatusCode::OK, &checksums::render(&config.manifest)),
         Route::Artifact(d) => serve_artifact(&config.manifest, d, &req),
@@ -133,19 +137,43 @@ fn load_config() -> Result<Config, String> {
 // Merged index
 // ---------------------------------------------------------------------------
 
-/// Cached as `<etag>\n<gzip bytes>`.
-fn serve_index(config: &Config, req: &Request, compressed: bool) -> Response {
-    let key = format!(
+fn index_key(config: &Config) -> String {
+    format!(
         "cpan-overlay:index:{CACHE_FORMAT}:{}:{}",
         config.generation, config.digest
-    );
+    )
+}
+
+/// What the last build of the index left out, if it is still cached here. The
+/// homepage is not worth building the index for.
+fn suppressed_packages(config: &Config) -> Option<SuppressedPackages> {
+    config.manifest.suppressions().next()?;
+    let body = cache::get(suppressed_key(&index_key(config))).ok()??;
+    serde_json::from_slice(&body.into_bytes()).ok()
+}
+
+fn suppressed_key(index_key: &str) -> String {
+    format!("{index_key}:suppressed")
+}
+
+/// A new index, and what goes with it.
+struct Built {
+    /// `<etag>\n<gzip bytes>`, as it is cached.
+    blob: Vec<u8>,
+    suppressed: SuppressedPackages,
+}
+
+fn serve_index(config: &Config, req: &Request, compressed: bool) -> Response {
+    let key = index_key(config);
+    let suppressed_key = suppressed_key(&key);
     let lkg_key = format!("{key}:last-known-good");
     let ttl = Duration::from_secs(config.manifest.upstream.refresh_seconds.into());
 
     let mut rebuilt = None;
     let cached = cache::get_or_set_with(key, || {
-        let blob = build_index(&config.manifest)?;
-        rebuilt = Some(blob.clone());
+        let built = build_index(&config.manifest)?;
+        let blob = built.blob.clone();
+        rebuilt = Some(built);
         Ok(cache::CacheEntry {
             value: blob.into(),
             ttl,
@@ -172,7 +200,14 @@ fn serve_index(config: &Config, req: &Request, compressed: bool) -> Response {
         }
     };
     if let Some(fresh) = rebuilt {
-        store_last_known_good(&lkg_key, fresh);
+        // Kept as long as the index that it is about can be served.
+        if !fresh.suppressed.is_empty() {
+            match serde_json::to_vec(&fresh.suppressed) {
+                Ok(json) => store(&suppressed_key, json),
+                Err(e) => eprintln!("cannot encode suppressed packages: {e}"),
+            }
+        }
+        store(&lkg_key, fresh.blob);
     }
 
     let Some(nl) = blob.iter().position(|&b| b == b'\n') else {
@@ -216,7 +251,7 @@ fn serve_index(config: &Config, req: &Request, compressed: bool) -> Response {
         .with_body(body)
 }
 
-fn build_index(manifest: &Manifest) -> Result<Vec<u8>, fastly::Error> {
+fn build_index(manifest: &Manifest) -> Result<Built, fastly::Error> {
     let name = &manifest.upstream.backend;
     let (_, base_url) = http_backend(manifest, name)
         .ok_or_else(|| fastly::Error::msg("upstream backend is not http"))?;
@@ -245,10 +280,13 @@ fn build_index(manifest: &Manifest) -> Result<Vec<u8>, fastly::Error> {
     let mut blob = sha256_hex(&gz).as_bytes()[..32].to_vec();
     blob.push(b'\n');
     blob.extend_from_slice(&gz);
-    Ok(blob)
+    Ok(Built {
+        blob,
+        suppressed: merged.suppressed_packages,
+    })
 }
 
-fn store_last_known_good(key: &str, blob: Vec<u8>) {
+fn store(key: &str, blob: Vec<u8>) {
     let result: Result<(), fastly::Error> = (|| {
         let mut body = cache_core::insert(key.to_string().into(), LAST_KNOWN_GOOD_TTL).execute()?;
         body.write_all(&blob)?;
@@ -256,7 +294,7 @@ fn store_last_known_good(key: &str, blob: Vec<u8>) {
         Ok(())
     })();
     if let Err(e) = result {
-        eprintln!("cannot store last-known-good index: {e}");
+        eprintln!("cannot store {key}: {e}");
     }
 }
 

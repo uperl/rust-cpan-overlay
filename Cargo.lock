@@ -69,6 +69,7 @@ dependencies = [
  "cpan-overlay-core",
  "fastly",
  "flate2",
+ "serde_json",
 ]
 
 [[package]]
