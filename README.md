@@ -68,7 +68,9 @@ without replacing it:
 * `name` is the upstream distribution name, matched exactly. Every package
   indexed from any release of it is dropped, including releases published
   later, until the entry is removed from the manifest.
-* `rationale` is required and shown on the homepage.
+* `rationale` is required and shown in the entry's details on the homepage, along
+  with the packages that are suppressed. Those are known once the index has been
+  built; until then the homepage says that they are not available.
 * `upstream` is optional and informational: it records the release that was
   current, and the homepage links to it. It doesn't limit what is suppressed.
 

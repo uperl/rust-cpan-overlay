@@ -14,3 +14,4 @@ cpan-overlay-core.workspace = true
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 fastly = "0.13"
 flate2.workspace = true
+serde_json.workspace = true
