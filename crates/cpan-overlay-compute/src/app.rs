@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use cpan_overlay_core::manifest::{Backend, Delivery, Distribution, Manifest};
 use cpan_overlay_core::redirect::{self, FollowError, Followed, Hop, Reply, Target, Url};
-use cpan_overlay_core::{Route, checksums, home, index, sha256_hex};
+use cpan_overlay_core::{Route, checksums, home, index, origin_url, sha256_hex};
 use fastly::backend::{Backend as FastlyBackend, BackendCreationError};
 use fastly::cache::{core as cache_core, simple as cache};
 use fastly::http::{Method, StatusCode, header};
@@ -276,7 +276,7 @@ fn serve_artifact(manifest: &Manifest, d: &Distribution, req: &Request) -> Respo
         Some(Backend::Http {
             base_url, delivery, ..
         }) => {
-            let url = format!("{}/{}", base_url.trim_end_matches('/'), d.object);
+            let url = origin_url(base_url, &d.object, None);
             match delivery {
                 Delivery::Redirect => redirect(&url),
                 Delivery::Proxy => proxy(manifest, &d.backend, &url, req, true),
@@ -335,11 +335,7 @@ fn serve_upstream(manifest: &Manifest, path: &str, req: &Request) -> Response {
             "upstream misconfigured\n",
         );
     };
-    let mut url = format!("{}{path}", base_url.trim_end_matches('/'));
-    if let Some(q) = req.get_query_str() {
-        url.push('?');
-        url.push_str(q);
-    }
+    let url = origin_url(base_url, path, req.get_query_str());
     match delivery {
         Delivery::Redirect => redirect(&url),
         Delivery::Proxy => proxy(manifest, name, &url, req, false),
