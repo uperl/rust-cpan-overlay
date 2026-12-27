@@ -112,6 +112,10 @@ yourself. Only `sha256` is required; `CHECKSUMS` leaves out whatever the
 manifest doesn't have. Older builds reject a manifest containing the `_ungz`
 fields and answer 503, so deploy the new build before activating one.
 
+It fails if the archive of any personal or patched distribution is not in
+`archive-dir`. To update only some of them, give `--allow-missing`: the others
+keep the metadata they have, and are listed on stderr.
+
 ```sh
 cpanm --mirror https://your-overlay.example --mirror-only --verify Some::Module
 ```
