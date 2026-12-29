@@ -239,12 +239,7 @@ impl Distribution {
 
     /// The artifact file name (last path component).
     pub fn file_name(&self) -> &str {
-        self.path.rsplit('/').next().unwrap_or(&self.path)
-    }
-
-    /// Checksum line in `sha256sum -c` format, served at `<path>.sha256`.
-    pub fn sha256_line(&self) -> String {
-        format!("{}  {}\n", self.sha256, self.file_name())
+        crate::published::file_name(&self.path)
     }
 }
 

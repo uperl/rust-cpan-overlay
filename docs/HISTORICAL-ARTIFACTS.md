@@ -1,7 +1,7 @@
 # Historical artifacts — Design Proposal
 
 **Issue:** [#3](https://github.com/uperl/rust-cpan-overlay/issues/3)  
-**Status:** Accepted; the catalog format and its validation are in `cpan-overlay-core`, but nothing serves from it yet  
+**Status:** Accepted; `cpan-overlay-core` implements the catalog, but the Compute adapter doesn't read it yet  
 **Date:** 2026-12-29
 
 ## 1. Problem

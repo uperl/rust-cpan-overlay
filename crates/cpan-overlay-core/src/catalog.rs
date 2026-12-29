@@ -407,6 +407,22 @@ impl Catalog {
     }
 }
 
+/// What clients are told: `withdrawn on 2026-12-01 (security): <note>`.
+impl std::fmt::Display for Withdrawn {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let category = match self.category {
+            Category::Security => "security",
+            Category::Legal => "legal",
+            Category::Other => "other",
+        };
+        write!(f, "withdrawn on {} ({category})", self.date)?;
+        match &self.note {
+            Some(note) => write!(f, ": {note}"),
+            None => Ok(()),
+        }
+    }
+}
+
 impl Withdrawn {
     fn check(&self, who: &str, p: &mut Vec<String>) {
         if !manifest::valid_date(&self.date) {

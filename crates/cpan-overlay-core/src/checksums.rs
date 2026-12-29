@@ -1,17 +1,19 @@
 //! `CHECKSUMS` for the overlay author directory, laid out exactly as
 //! CPAN::Checksums does (Data::Dumper, read by clients through `Safe`).
 //!
-//! It is a pure function of the manifest, so it cannot list an archive the
-//! overlay does not serve. Every configured artifact is listed, active or
-//! not, because artifact paths stay downloadable after an override is
-//! deactivated. The file is not signed; upstream signatures are never copied.
+//! It is a pure function of the manifest and the catalog, and lists just what
+//! the overlay serves. That includes archives the index no longer selects,
+//! because `cpanm --verify` refuses an archive that isn't listed. The file is
+//! not signed; upstream signatures are never copied.
 
 use crate::manifest::Manifest;
+use crate::published::{self, Source, file_name};
 
-pub fn render(manifest: &Manifest) -> String {
+/// Fails, and says why, when it isn't known what the overlay serves.
+pub fn render(manifest: &Manifest, source: &Source) -> Result<String, String> {
     let cpan_path = quote(&manifest.namespace_dir());
-    let mut dists: Vec<_> = manifest.releases().collect();
-    dists.sort_by(|a, b| a.file_name().cmp(b.file_name()));
+    let mut dists = published::list(manifest, source)?;
+    dists.sort_by_key(|d| file_name(d.path));
 
     let mut out = format!(
         "# CHECKSUMS file written by CPAN Overlay (v{})\n# This file is not signed.\n",
@@ -19,7 +21,7 @@ pub fn render(manifest: &Manifest) -> String {
     );
     if dists.is_empty() {
         out.push_str("$cksum = {};\n");
-        return out;
+        return Ok(out);
     }
     let entries: Vec<String> = dists
         .iter()
@@ -27,11 +29,11 @@ pub fn render(manifest: &Manifest) -> String {
             // Sorted by key, like Data::Dumper with Sortkeys.
             let fields: Vec<String> = [
                 ("cpan_path", Some(cpan_path.clone())),
-                ("md5", d.md5.as_deref().map(quote)),
-                ("md5-ungz", d.md5_ungz.as_deref().map(quote)),
-                ("mtime", d.mtime.as_deref().map(quote)),
-                ("sha256", Some(quote(&d.sha256))),
-                ("sha256-ungz", d.sha256_ungz.as_deref().map(quote)),
+                ("md5", d.md5.map(quote)),
+                ("md5-ungz", d.md5_ungz.map(quote)),
+                ("mtime", d.mtime.map(quote)),
+                ("sha256", Some(quote(d.sha256))),
+                ("sha256-ungz", d.sha256_ungz.map(quote)),
                 ("size", d.size.map(|n| n.to_string())),
             ]
             .into_iter()
@@ -39,13 +41,13 @@ pub fn render(manifest: &Manifest) -> String {
             .collect();
             format!(
                 "  {} => {{\n{}\n  }}",
-                quote(d.file_name()),
+                quote(file_name(d.path)),
                 fields.join(",\n")
             )
         })
         .collect();
     out.push_str(&format!("$cksum = {{\n{}\n}};\n", entries.join(",\n")));
-    out
+    Ok(out)
 }
 
 /// A single-quoted Perl string.
@@ -57,6 +59,7 @@ fn quote(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::archive;
+    use crate::catalog::Catalog;
     use serde_json::{Value, json};
 
     /// Written by CPAN::Checksums 2.14 for the two archives next to it.
@@ -97,7 +100,11 @@ mod tests {
     }
 
     fn body(v: &Value) -> String {
-        let text = render(&Manifest::from_json(&v.to_string()).unwrap());
+        let text = render(
+            &Manifest::from_json(&v.to_string()).unwrap(),
+            &Source::Legacy,
+        )
+        .unwrap();
         without_comments(&text)
     }
 
@@ -139,9 +146,56 @@ mod tests {
     }
 
     #[test]
+    fn lists_what_the_catalog_has() {
+        let m = Manifest::from_json(include_str!("../tests/fixtures/manifest.json")).unwrap();
+        let c = Catalog::from_json(include_str!("../tests/fixtures/catalog.json")).unwrap();
+        let text = render(&m, &Source::Catalog(&c)).unwrap();
+        let files: Vec<_> = text.lines().filter(|l| l.ends_with("=> {")).collect();
+        // Not the withdrawn Foo-Bar-1.24.0.
+        assert_eq!(
+            files,
+            [
+                "  'Foo-Bar-1.24.1.tar.gz' => {",
+                "  'Personal-Tools-0.001.tar.gz' => {",
+                "  'Personal-Tools-0.01.tar.gz' => {",
+            ]
+        );
+        assert!(text.contains(&format!("'sha256' => '{}'", c.artifacts[2].sha256)));
+
+        let why = Source::Unavailable("no catalog".into());
+        assert_eq!(render(&m, &why).unwrap_err(), "no catalog");
+    }
+
+    #[test]
+    fn the_catalog_gives_the_same_details() {
+        let v = manifest(&ARCHIVES);
+        let artifacts: Vec<Value> = v["distributions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| {
+                let mut a = d.clone();
+                let a = a.as_object_mut().unwrap();
+                for field in [
+                    "kind", "provides", "removes", "upstream", "patches", "source", "policy",
+                ] {
+                    a.remove(field);
+                }
+                a.clone().into()
+            })
+            .collect();
+        let c = json!({"catalog_version": 1, "namespace": "LOCAL",
+                       "backends": v["backends"], "artifacts": artifacts});
+        let c = Catalog::from_json(&c.to_string()).unwrap();
+        let m = Manifest::from_json(&v.to_string()).unwrap();
+        let text = render(&m, &Source::Catalog(&c)).unwrap();
+        assert_eq!(without_comments(&text), without_comments(GOLDEN));
+    }
+
+    #[test]
     fn omits_unknown_optional_fields() {
         let m = Manifest::from_json(include_str!("../tests/fixtures/manifest.json")).unwrap();
-        let text = render(&m);
+        let text = render(&m, &Source::Legacy).unwrap();
         assert!(text.contains(
             "  'Foo-Bar-1.24.1.tar.gz' => {\n    'cpan_path' => 'L/LO/LOCAL',\n    'sha256' => '2c26"
         ));

@@ -1,6 +1,6 @@
 //! Classify an incoming request path.
 
-use crate::manifest::{Distribution, Manifest};
+use crate::manifest::{Manifest, valid_file_name};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Route<'a> {
@@ -12,10 +12,12 @@ pub enum Route<'a> {
     },
     /// `CHECKSUMS` for the overlay author directory.
     Checksums,
-    /// A custom artifact in the overlay namespace.
-    Artifact(&'a Distribution),
-    /// `<artifact>.sha256`: the artifact's checksum in `sha256sum -c` format.
-    Sha256(&'a Distribution),
+    /// A path in the overlay namespace, relative to `authors/id/` and
+    /// unescaped. [`lookup`](crate::lookup) says what is there, if anything.
+    Archive(String),
+    /// `<archive>.sha256`: the checksum, in `sha256sum -c` format, of the
+    /// archive with this path.
+    Sha256(String),
     /// Delegate to the upstream mirror (path as requested, with its leading `/`;
     /// see [`origin_url`]).
     Upstream(&'a str),
@@ -49,20 +51,22 @@ pub fn route<'a>(manifest: &'a Manifest, method: &str, path: &'a str) -> Route<'
         if file == "CHECKSUMS" {
             return Route::Checksums;
         }
-        // The manifest has it unescaped.
+        // The manifest and the catalog have it unescaped.
         let rel = path["/authors/id/".len()..]
             .replace("%2B", "+")
             .replace("%2b", "+");
-        if let Some(d) = manifest.distribution_by_path(&rel) {
-            return Route::Artifact(d);
-        }
-        if let Some(d) = rel
-            .strip_suffix(".sha256")
-            .and_then(|r| manifest.distribution_by_path(r))
-        {
-            return Route::Sha256(d);
-        }
-        return Route::NotFound;
+        // No archive has a name that ends in `.sha256`.
+        let (archive, sha256) = match rel.strip_suffix(".sha256") {
+            Some(archive) => (archive, true),
+            None => (rel.as_str(), false),
+        };
+        // Only plain file names are ever published, not directories.
+        let file = &archive[ns_prefix.len() - "/authors/id/".len()..];
+        return match (valid_file_name(file), sha256) {
+            (false, _) => Route::NotFound,
+            (true, true) => Route::Sha256(archive.to_string()),
+            (true, false) => Route::Archive(rel),
+        };
     }
     if path.trim_end_matches('/') == ns_prefix.trim_end_matches('/') {
         return Route::NotFound;
@@ -138,23 +142,22 @@ mod tests {
             route(&m, "GET", "/authors/id/L/LO/LOCAL/CHECKSUMS"),
             Route::Checksums
         );
-        assert!(matches!(
-            route(&m, "GET", "/authors/id/L/LO/LOCAL/Personal-Tools-0.01.tar.gz"),
-            Route::Artifact(d) if d.name == "Personal-Tools"
-        ));
-        assert!(matches!(
-            route(&m, "GET", "/authors/id/L/LO/LOCAL/Personal-Tools-0.01.tar.gz.sha256"),
-            Route::Sha256(d) if d.name == "Personal-Tools"
-        ));
-        assert_eq!(
-            route(&m, "GET", "/authors/id/L/LO/LOCAL/Nope-1.0.tar.gz.sha256"),
-            Route::NotFound
-        );
-        assert_eq!(
-            route(&m, "GET", "/authors/id/L/LO/LOCAL/Nope-1.0.tar.gz"),
-            Route::NotFound
-        );
-        assert_eq!(route(&m, "GET", "/authors/id/L/LO/LOCAL/"), Route::NotFound);
+        // Whether or not the manifest selects it.
+        for file in ["Personal-Tools-0.01.tar.gz", "Nope-1.0.tar.gz"] {
+            let archive = format!("L/LO/LOCAL/{file}");
+            assert_eq!(
+                route(&m, "GET", &format!("/authors/id/{archive}")),
+                Route::Archive(archive.clone())
+            );
+            assert_eq!(
+                route(&m, "GET", &format!("/authors/id/{archive}.sha256")),
+                Route::Sha256(archive)
+            );
+        }
+        for other in ["", ".sha256", "sub/Foo-1.0.tar.gz", "sub/"] {
+            let path = format!("/authors/id/L/LO/LOCAL/{other}");
+            assert_eq!(route(&m, "GET", &path), Route::NotFound, "{path}");
+        }
         assert_eq!(route(&m, "GET", "/authors/id/L/LO/LOCAL"), Route::NotFound);
         assert_eq!(route(&m, "GET", "/api/v1/status"), Route::NotFound);
         assert_eq!(
@@ -186,23 +189,14 @@ mod tests {
     }
 
     #[test]
-    fn artifacts_are_found_with_an_escaped_plus() {
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/fixtures/manifest.json")).unwrap();
-        v["distributions"][1]["name"] = "Personal+Tools".into();
-        v["distributions"][1]["path"] = "L/LO/LOCAL/Personal+Tools-0.01.tar.gz".into();
-        let m = Manifest::from_json(&v.to_string()).unwrap();
+    fn archives_are_found_with_an_escaped_plus() {
+        let m = m();
+        let archive = "L/LO/LOCAL/Personal+Tools-0.01.tar.gz";
         for plus in ["+", "%2B", "%2b"] {
             let path = format!("/authors/id/L/LO/LOCAL/Personal{plus}Tools-0.01.tar.gz");
-            assert!(
-                matches!(route(&m, "GET", &path), Route::Artifact(d) if d.name == "Personal+Tools"),
-                "{path}"
-            );
+            assert_eq!(route(&m, "GET", &path), Route::Archive(archive.into()));
             let path = format!("{path}.sha256");
-            assert!(
-                matches!(route(&m, "GET", &path), Route::Sha256(d) if d.name == "Personal+Tools"),
-                "{path}"
-            );
+            assert_eq!(route(&m, "GET", &path), Route::Sha256(archive.into()));
         }
         // Nothing else is decoded, nor is an escaped `%`.
         for name in ["Personal+Tool%73", "Personal%252BTools"] {
