@@ -30,6 +30,7 @@ pub struct Manifest {
     #[serde(default = "default_namespace")]
     pub namespace: String,
     pub upstream: Upstream,
+    #[serde(deserialize_with = "unique_backends")]
     pub backends: BTreeMap<String, Backend>,
     #[serde(default)]
     pub distributions: Vec<Entry>,
@@ -295,8 +296,9 @@ impl Manifest {
                 ]));
             }
         }
+        // From the text, not `raw`, which has already lost duplicate fields.
         let manifest: Manifest =
-            serde_json::from_value(raw).map_err(|e| Error::Manifest(vec![e.to_string()]))?;
+            serde_json::from_str(text).map_err(|e| Error::Manifest(vec![e.to_string()]))?;
         manifest.validate()?;
         Ok(manifest)
     }
@@ -478,6 +480,38 @@ impl Manifest {
             Err(Error::Manifest(p))
         }
     }
+}
+
+/// Deserialize `backends`, rejecting a repeated name. A plain map would keep
+/// the last one, and so could move every artifact that uses it.
+pub(crate) fn unique_backends<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<BTreeMap<String, Backend>, D::Error> {
+    struct Unique;
+    impl<'de> serde::de::Visitor<'de> for Unique {
+        type Value = BTreeMap<String, Backend>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a map of backends")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            use serde::de::Error as _;
+            let mut backends = BTreeMap::new();
+            while let Some(name) = map.next_key::<String>()? {
+                if backends.contains_key(&name) {
+                    return Err(A::Error::custom(format!("duplicate backend {name:?}")));
+                }
+                let backend = map.next_value()?;
+                backends.insert(name, backend);
+            }
+            Ok(backends)
+        }
+    }
+    de.deserialize_map(Unique)
 }
 
 /// Rules for the `backends` of a manifest or a catalog.
@@ -855,6 +889,20 @@ mod tests {
         v["distributions"][1]["path"] = "L/LO/LOCAL/Personal-Tools-0.01.zip".into();
         let err = Manifest::from_json(&v.to_string()).unwrap_err().to_string();
         assert!(err.contains("only for gzip archives"), "{err}");
+    }
+
+    #[test]
+    fn repeated_backends_and_fields_are_rejected() {
+        // As text: a `Value` would drop the first of the two.
+        let kv = r#""local-kv": {"type": "kv", "store": "distributions"}"#;
+        assert!(sample().contains(kv));
+        let text = sample().replace(kv, &format!("{kv}, {}", kv.replace("distributions", "x")));
+        let err = Manifest::from_json(&text).unwrap_err().to_string();
+        assert!(err.contains("duplicate backend \"local-kv\""), "{err}");
+
+        let text = sample().replacen('{', r#"{"namespace": "OTHER", "namespace": "LOCAL","#, 1);
+        let err = Manifest::from_json(&text).unwrap_err().to_string();
+        assert!(err.contains("duplicate field `namespace`"), "{err}");
     }
 
     #[test]

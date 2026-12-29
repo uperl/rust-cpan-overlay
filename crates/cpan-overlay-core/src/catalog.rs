@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::{self, Archive, Backend, Manifest};
-use crate::{Error, sha256_hex};
+use crate::{Error, origin_url, sha256_hex};
 
 /// The only catalog version this build understands.
 pub const CATALOG_VERSION: u32 = 1;
@@ -40,7 +40,7 @@ pub struct Catalog {
     /// The author ID that owns every path. Fixed after the first publication.
     pub namespace: String,
     /// Independent of the manifest's backends.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "manifest::unique_backends")]
     pub backends: BTreeMap<String, Backend>,
     pub artifacts: Vec<Artifact>,
 }
@@ -170,6 +170,7 @@ impl Catalog {
 
         let ns_dir = manifest::author_dir(&self.namespace);
         let mut paths = BTreeSet::new();
+        let mut stored = BTreeMap::new();
         for a in &self.artifacts {
             let who = format!("artifact {}", a.path);
             if !paths.insert(a.path.as_str()) {
@@ -202,6 +203,17 @@ impl Catalog {
             match (&a.backend, &a.object) {
                 (Some(backend), Some(object)) => {
                     manifest::check_locator(&who, &self.backends, backend, object, &mut p);
+                    self.check_stored(&who, backend, object, &a.sha256, &mut stored, &mut p);
+                    if let Some(m) = &a.metadata {
+                        self.check_stored(
+                            &format!("{who}: metadata"),
+                            backend,
+                            &m.object,
+                            &m.sha256,
+                            &mut stored,
+                            &mut p,
+                        );
+                    }
                 }
                 _ => p.push(format!(
                     "{who}: backend and object are required unless it is withdrawn"
@@ -222,6 +234,37 @@ impl Catalog {
             }
         }
         result(p)
+    }
+
+    /// One place can't hold two different files. `stored` is what is known to
+    /// be where so far, by location. Backends are compared by what they refer
+    /// to, since two names can mean the same place.
+    fn check_stored(
+        &self,
+        who: &str,
+        backend: &str,
+        object: &str,
+        sha256: &str,
+        stored: &mut BTreeMap<String, String>,
+        p: &mut Vec<String>,
+    ) {
+        let place = match self.backends.get(backend) {
+            Some(Backend::Http { base_url, .. }) => {
+                let url = origin_url(base_url, object, None);
+                url::Url::parse(&url).map_or(url, String::from)
+            }
+            Some(Backend::Kv { store }) => format!("KV store {store}, key {object}"),
+            None => return, // Reported already.
+        };
+        match stored.get(&place) {
+            Some(other) if other != sha256 => p.push(format!(
+                "{who}: {place} is also listed with another SHA-256, {other}"
+            )),
+            Some(_) => {}
+            None => {
+                stored.insert(place, sha256.to_string());
+            }
+        }
     }
 
     /// Check that this catalog may replace `old`: nothing published is lost,
@@ -331,12 +374,26 @@ impl Catalog {
 
     /// Join and validate the stored parts of the generation with this header.
     pub fn unpack<S: AsRef<str>>(header: &Header, parts: &[S]) -> Result<Self, Error> {
+        // Before joining them. The header may not come from `from_json`.
+        if parts.len() > MAX_PARTS {
+            return Err(error(format!("more than {MAX_PARTS} parts")));
+        }
         if parts.len() != header.parts {
             return Err(error(format!(
                 "{} parts instead of {}",
                 parts.len(),
                 header.parts
             )));
+        }
+        for (i, part) in parts.iter().map(AsRef::as_ref).enumerate() {
+            if !part.is_ascii() {
+                return Err(error(format!("part {i} is not ASCII")));
+            }
+            if part.len() > MAX_PART_LEN {
+                return Err(error(format!(
+                    "part {i} is longer than {MAX_PART_LEN} characters"
+                )));
+            }
         }
         let json: String = parts.iter().map(AsRef::as_ref).collect();
         let sha256 = sha256_hex(json.as_bytes());
@@ -595,6 +652,77 @@ mod tests {
     }
 
     #[test]
+    fn repeated_backends_are_rejected() {
+        // As text: a `Value` would drop the first of the two.
+        let text = SAMPLE.replacen(
+            r#""backends": {"#,
+            r#""backends": {"github": {"type": "kv", "store": "x"},"#,
+            1,
+        );
+        assert_ne!(text, SAMPLE);
+        fails(Catalog::from_json(&text), "duplicate backend \"github\"");
+    }
+
+    #[test]
+    fn one_place_holds_one_file() {
+        let want = "is also listed with another SHA-256";
+        let archive = sample()["artifacts"][0].clone();
+        let (object, sha256) = (&archive["object"], &archive["sha256"]);
+        let tools = sample()["artifacts"][1].clone();
+
+        // Two archives, in an HTTP backend and in a KV store.
+        let mut v = sample();
+        v["artifacts"][1]["backend"] = "github".into();
+        v["artifacts"][1]["object"] = object.clone();
+        fails(Catalog::from_json(&v.to_string()), want);
+        // The same bytes may have two paths.
+        v["artifacts"][1]["sha256"] = sha256.clone();
+        catalog(&v);
+
+        let mut v = sample();
+        v["artifacts"][2]["object"] = tools["object"].clone();
+        fails(Catalog::from_json(&v.to_string()), want);
+        v["artifacts"][2]["sha256"] = tools["sha256"].clone();
+        catalog(&v);
+
+        // An archive and metadata, its own or another's.
+        let mut v = sample();
+        v["artifacts"][0]["metadata"]["object"] = object.clone();
+        fails(Catalog::from_json(&v.to_string()), want);
+
+        let mut v = sample();
+        v["artifacts"][1]["metadata"] =
+            json!({"object": "Personal-Tools-0.001.tar.gz", "sha256": sha256});
+        fails(Catalog::from_json(&v.to_string()), want);
+
+        // Two metadata documents.
+        let mut v = sample();
+        v["artifacts"][1]["metadata"] = json!({"object": "m.json", "sha256": sha256});
+        v["artifacts"][2]["metadata"] = json!({"object": "m.json", "sha256": tools["sha256"]});
+        fails(Catalog::from_json(&v.to_string()), want);
+        v["artifacts"][2]["metadata"]["sha256"] = sha256.clone();
+        catalog(&v);
+
+        // The same object name in different backends is no conflict.
+        let mut v = sample();
+        v["artifacts"][1]["object"] = object.clone();
+        catalog(&v);
+
+        // Different names for the same place.
+        let mut v = sample();
+        v["backends"]["example"] =
+            json!({"type": "http", "base_url": "https://GitHub.com/example/"});
+        v["artifacts"][1]["backend"] = "example".into();
+        v["artifacts"][1]["object"] = object
+            .as_str()
+            .unwrap()
+            .strip_prefix("example/")
+            .unwrap()
+            .into();
+        fails(Catalog::from_json(&v.to_string()), want);
+    }
+
+    #[test]
     fn invalid_artifacts() {
         for (i, field, value, want) in [
             (0, "sha256", json!("00"), "sha256 must be 64"),
@@ -845,6 +973,35 @@ mod tests {
         fails(Catalog::unpack(&header, &parts[1..]), "parts instead of");
         parts.swap(0, 1);
         fails(Catalog::unpack(&header, &parts), "the header says");
+    }
+
+    #[test]
+    fn part_limits_apply_whatever_the_digest() {
+        let header = |parts: &[String]| Header {
+            parts: parts.len(),
+            sha256: sha256_hex(parts.concat().as_bytes()),
+            previous: None,
+        };
+        let json = serde_json::to_string(&catalog(&sample())).unwrap();
+        let padded = |len: usize| vec![format!("{json}{}", " ".repeat(len - json.len()))];
+        let parts = padded(MAX_PART_LEN);
+        Catalog::unpack(&header(&parts), &parts).unwrap();
+        let parts = padded(MAX_PART_LEN + 1);
+        fails(Catalog::unpack(&header(&parts), &parts), "part 0 is longer");
+
+        let parts = vec![json.replace("Use 1.24.1", "Usé 1.24.1")];
+        fails(
+            Catalog::unpack(&header(&parts), &parts),
+            "part 0 is not ASCII",
+        );
+
+        let mut parts = vec![String::new(); MAX_PARTS];
+        parts.push(json);
+        fails(
+            Catalog::unpack(&header(&parts), &parts),
+            "more than 500 parts",
+        );
+        fails(Catalog::unpack::<String>(&header(&[]), &[]), "catalog: ");
     }
 
     #[test]

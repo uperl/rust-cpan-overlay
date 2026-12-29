@@ -127,7 +127,9 @@ download a historical public release doesn't mean that clients can verify it
   the archive. It can be added later or moved, but its digest doesn't change.
 - `size`, `mtime` and the other digests only describe the bytes, so mistakes in
   them can be corrected.
-- Unknown fields are errors, as in the manifest. An older build then answers 503
+- Two records may refer to the same stored object only if they have the same digest.
+  This includes metadata documents.
+- Repeated backend names are errors, here and in the manifest. So are unknown fields. An older build then answers 503
   rather than ignore something that matters, so deploy a build that knows a new
   field before publishing a catalog that uses it.
 
