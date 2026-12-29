@@ -349,44 +349,7 @@ impl Manifest {
             p.push(format!("site.public_url {url:?} is not an http(s) URL"));
         }
 
-        for (name, backend) in &self.backends {
-            if !valid_identifier(name) {
-                p.push(format!("backend name {name:?} is invalid"));
-            }
-            match backend {
-                Backend::Http {
-                    base_url,
-                    redirects,
-                    ..
-                } => {
-                    if !valid_http_url(base_url) || url::Url::parse(base_url).is_err() {
-                        p.push(format!(
-                            "backend {name}: base_url {base_url:?} must be an http(s) URL without query or fragment"
-                        ));
-                    }
-                    if let Some(policy) = redirects {
-                        for problem in policy.problems() {
-                            p.push(format!("backend {name}: redirects: {problem}"));
-                        }
-                        for a in &policy.allow {
-                            if let Some(b) = &a.backend
-                                && !valid_identifier(b)
-                            {
-                                p.push(format!(
-                                    "backend {name}: redirects: backend name {b:?} for {} is invalid",
-                                    a.host
-                                ));
-                            }
-                        }
-                    }
-                }
-                Backend::Kv { store } => {
-                    if !valid_identifier(store) {
-                        p.push(format!("backend {name}: store name {store:?} is invalid"));
-                    }
-                }
-            }
-        }
+        check_backends(&self.backends, &mut p);
 
         match self.backends.get(&self.upstream.backend) {
             Some(Backend::Http { .. }) => {}
@@ -433,41 +396,22 @@ impl Manifest {
         let mut paths = BTreeSet::new();
         for d in self.releases() {
             let who = format!("distribution {}", d.name);
-            if d.version.is_empty() || d.version.chars().any(char::is_whitespace) {
-                p.push(format!("{who}: invalid version {:?}", d.version));
+            Archive {
+                name: &d.name,
+                version: &d.version,
+                path: &d.path,
+                sha256: &d.sha256,
+                md5: d.md5.as_deref(),
+                md5_ungz: d.md5_ungz.as_deref(),
+                sha256_ungz: d.sha256_ungz.as_deref(),
+                mtime: d.mtime.as_deref(),
             }
-
-            match d
-                .path
-                .strip_prefix(&ns_dir)
-                .and_then(|r| r.strip_prefix('/'))
-            {
-                Some(file) if valid_file_name(file) && file != "CHECKSUMS" => {
-                    if distname::parse_as(file, &d.name).is_none() {
-                        p.push(format!(
-                            "{who}: file name {file:?} does not look like a release of {}",
-                            d.name
-                        ));
-                    }
-                }
-                _ => p.push(format!(
-                    "{who}: path {:?} must be a plain archive file name directly under {ns_dir}/",
-                    d.path
-                )),
-            }
+            .check(&who, &ns_dir, &mut p);
             if !paths.insert(d.path.as_str()) {
                 p.push(format!("{who}: path {:?} is used more than once", d.path));
             }
 
-            if !self.backends.contains_key(&d.backend) {
-                p.push(format!("{who}: backend {:?} is not defined", d.backend));
-            }
-            if !valid_object(&d.object) {
-                p.push(format!(
-                    "{who}: object {:?} is not a safe object name",
-                    d.object
-                ));
-            }
+            check_locator(&who, &self.backends, &d.backend, &d.object, &mut p);
 
             if d.provides.is_empty() {
                 p.push(format!("{who}: provides must list at least one package"));
@@ -491,29 +435,6 @@ impl Manifest {
                 if d.provides.contains_key(pkg) {
                     p.push(format!("{who}: package {pkg} is both provided and removed"));
                 }
-            }
-
-            for (field, value, len) in [
-                ("sha256", Some(&d.sha256), 64),
-                ("md5", d.md5.as_ref(), 32),
-                ("sha256_ungz", d.sha256_ungz.as_ref(), 64),
-                ("md5_ungz", d.md5_ungz.as_ref(), 32),
-            ] {
-                if value.is_some_and(|v| !valid_hex(v, len)) {
-                    p.push(format!("{who}: {field} must be {len} lowercase hex digits"));
-                }
-            }
-            if (d.md5_ungz.is_some() || d.sha256_ungz.is_some())
-                && !archive::is_gzip_name(d.file_name())
-            {
-                p.push(format!(
-                    "{who}: md5_ungz and sha256_ungz are only for gzip archives"
-                ));
-            }
-            if let Some(mtime) = &d.mtime
-                && !valid_date(mtime)
-            {
-                p.push(format!("{who}: mtime {mtime:?} must be YYYY-MM-DD"));
             }
 
             let policy = d.effective_policy();
@@ -559,6 +480,128 @@ impl Manifest {
     }
 }
 
+/// Rules for the `backends` of a manifest or a catalog.
+pub(crate) fn check_backends(backends: &BTreeMap<String, Backend>, p: &mut Vec<String>) {
+    for (name, backend) in backends {
+        if !valid_identifier(name) {
+            p.push(format!("backend name {name:?} is invalid"));
+        }
+        match backend {
+            Backend::Http {
+                base_url,
+                redirects,
+                ..
+            } => {
+                if !valid_http_url(base_url) || url::Url::parse(base_url).is_err() {
+                    p.push(format!(
+                        "backend {name}: base_url {base_url:?} must be an http(s) URL without query or fragment"
+                    ));
+                }
+                if let Some(policy) = redirects {
+                    for problem in policy.problems() {
+                        p.push(format!("backend {name}: redirects: {problem}"));
+                    }
+                    for a in &policy.allow {
+                        if let Some(b) = &a.backend
+                            && !valid_identifier(b)
+                        {
+                            p.push(format!(
+                                "backend {name}: redirects: backend name {b:?} for {} is invalid",
+                                a.host
+                            ));
+                        }
+                    }
+                }
+            }
+            Backend::Kv { store } => {
+                if !valid_identifier(store) {
+                    p.push(format!("backend {name}: store name {store:?} is invalid"));
+                }
+            }
+        }
+    }
+}
+
+/// Rules for where an artifact is stored.
+pub(crate) fn check_locator(
+    who: &str,
+    backends: &BTreeMap<String, Backend>,
+    backend: &str,
+    object: &str,
+    p: &mut Vec<String>,
+) {
+    if !backends.contains_key(backend) {
+        p.push(format!("{who}: backend {backend:?} is not defined"));
+    }
+    if !valid_object(object) {
+        p.push(format!(
+            "{who}: object {object:?} is not a safe object name"
+        ));
+    }
+}
+
+/// What a manifest and a catalog both record about an archive.
+pub(crate) struct Archive<'a> {
+    pub name: &'a str,
+    pub version: &'a str,
+    pub path: &'a str,
+    pub sha256: &'a str,
+    pub md5: Option<&'a str>,
+    pub md5_ungz: Option<&'a str>,
+    pub sha256_ungz: Option<&'a str>,
+    pub mtime: Option<&'a str>,
+}
+
+impl Archive<'_> {
+    pub fn check(&self, who: &str, ns_dir: &str, p: &mut Vec<String>) {
+        if self.version.is_empty() || self.version.chars().any(char::is_whitespace) {
+            p.push(format!("{who}: invalid version {:?}", self.version));
+        }
+
+        match self
+            .path
+            .strip_prefix(ns_dir)
+            .and_then(|r| r.strip_prefix('/'))
+        {
+            Some(file) if valid_file_name(file) && file != "CHECKSUMS" => {
+                if distname::parse_as(file, self.name).is_none() {
+                    p.push(format!(
+                        "{who}: file name {file:?} does not look like a release of {}",
+                        self.name
+                    ));
+                }
+            }
+            _ => p.push(format!(
+                "{who}: path {:?} must be a plain archive file name directly under {ns_dir}/",
+                self.path
+            )),
+        }
+
+        for (field, value, len) in [
+            ("sha256", Some(self.sha256), 64),
+            ("md5", self.md5, 32),
+            ("sha256_ungz", self.sha256_ungz, 64),
+            ("md5_ungz", self.md5_ungz, 32),
+        ] {
+            if value.is_some_and(|v| !valid_hex(v, len)) {
+                p.push(format!("{who}: {field} must be {len} lowercase hex digits"));
+            }
+        }
+        if (self.md5_ungz.is_some() || self.sha256_ungz.is_some())
+            && !archive::is_gzip_name(self.path)
+        {
+            p.push(format!(
+                "{who}: md5_ungz and sha256_ungz are only for gzip archives"
+            ));
+        }
+        if let Some(mtime) = self.mtime
+            && !valid_date(mtime)
+        {
+            p.push(format!("{who}: mtime {mtime:?} must be YYYY-MM-DD"));
+        }
+    }
+}
+
 fn check_upstream_path(who: &str, base: &UpstreamBase, ns_dir: &str, p: &mut Vec<String>) {
     if !valid_author_path(&base.path) {
         p.push(format!(
@@ -579,7 +622,7 @@ pub fn author_dir(id: &str) -> String {
     format!("{first}/{two}/{id}")
 }
 
-fn valid_author_id(id: &str) -> bool {
+pub(crate) fn valid_author_id(id: &str) -> bool {
     id.len() >= 2
         && id.as_bytes()[0].is_ascii_uppercase()
         && id
@@ -594,7 +637,7 @@ fn valid_identifier(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn valid_dist_name(s: &str) -> bool {
+pub(crate) fn valid_dist_name(s: &str) -> bool {
     !s.is_empty()
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes()
@@ -623,7 +666,7 @@ fn valid_author_path(s: &str) -> bool {
         && parts[3..].iter().all(|c| valid_file_name(c))
 }
 
-fn valid_object(s: &str) -> bool {
+pub(crate) fn valid_object(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with('/')
         && s.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
@@ -656,13 +699,13 @@ fn valid_http_url(s: &str) -> bool {
     }
 }
 
-fn valid_hex(s: &str, len: usize) -> bool {
+pub(crate) fn valid_hex(s: &str, len: usize) -> bool {
     s.len() == len
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn valid_date(s: &str) -> bool {
+pub(crate) fn valid_date(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 10
         && b[4] == b'-'

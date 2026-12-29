@@ -6,6 +6,7 @@
 //! what the overlay means.
 
 pub mod archive;
+pub mod catalog;
 pub mod checksums;
 pub mod distname;
 pub mod home;
@@ -15,6 +16,7 @@ pub mod redirect;
 pub mod route;
 pub mod version;
 
+pub use catalog::Catalog;
 pub use index::{Change, DistributionStatus, Index, Merged, decode_index, merge};
 pub use manifest::Manifest;
 pub use route::{Route, origin_url, route};
@@ -26,6 +28,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub enum Error {
     #[error("invalid manifest:\n  {}", .0.join("\n  "))]
     Manifest(Vec<String>),
+    #[error("invalid catalog:\n  {}", .0.join("\n  "))]
+    Catalog(Vec<String>),
     #[error("cannot apply overlay to upstream index:\n  {}", .0.join("\n  "))]
     Merge(Vec<String>),
     #[error("invalid upstream index: {0}")]

@@ -1,0 +1,59 @@
+{
+  "catalog_version": 1,
+  "namespace": "LOCAL",
+  "backends": {
+    "github": {
+      "type": "http",
+      "base_url": "https://github.com",
+      "delivery": "redirect"
+    },
+    "local-kv": {
+      "type": "kv",
+      "store": "distributions"
+    }
+  },
+  "artifacts": [
+    {
+      "name": "Foo-Bar",
+      "version": "1.24.1",
+      "path": "L/LO/LOCAL/Foo-Bar-1.24.1.tar.gz",
+      "backend": "github",
+      "object": "example/foo/releases/download/v1.24.1/Foo-Bar-1.24.1.tar.gz",
+      "sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+      "size": 1234,
+      "metadata": {
+        "object": "example/foo/releases/download/v1.24.1/Foo-Bar-1.24.1.json",
+        "sha256": "b5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c"
+      }
+    },
+    {
+      "name": "Personal-Tools",
+      "version": "0.01",
+      "path": "L/LO/LOCAL/Personal-Tools-0.01.tar.gz",
+      "backend": "local-kv",
+      "object": "Personal-Tools-0.01.tar.gz",
+      "sha256": "fcde2b2edba56bf408601fb721fe9b5c338d10ee429ea04fae5511b68fbf8fb9",
+      "md5": "37b51d194a7513e45b56f6524f2d51f2",
+      "mtime": "2026-11-26"
+    },
+    {
+      "name": "Personal-Tools",
+      "version": "0.001",
+      "path": "L/LO/LOCAL/Personal-Tools-0.001.tar.gz",
+      "backend": "local-kv",
+      "object": "Personal-Tools-0.001.tar.gz",
+      "sha256": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730"
+    },
+    {
+      "name": "Foo-Bar",
+      "version": "1.24.0",
+      "path": "L/LO/LOCAL/Foo-Bar-1.24.0.tar.gz",
+      "sha256": "bf07a7fbb825fc0aae7bf4a1177b2b31fcf8a3feeaf7092761e18c859ee52a9c",
+      "withdrawn": {
+        "date": "2026-12-01",
+        "category": "security",
+        "note": "Use 1.24.1 or later"
+      }
+    }
+  ]
+}
