@@ -32,13 +32,14 @@ The separate pointer is the central decision. A history list inside the manifest
 would be simpler, but a rollback would also roll back the history, every
 generation would carry a copy of it, and every request would parse it.
 
-Once there is a catalog, the manifest's own `backend` and `object` are no longer
+A separate setting, `catalog_mode`, says that the catalog is required (section
+5.1). From then on, the manifest's own `backend` and `object` are no longer
 used to serve artifacts. An old manifest can therefore neither bring back a
 withdrawn artifact nor point to storage that has since been retired.
 
 The manifest schema doesn't change. Builds without this feature ignore the new
-keys, so the catalog can be published before the new build is deployed. For the
-same reason, **going back to such a build ignores withdrawals and new
+keys, so they can be written before the new build is deployed. For the same
+reason, **going back to such a build ignores withdrawals and new
 locations**. Don't do that after the first withdrawal or storage move.
 
 ## 3. Observed behavior
@@ -56,7 +57,7 @@ Checked on 2026-12-29 unless noted.
 
 None of the four is listed in its author's current `CHECKSUMS`, so being able to
 download a historical public release doesn't mean that clients can verify it
-(section 5.2).
+(section 5.3).
 
 **Clients** (from their source, not from test runs):
 
@@ -158,7 +159,7 @@ added with a new `catalog_version` if someone needs it.
 
 ## 5. Serving
 
-With a catalog configured, every request for a `LOCAL` archive or its `.sha256`
+When the catalog is required, every request for a `LOCAL` archive or its `.sha256`
 is answered from the catalog, whether or not the release is active:
 
 | Catalog | Manifest | Response |
@@ -168,16 +169,16 @@ is answered from the catalog, whether or not the release is active:
 | Not listed | Not selected | 404 |
 | Not listed | Selected | 503: the catalog is probably older than the manifest |
 | Different digest | Selected | 503 |
-| Unreadable or invalid | Either | 503 |
+| Missing, unreadable or invalid | Either | 503 |
 
 - If the backend can't supply the artifact, the response is a 502, as today.
 - No case falls back to upstream, or to the manifest's own locator.
 - The 404, 410 and 503 responses are sent with `Cache-Control: no-store`, and the
   503 with `Retry-After`.
 - `CHECKSUMS` lists everything in the catalog that isn't withdrawn. It is a 503
-  if the catalog is unreadable, or if a selected release is missing from it or
-  has a different digest. A partial file would make `cpanm --verify` fail for a
-  misleading reason.
+  if the catalog is missing, unreadable or invalid, or if a selected release is
+  missing from it or has a different digest. A partial file would make
+  `cpanm --verify` fail for a misleading reason.
 
 **The index doesn't depend on the catalog.** If the catalog is broken, the index
 and public distributions still work, but no `LOCAL` archive can be installed, not
@@ -185,24 +186,51 @@ even an active one. That is deliberate: without the catalog, the server can't
 know that an archive hasn't been withdrawn. If a manifest that selects a withdrawn
 release is activated anyway, the index lists it, and downloading it is a 410.
 
-**Without a `catalog` key**, the overlay works as it does today. This is meant for
-overlays that have never had a catalog. The server can't tell that apart from a
-key deleted by mistake, so tools must never delete it. A failure to *read* the key
-is a 503.
-
 The cost is parsing the catalog for each `LOCAL` archive request. That is small
 next to a download, and index and upstream requests don't pay it. Measure it with
 a full-size catalog. If it matters, sharding (section 6) reduces it; a separate
 withdrawal list would be one more thing to keep consistent.
 
-### 5.1 Verifying bytes
+### 5.1 Catalog mode
+
+The Config Store key `catalog_mode` is separate from both the `catalog` pointer
+and the manifest generations:
+
+| `catalog_mode` | Behavior |
+|---|---|
+| `legacy` | Manifest-only routing, as today; the catalog isn't read |
+| `required` | As described above; a missing `catalog` key is a 503 |
+| Missing, unreadable or any other value | The same as `required` |
+
+Only an explicit `legacy` allows manifest-only routing. If `catalog` is deleted,
+with or without `catalog_mode`, `LOCAL` archives, `.sha256` and `CHECKSUMS` are
+503s. If only `catalog_mode` is deleted, the catalog is still used and nothing
+changes. Neither brings back a withdrawn artifact or a retired location. Nor does
+switching `active`, as the manifest has no say in the mode.
+
+The price is that an existing overlay must set `legacy` *before* it is upgraded.
+Otherwise its `LOCAL` archives are 503s until it does. The log message names the
+missing key, and the release notes must say this prominently.
+
+The change from `legacy` to `required` is one-way once an artifact has been
+withdrawn or moved. The tool refuses to go back if the catalog has a tombstone, or
+a locator that differs from one in a retained manifest, and it never deletes
+either key. Someone who sets `legacy` by hand can still bypass this, which is a
+deliberate act rather than an accident.
+
+If the `catalog` key is lost, restore it to the latest number, taken from the
+publisher's records and checked against the backup. Don't guess from the
+`catalog_<N>` keys that are there: the highest may be an interrupted publication,
+and an older one lacks tombstones.
+
+### 5.2 Verifying bytes
 
 Digests pin identity, but the server doesn't verify the bytes: a redirect
 bypasses it, and a proxied stream has been sent before its digest is known.
 Verification belongs in publishing and periodic audits
 ([#4](https://github.com/uperl/rust-cpan-overlay/issues/4)).
 
-### 5.2 Public paths
+### 5.3 Public paths
 
 Paths outside the overlay namespace are still delegated. Use an upstream that
 keeps deleted releases, such as `cpan.metacpan.org`. The overlay doesn't need
@@ -231,6 +259,7 @@ In a chain, each overlay needs a different namespace. An outer overlay using
 
 The catalog is numbered 1, 2, 3 and so on:
 
+- `catalog_mode`: `legacy` or `required` (section 5.1)
 - `catalog`: the current number
 - `catalog_<N>`: a small header with the number of parts, the SHA-256 of the
   joined parts, and the previous number and its SHA-256
@@ -401,12 +430,31 @@ both old generations answers 404 for a path that another location's index lists;
 Wait a fixed, configurable time in step 6, proposed as 5 minutes, and then check
 the new path. The check finds mistakes; it isn't a global readiness guarantee.
 
-### 9.3 Backfill
+### 9.3 Migration and backfill
+
+For an existing overlay:
+
+1. Set `catalog_mode` to `legacy`, and wait for propagation. The old build ignores
+   it.
+2. Deploy the new build. Check that active archives and `CHECKSUMS` still work.
+3. Backfill and publish catalog 1 as described below, and wait for propagation. It
+   isn't used yet, so the tool checks it: every release in the active manifest is
+   listed, and every artifact can be fetched and has the right digest.
+4. Update `catalog_mode` to `required`, and wait for propagation. Locations that
+   haven't seen it yet still serve the same bytes from the manifest.
+5. Check active and historical archives, `.sha256` and `CHECKSUMS`.
+6. Only now allow withdrawals and storage moves.
+
+Until step 6, setting `legacy` again undoes the migration safely. After the first
+withdrawal or storage move, problems are fixed by publishing a corrected catalog.
+
+A new overlay starts with `required` and an empty catalog 1, and never uses
+`legacy`. The Viceroy example does the same.
 
 The first catalog is the union of the releases in all manifest generations
-still in the Config Store. Check each against its backend. If two
-generations have different digests for a path, or different namespaces, stop and
-resolve it by hand.
+still in the Config Store. Check each against its backend. If two generations have
+different digests for a path, or different namespaces, stop and resolve it by
+hand.
 
 ### 9.4 Website
 
@@ -428,6 +476,14 @@ The homepage keeps showing active releases only. History belongs on the planned
 - **Unavailable catalog:** with a missing part, wrong digest or invalid JSON, all
   `LOCAL` archives and `CHECKSUMS` are 503s, while the index and public archives
   work.
+- **Deleted pointer after a withdrawal:** withdraw 1.0, select a manifest that
+  lists 1.0 with its old locator, and delete `catalog`. The archive, its
+  `.sha256`, all other `LOCAL` archives and `CHECKSUMS` are 503s, and no request
+  reaches the manifest's locator. The same with `catalog_mode` also deleted or
+  set to an unknown value. Switching `active` changes none of this. With only
+  `catalog_mode` deleted, 1.0 is still a 410 and other archives still work.
+- **Migration:** each step in section 9.3, including `legacy` with a catalog present,
+  and undoing step 4. The tool refuses `legacy` after a withdrawal or a move.
 - **Propagation:** each row of the table in section 9.2 that Viceroy can reproduce
   with mismatched pointers and parts.
 - **Publishing:** two publishers starting from N, where the second stops; a stale
@@ -445,9 +501,9 @@ The homepage keeps showing active releases only. History belongs on the planned
 
 1. **Catalog in core**: types, validation, transition checks, routing,
    `CHECKSUMS`.
-2. **Compute adapter**: load the catalog for `LOCAL` paths; 410 and 503 responses;
-   Viceroy tests. Depends on 1.
-3. **Backfill, validation and serialized publishing tool**, first as an example
+2. **Compute adapter**: `catalog_mode`; load the catalog for `LOCAL` paths; 410 and
+   503 responses; Viceroy tests. Depends on 1.
+3. **Migration, backfill, validation and serialized publishing tool**, first as an example
    program like `archive-metadata`. Depends on 1.
 4. **Client tests** with cpanm and Carton. Depends on 2.
 5. **Release metadata documents**: schema and generation. Depends on 1; needed by
@@ -467,9 +523,10 @@ Agreed in review of [#19](https://github.com/uperl/rust-cpan-overlay/pull/19):
 - The catalog starts in the Config Store.
 - Withdrawal reasons are public, and must be safe to publish.
 
-Proposed in response to that review:
+Added in response to that review:
 
 - The catalog is authoritative for location and withdrawal, also for active
   releases, and `LOCAL` archives are 503s without it.
 - The namespace is fixed after the first publication.
 - One serialized publisher for each overlay.
+- `catalog_mode` is explicit, and anything but `legacy` requires the catalog.
