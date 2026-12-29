@@ -1,7 +1,7 @@
 # Historical artifacts — Design Proposal
 
 **Issue:** [#3](https://github.com/uperl/rust-cpan-overlay/issues/3)  
-**Status:** Proposal, nothing here is implemented  
+**Status:** Accepted; the catalog format and its validation are in `cpan-overlay-core`, but nothing serves from it yet  
 **Date:** 2026-12-29
 
 ## 1. Problem
@@ -120,14 +120,23 @@ download a historical public release doesn't mean that clients can verify it
 - `backend` and `object` say where the bytes are now, and may change when
   storage moves. `path`, `sha256`, `name` and `version` never change.
 - `withdrawn` has a date, a `category` (`security`, `legal` or `other`) and an
-  optional `note`. All of it is public (section 8).
+  optional one-line `note`. All of it is public (section 8), and can be reworded
+  later. A withdrawn artifact has no `backend`, `object` or `metadata`.
 - `metadata` is optional and refers to a release document (section 7), so
-  provenance doesn't take up catalog space.
+  provenance doesn't take up catalog space. The document is in the same backend as
+  the archive. It can be added later or moved, but its digest doesn't change.
+- `size`, `mtime` and the other digests only describe the bytes, so mistakes in
+  them can be corrected.
+- Two records may refer to the same stored object only if they have the same digest.
+  This includes metadata documents.
+- Repeated backend names are errors, here and in the manifest. So are unknown fields. An older build then answers 503
+  rather than ignore something that matters, so deploy a build that knows a new
+  field before publishing a catalog that uses it.
 
 ### 4.1 Rules
 
 1. **Superset.** Every release in an activated manifest is already in the
-   catalog, with the same digest. Removing or replacing a release then needs no
+   catalog, with the same name, version and digest. Removing or replacing a release then needs no
    catalog change.
 2. **One digest per path, forever.** This includes withdrawn paths.
 3. **Records are never deleted.** Withdrawal leaves a tombstone, and a tombstone
@@ -264,6 +273,13 @@ The catalog is numbered 1, 2, 3 and so on:
 - `catalog_<N>`: a small header with the number of parts, the SHA-256 of the
   joined parts, and the previous number and its SHA-256
 - `catalog_<N>_0` …: the catalog JSON, split into values
+
+```json
+{"parts": 2, "sha256": "…", "previous": {"number": 11, "sha256": "…"}}
+```
+
+Only catalog 1 has no `previous`. The catalog JSON is written as ASCII, with other
+characters escaped, so that it can be split anywhere.
 
 The server checks the joined parts against the header. Missing or mixed parts, for
 example during propagation, are therefore detected, and give a 503.
