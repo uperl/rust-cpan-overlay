@@ -108,7 +108,8 @@ whole new catalog with `--catalog`; then nothing is added.
 
 **Once `catalog_mode` is `required`, don't switch `active` by hand to a manifest with new
 releases.** Their archives and the overlay's `CHECKSUMS` would be 503s. If that happened,
-`catalog publish --activate` with that generation adds what is missing.
+`catalog publish --activate` with that generation adds what is missing. If that is
+interrupted, use `--resume`, which also waits and checks again.
 
 **Run only one publisher at a time
 for each overlay.** In GitHub Actions, for example:

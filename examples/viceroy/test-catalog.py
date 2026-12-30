@@ -605,6 +605,9 @@ def the_life_of_an_overlay_with_the_tool(w):
         live.now().lists(two, three)
         live.now().refuses(410, one)
         live.now().public_works(three)
+        # Finished, but it can be checked again.
+        assert "published already" in live.tool("publish", "--activate", "t-2")
+        assert "1 archives as expected" in live.tool("publish", "--activate", "t-2", "--resume")
         live.tool("publish", "--activate", "t-1")
         live.now().serves(two, three)
         live.now().public_works(two)
