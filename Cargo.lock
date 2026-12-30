@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "cpan-overlay-compute"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cpan-overlay-core",
  "fastly",
@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "cpan-overlay-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cpan-distribution-extractor",
  "cpan-distribution-meta",
