@@ -140,6 +140,11 @@ class Client:
 
     # Carton
 
+    def asked_publicly_for(self, path):
+        """Whether both public mirrors were told this path, without encryption."""
+        asked = [u.replace("//authors", "/authors") for u in self.public.seen]
+        return all(f"{mirror}/authors/id/{path}" in asked for mirror in FALLBACK)
+
     def lock(self, o, name, version):
         """Install what the index has now, and keep only the snapshot of that."""
         (self.project / "cpanfile").write_text(f"requires '{name}';\n")
@@ -263,9 +268,7 @@ def carton_fails_on_a_withdrawn_release(w):
                     ok, out = client.carton(o, *options)
                     assert not ok and client.installed("Foo") is None, (options, out)
                     # Then it asks public mirrors for the same path.
-                    asked = [u.replace("//authors", "/authors") for u in client.public.seen]
-                    for mirror in FALLBACK:
-                        assert mirror + path in asked, asked
+                    assert client.asked_publicly_for(one["path"]), client.public.seen
         # Which is why the namespace must not be a real author's: whatever they
         # have there is installed.
         for mirror in FALLBACK:
@@ -275,6 +278,31 @@ def carton_fails_on_a_withdrawn_release(w):
         with overlay(w, w.manifest(two), c) as o:
             ok, out = client.carton(o, "--deployment")
             assert ok and "from someone else" in client.installed("Foo"), out
+
+
+@test
+def carton_names_private_releases_to_public_mirrors(w):
+    """Whenever it can't get one from the overlay, and not only if withdrawn."""
+    one = put(w, "Foo", "1.0")
+    m, c = w.manifest(one), w.catalog(one)
+    broken = settings(m, c)
+    del broken["catalog_1_0"]
+    with Client() as client:
+        with overlay(w, m, c) as o:
+            client.lock(o, "Foo", "1.0")
+            client.reproduces(o, "Foo", "1.0")
+        # The overlay is gone.
+        ok, out = client.carton(o, "--deployment")
+        assert not ok and client.asked_publicly_for(one["path"]), (client.public.seen, out)
+        # Its settings are broken, or its storage is.
+        with Overlay(w, broken) as o:
+            o.refuses(503, one)
+            ok, out = client.carton(o, "--deployment")
+            assert not ok and client.asked_publicly_for(one["path"]), (client.public.seen, out)
+        w.old.files.clear()
+        with overlay(w, m, c) as o:
+            ok, out = client.carton(o, "--deployment")
+            assert not ok and client.asked_publicly_for(one["path"]), (client.public.seen, out)
 
 
 @test

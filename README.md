@@ -270,10 +270,19 @@ index no longer has:
 `carton install` reproduces a `cpanfile.snapshot` with any of those that can be
 downloaded. A snapshot has no digests, and Carton doesn't verify archives.
 
-If the overlay doesn't have an archive, Carton asks `cpan.metacpan.org` and
-`backpan.perl.org` for the same path, and installs what they have. For a withdrawn one
-they have nothing, because `LOCAL` is reserved for local use, so it fails. **Never use
-a real PAUSE ID as the namespace:** then that author's archive could be installed instead.
+**Carton falls back to public mirrors.** If it can't get an archive from the overlay, it
+asks `cpan.metacpan.org` and `backpan.perl.org` for the same path. This happens when the
+archive is withdrawn, but also during an outage or after any other failed download. Two
+things follow:
+
+* **It tells them what you use.** The path has the name and version of the distribution,
+  which can be private even though the mirrors can't provide it, and it is sent over
+  plain HTTP. Carton 1.0.35 has no option to turn this off. If that matters, block those
+  two hosts where Carton runs, or don't put anything sensitive in distribution names.
+* **It installs what they have.** With the namespace `LOCAL` that is nothing, because the
+  name is reserved for local use, and so the installation fails. Keep `LOCAL`. With a real
+  PAUSE ID, that author's archive could be installed instead, and an ID that nobody has
+  today can be registered later.
 
 ### HTTP backends: delivery and redirects
 

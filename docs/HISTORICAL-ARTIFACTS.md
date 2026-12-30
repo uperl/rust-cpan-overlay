@@ -69,7 +69,10 @@ cpanm 1.7049 and Carton 1.0.35):
   mirrors for the same path. The reserved `LOCAL` namespace is what stops that
   finding other bytes. An overlay with a *real* PAUSE ID as its namespace
   doesn't have this protection: Carton installs what a public mirror has there. A
-  snapshot has no digests to notice that.
+  snapshot has no digests to notice that. The same goes for an ID that isn't
+  registered yet. With any namespace, `LOCAL` included, the mirrors learn the path, and so the
+  name and version of a private distribution, over plain HTTP. This happens after
+  every failed download, such as in an outage, and not only after a withdrawal.
 
 **Platform.**
 
