@@ -1,7 +1,7 @@
 # Historical artifacts — Design Proposal
 
 **Issue:** [#3](https://github.com/uperl/rust-cpan-overlay/issues/3)  
-**Status:** Accepted; the server side is implemented, but the tools to migrate and publish are not  
+**Status:** Accepted; the server side, backfill and validation are implemented, but the tools to publish are not  
 **Date:** 2026-12-29
 
 ## 1. Problem
@@ -161,8 +161,13 @@ download a historical public release doesn't mean that clients can verify it
 
 A validator compares the old catalog, the new catalog and the manifest, and
 rejects a violation before publication. The server can't enforce history, since
-it sees only the current catalog. Manifests are not compared with earlier ones, so
-nothing notices when an upstream backend that no catalog uses gets another origin.
+it sees only the current catalog.
+
+The validator also compares a manifest with the generations in the Config Store. A
+Fastly backend that the active generation uses keeps its origin, and so does one that
+only older generations use. In `legacy` mode this covers all backends of the
+manifests, and otherwise the upstream backend and those it redirects to. Generations
+that have been deleted can't be compared, so choose a new name when in doubt.
 
 ### 4.2 Namespace
 
@@ -486,7 +491,13 @@ A new overlay starts with `required` and an empty catalog 1, and never uses
 The first catalog is the union of the releases in all manifest generations
 still in the Config Store. Check each against its backend. If two generations have
 different digests for a path, or different namespaces, stop and resolve it by
-hand.
+hand. If they only have different locations for the same bytes, the active generation
+decides, or else the newest that has the release; verification shows whether that is
+right. Also stop if a release needs a backend that has since got another
+`base_url`: its old location needs a new name.
+
+A generation that can't be read stops the backfill too, as it may be the only record
+of a release. Leaving it out must be asked for.
 
 ### 9.4 Website
 

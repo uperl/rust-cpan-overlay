@@ -14,6 +14,9 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// The default overlay author namespace (`L/LO/LOCAL`), reserved for local use.
 pub const DEFAULT_NAMESPACE: &str = "LOCAL";
 
+/// The key of the generation to serve, e.g. `2026-11-26.1`.
+pub const ACTIVE_KEY: &str = "active";
+
 /// Backends by logical name. A manifest and a catalog each have their own, and
 /// the same name can mean different places in them.
 pub type Backends = BTreeMap<String, Backend>;
@@ -305,6 +308,47 @@ impl Manifest {
         Ok(manifest)
     }
 
+    /// Load a generation from a store of settings, given how to read a key.
+    /// Also returns the exact JSON. With dots in the name replaced by `_`, it is
+    /// stored as
+    ///
+    /// * `manifest_<generation>`: the manifest JSON, or
+    /// * `manifest_<generation>_parts` = N plus `manifest_<generation>_0` ..
+    ///   `manifest_<generation>_<N-1>`, concatenated, for manifests larger than
+    ///   one Config Store value.
+    pub fn load<E: std::fmt::Display>(
+        generation: &str,
+        get: impl Fn(&str) -> Result<Option<String>, E>,
+    ) -> Result<(Self, String), String> {
+        let get = |key: &str| get(key).map_err(|e| e.to_string());
+        if generation.is_empty()
+            || !generation
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        {
+            return Err(format!("invalid generation name {generation:?}"));
+        }
+        let key = format!("manifest_{}", generation.replace('.', "_"));
+        let json = match get(&format!("{key}_parts"))? {
+            Some(n) => {
+                let n: usize = n
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("{key}_parts is not a number"))?;
+                let mut json = String::new();
+                for i in 0..n {
+                    json.push_str(
+                        &get(&format!("{key}_{i}"))?.ok_or(format!("missing {key}_{i}"))?,
+                    );
+                }
+                json
+            }
+            None => get(&key)?.ok_or(format!("missing {key}"))?,
+        };
+        let manifest = Manifest::from_json(&json).map_err(|e| e.to_string())?;
+        Ok((manifest, json))
+    }
+
     /// The author directory for custom artifacts, e.g. `L/LO/LOCAL`.
     pub fn namespace_dir(&self) -> String {
         author_dir(&self.namespace)
@@ -572,6 +616,18 @@ pub(crate) fn add_origin(all: &mut Origins, name: &str, origin: String, p: &mut 
 fn origin(url: &str) -> Option<String> {
     let url = url::Url::parse(url).ok()?;
     Some(url.origin().ascii_serialization())
+}
+
+/// What an object name in a backend refers to, to compare locations: two names
+/// can mean the same place. `None` if there is no such backend.
+pub(crate) fn place(backends: &Backends, backend: &str, object: &str) -> Option<String> {
+    Some(match backends.get(backend)? {
+        Backend::Http { base_url, .. } => {
+            let url = crate::origin_url(base_url, object, None);
+            url::Url::parse(&url).map_or(url, String::from)
+        }
+        Backend::Kv { store } => format!("KV store {store}, key {object}"),
+    })
 }
 
 /// Rules for a list of origins that is not derived from backends.

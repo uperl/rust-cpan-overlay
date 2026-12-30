@@ -12,6 +12,7 @@ pub mod distname;
 pub mod home;
 pub mod index;
 pub mod manifest;
+pub mod publish;
 pub mod published;
 pub mod redirect;
 pub mod route;

@@ -19,3 +19,7 @@ url.workspace = true
 [[example]]
 name = "archive-metadata"
 test = true
+
+[[example]]
+name = "catalog"
+test = true
