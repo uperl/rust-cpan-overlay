@@ -85,6 +85,7 @@ use cpan_overlay_core::publisher::edit::{self, Leftover, Move, Selection};
 use cpan_overlay_core::publisher::migrate::{self, Migration};
 use cpan_overlay_core::publisher::{self, Environment, Publication, Select};
 use cpan_overlay_core::redirect::{self, Hop, Reply, Url};
+use cpan_overlay_core::release::Document;
 use cpan_overlay_core::{Prefix, origin_url, sha256_hex};
 use serde::de::DeserializeOwned;
 
@@ -823,16 +824,10 @@ fn verify(catalog: &Catalog, stores: &BTreeMap<String, PathBuf>) -> Result<Strin
                         .err()
                         .unwrap_or_default();
                     if let Some(m) = &a.metadata {
-                        match fetch(backend, &m.object, stores).map(|b| sha256_hex(&b)) {
-                            Ok(sha256) if sha256 == m.sha256 => {}
-                            Ok(sha256) => {
-                                found.push(format!(
-                                    "metadata has SHA-256 {sha256}, not {}",
-                                    m.sha256
-                                ));
-                            }
-                            Err(e) => found.push(format!("metadata: {e}")),
-                        }
+                        let checked = fetch(backend, &m.object, stores)
+                            .map_err(|e| vec![format!("metadata: {e}")])
+                            .and_then(|bytes| check_document(a, &m.sha256, &bytes));
+                        found.extend(checked.err().unwrap_or_default());
                     }
                     let found = found.into_iter().map(|e| format!("{}: {e}", a.path));
                     problems.lock().unwrap().extend(found);
@@ -846,6 +841,17 @@ fn verify(catalog: &Catalog, stores: &BTreeMap<String, PathBuf>) -> Result<Strin
     }
     problems.sort();
     Err(problems)
+}
+
+/// Check the bytes of a metadata document, and that it is about this archive.
+fn check_document(a: &Artifact, want: &str, bytes: &[u8]) -> Result<(), Problems> {
+    let sha256 = sha256_hex(bytes);
+    if sha256 != want {
+        return Err(vec![format!("metadata has SHA-256 {sha256}, not {want}")]);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|e| vec![format!("metadata: {e}")])?;
+    let wrong = |p: Problems| p.into_iter().map(|e| format!("metadata: {e}")).collect();
+    Document::from_json(text, a).map(drop).map_err(wrong)
 }
 
 /// Get an object the way the overlay or its clients would.
@@ -979,6 +985,8 @@ mod tests {
         serve_with(move |path| match path {
             "/files/good" => (200, "", ARCHIVE.into()),
             "/files/other" => (200, "", b"other".into()),
+            "/files/document" => (200, "", document("0.0").into()),
+            "/files/document-of-another" => (200, "", document("0.7").into()),
             "/files/moved" => (302, "Location: /files/good\r\n", Vec::new()),
             "/files/busy" if busy > 0 => (200, "", ARCHIVE.into()),
             "/files/busy" => {
@@ -987,6 +995,18 @@ mod tests {
             }
             _ => (404, "", b"no".into()),
         })
+    }
+
+    /// Metadata of what `catalog` calls Personal-Tools.
+    fn document(version: &str) -> String {
+        json!({
+            "metadata_version": 1, "name": "Personal-Tools", "version": version,
+            "path": format!("L/LO/LOCAL/Personal-Tools-{version}.tar.gz"),
+            "sha256": sha256_hex(ARCHIVE), "kind": "personal",
+            "provides": {"Personal::Tools": version},
+            "prerequisites": {"status": "unknown"},
+        })
+        .to_string()
     }
 
     fn serve_with(mut answer: impl FnMut(&str) -> Answer + Send + 'static) -> String {
@@ -1192,18 +1212,27 @@ mod tests {
     fn verifies_metadata() {
         let backend = json!({"type": "http", "base_url": format!("{}/files", serve())});
         let mut c = catalog(backend, &["good"]);
-        let metadata = |object: &str| {
-            let sha256 = sha256_hex(b"other");
-            serde_json::from_value(json!({"object": object, "sha256": sha256})).unwrap()
+        let mut verify_with = |object: &str, bytes: &[u8]| {
+            let m = json!({"object": object, "sha256": sha256_hex(bytes)});
+            c.artifacts[0].metadata = serde_json::from_value(m).unwrap();
+            verify(&c, &BTreeMap::new())
         };
-        c.artifacts[0].metadata = metadata("other");
-        verify(&c, &BTreeMap::new()).unwrap();
-        c.artifacts[0].metadata = metadata("good");
-        let err = verify(&c, &BTreeMap::new()).unwrap_err();
-        assert!(err[0].contains("metadata has SHA-256"), "{err:?}");
-        c.artifacts[0].metadata = metadata("gone");
-        let err = verify(&c, &BTreeMap::new()).unwrap_err();
-        assert!(err[0].contains("metadata: http"), "{err:?}");
+        let right = document("0.0");
+        verify_with("document", right.as_bytes()).unwrap();
+        for (object, bytes, want) in [
+            ("good", right.as_bytes(), "metadata has SHA-256"),
+            ("gone", right.as_bytes(), "metadata: http"),
+            // The digest is right, but not what has it.
+            ("other", b"other", "metadata: expected value"),
+            (
+                "document-of-another",
+                document("0.7").as_bytes(),
+                "metadata: version is 0.7, but 0.0",
+            ),
+        ] {
+            let err = verify_with(object, bytes).unwrap_err();
+            assert!(err.join("\n").contains(want), "{object}: {err:?}");
+        }
     }
 
     #[test]

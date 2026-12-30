@@ -1,0 +1,315 @@
+//! The metadata document of one release: what a MetaCPAN-like API needs to know
+//! about it, but routing doesn't. See section 7 of `docs/HISTORICAL-ARTIFACTS.md`.
+//!
+//! A document is stored next to the archive, and the catalog has its SHA-256, so
+//! **it can never be changed after it was published**.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::catalog::Artifact;
+use crate::manifest::{self, Distribution, Kind, Patch, Source, UpstreamBase};
+
+/// The only version of the documents this build understands.
+pub const METADATA_VERSION: u32 = 1;
+
+/// Version ranges by module, by relationship (`requires`), by phase (`runtime`).
+/// `perl` is the required Perl version.
+pub type Phases = BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>;
+
+/// What is known about a release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Document {
+    pub metadata_version: u32,
+    pub name: String,
+    pub version: String,
+    /// Path relative to `authors/id/`, as in the catalog.
+    pub path: String,
+    /// Lowercase hex SHA-256 of the archive, not of this document.
+    pub sha256: String,
+    /// Publication date as `YYYY-MM-DD`, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    pub kind: Kind,
+    /// The release that a patched one is based on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<UpstreamBase>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patches: Vec<Patch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
+    /// Package name to version (`null` for `undef`), as in the manifest.
+    pub provides: BTreeMap<String, Option<String>>,
+    pub prerequisites: Prerequisites,
+    /// What else the archive's META file says, if it has a readable one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<About>,
+}
+
+/// Prerequisites, and how much of them is known. There is no way to leave the
+/// status out, or to have a list together with `unknown`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Prerequisites {
+    /// These are all. A phase that isn't there has none.
+    Complete(Known),
+    /// These are declared, but configuring the release can change them.
+    Dynamic(Known),
+    /// Nothing is known, which doesn't mean that there are none.
+    // Not a unit variant: serde would ignore other fields then.
+    Unknown {},
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Known {
+    pub phases: Phases,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub optional_features: BTreeMap<String, Feature>,
+}
+
+/// More prerequisites, for something that a user may choose.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Feature {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub phases: Phases,
+}
+
+/// Descriptive fields of a META file, with their names and values from version 2
+/// of its specification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct About {
+    #[serde(rename = "abstract", default, skip_serializing_if = "Option::is_none")]
+    pub abstract_: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub author: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub license: Vec<String>,
+    /// `stable`, `testing` or `unstable`.
+    pub release_status: String,
+}
+
+impl Document {
+    /// Describe `artifact`, of which `described` is the manifest entry. What they
+    /// both have must be the same: see [`Document::check`].
+    pub fn new(
+        artifact: &Artifact,
+        described: &Distribution,
+        prerequisites: Prerequisites,
+        about: Option<About>,
+    ) -> Result<Self, Vec<String>> {
+        let document = Document {
+            metadata_version: METADATA_VERSION,
+            name: described.name.clone(),
+            version: described.version.clone(),
+            path: described.path.clone(),
+            sha256: described.sha256.clone(),
+            // The catalog's can be a correction.
+            date: artifact.mtime.clone().or_else(|| described.mtime.clone()),
+            kind: described.kind,
+            upstream: described.upstream.clone(),
+            patches: described.patches.clone(),
+            source: described.source.clone(),
+            provides: described.provides.clone(),
+            prerequisites,
+            about,
+        };
+        document.check(artifact)?;
+        Ok(document)
+    }
+
+    /// Parse a document, and check that it is about `artifact`.
+    pub fn from_json(text: &str, artifact: &Artifact) -> Result<Self, Vec<String>> {
+        let one = |e: String| vec![e];
+        let raw: serde_json::Value = serde_json::from_str(text).map_err(|e| one(e.to_string()))?;
+        match raw.get("metadata_version").and_then(|v| v.as_u64()) {
+            Some(v) if v == u64::from(METADATA_VERSION) => {}
+            Some(v) => {
+                return Err(one(format!(
+                    "unsupported metadata_version {v} (this build supports {METADATA_VERSION})"
+                )));
+            }
+            None => return Err(one("missing or non-integer metadata_version".into())),
+        }
+        // From the text, not `raw`, which has already lost duplicate fields.
+        let document: Document = serde_json::from_str(text).map_err(|e| one(e.to_string()))?;
+        document.check(artifact)?;
+        Ok(document)
+    }
+
+    /// The text to publish. It is the same whenever the document is.
+    pub fn to_json(&self) -> String {
+        let mut json = serde_json::to_string_pretty(self).expect("only strings as keys");
+        json.push('\n');
+        json
+    }
+
+    /// Check that this is about `artifact`, and consistent. The date isn't
+    /// compared, since the catalog's can be corrected.
+    pub fn check(&self, artifact: &Artifact) -> Result<(), Vec<String>> {
+        let mut p = Vec::new();
+        for (field, is, want) in [
+            ("name", &self.name, &artifact.name),
+            ("version", &self.version, &artifact.version),
+            ("path", &self.path, &artifact.path),
+            ("sha256", &self.sha256, &artifact.sha256),
+        ] {
+            if is != want {
+                p.push(format!("{field} is {is}, but {want} in the catalog"));
+            }
+        }
+        if let Some(date) = &self.date
+            && !manifest::valid_date(date)
+        {
+            p.push(format!("date {date:?} is not YYYY-MM-DD"));
+        }
+        if (self.kind == Kind::Patched) != self.upstream.is_some() {
+            p.push("patched releases have an upstream base, and personal ones don't".into());
+        }
+        if self.provides.is_empty() {
+            p.push("provides is empty".into());
+        }
+        for package in self.provides.keys() {
+            if !manifest::valid_package(package) {
+                p.push(format!("invalid package name {package:?}"));
+            }
+        }
+        if p.is_empty() { Ok(()) } else { Err(p) }
+    }
+}
+
+/// Where the document of an archive is stored: next to it, with `.json` instead
+/// of the archive's extension.
+pub fn object_name(archive: &str) -> String {
+    format!("{}.json", crate::distname::stem(archive).unwrap_or(archive))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Catalog, Manifest};
+    use serde_json::{Value, json};
+
+    fn artifact(i: usize) -> Artifact {
+        let c = Catalog::from_json(include_str!("../tests/fixtures/catalog.json")).unwrap();
+        c.artifacts[i].clone()
+    }
+
+    fn described(i: usize) -> Distribution {
+        let m = Manifest::from_json(include_str!("../tests/fixtures/manifest.json")).unwrap();
+        m.releases().nth(i).unwrap().clone()
+    }
+
+    fn known() -> Known {
+        serde_json::from_value(json!({
+            "phases": {"runtime": {"requires": {"perl": "5.010", "Carp": "0"}}}
+        }))
+        .unwrap()
+    }
+
+    fn document(prerequisites: Prerequisites) -> Document {
+        Document::new(&artifact(0), &described(0), prerequisites, None).unwrap()
+    }
+
+    fn value(d: &Document) -> Value {
+        serde_json::from_str(&d.to_json()).unwrap()
+    }
+
+    #[test]
+    fn describes_a_release() {
+        let d = document(Prerequisites::Dynamic(known()));
+        let v = value(&d);
+        assert_eq!(v["kind"], "patched");
+        assert_eq!(v["upstream"]["version"], "1.24");
+        assert_eq!(v["patches"][0]["summary"], "Fix Perl 5.42 compatibility");
+        assert_eq!(v["patches"][0].get("pull_request_url"), None);
+        assert_eq!(v["source"]["revision"], "abc123");
+        assert_eq!(v["provides"]["Foo::Bar"], "1.24.1");
+        assert_eq!(v.get("date"), None);
+        assert_eq!(
+            v["prerequisites"],
+            json!({
+                "status": "dynamic",
+                "phases": {"runtime": {"requires": {"perl": "5.010", "Carp": "0"}}}
+            })
+        );
+        assert_eq!(Document::from_json(&d.to_json(), &artifact(0)), Ok(d));
+
+        let personal = Document::new(&artifact(1), &described(1), Prerequisites::Unknown {}, None);
+        assert_eq!(personal.unwrap().date.as_deref(), Some("2026-11-26"));
+    }
+
+    #[test]
+    fn unknown_is_not_an_empty_list() {
+        let none = value(&document(Prerequisites::Complete(Known::default())));
+        assert_eq!(
+            none["prerequisites"],
+            json!({"status": "complete", "phases": {}})
+        );
+        let unknown = value(&document(Prerequisites::Unknown {}));
+        assert_eq!(unknown["prerequisites"], json!({"status": "unknown"}));
+
+        for wrong in [
+            json!({"status": "unknown", "phases": {}}),
+            json!({"status": "complete"}),
+            json!({"status": "dynamic"}),
+            json!({"phases": {}}),
+            json!({"status": "complete", "phases": {}, "note": "x"}),
+        ] {
+            let mut v = none.clone();
+            v["prerequisites"] = wrong.clone();
+            let read = Document::from_json(&v.to_string(), &artifact(0));
+            assert!(read.is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn rejects_what_is_wrong() {
+        let good = value(&document(Prerequisites::Unknown {}));
+        for (field, wrong, want) in [
+            (
+                "metadata_version",
+                json!(2),
+                "unsupported metadata_version 2",
+            ),
+            ("metadata_version", json!("1"), "non-integer"),
+            ("name", json!("Foo"), "name is Foo, but Foo-Bar"),
+            ("version", json!("1"), "version is 1, but 1.24.1"),
+            ("path", json!("L/LO/LOCAL/x.zip"), "path is"),
+            ("sha256", json!("0"), "sha256 is 0"),
+            ("date", json!("today"), "date"),
+            ("kind", json!("personal"), "upstream base"),
+            ("upstream", Value::Null, "upstream base"),
+            ("provides", json!({}), "provides is empty"),
+            ("provides", json!({"a b": null}), "invalid package name"),
+            ("extra", json!(1), "unknown field"),
+        ] {
+            let mut v = good.clone();
+            v[field] = wrong;
+            let err = Document::from_json(&v.to_string(), &artifact(0)).unwrap_err();
+            assert!(err.join("\n").contains(want), "{field}: {err:?}");
+        }
+        // Of another release.
+        let other = Document::new(&artifact(1), &described(0), Prerequisites::Unknown {}, None);
+        assert_eq!(other.unwrap_err().len(), 4);
+    }
+
+    #[test]
+    fn is_stored_next_to_the_archive() {
+        assert_eq!(
+            object_name("a/b.c/Foo-1.24.1.tar.gz"),
+            "a/b.c/Foo-1.24.1.json"
+        );
+        assert_eq!(object_name("Foo-1.0.zip"), "Foo-1.0.json");
+        assert_eq!(object_name("a.b/blob"), "a.b/blob.json");
+        // As in the example in the design.
+        let a = artifact(0);
+        assert_eq!(object_name(&a.object.unwrap()), a.metadata.unwrap().object);
+    }
+}

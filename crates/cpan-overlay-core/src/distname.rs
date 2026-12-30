@@ -48,14 +48,19 @@ pub fn readings(path: &str) -> impl Iterator<Item = DistInfo<'_>> {
     literal.into_iter().chain(joined)
 }
 
+/// `path` without the extension of an archive, if it has one.
+pub(crate) fn stem(path: &str) -> Option<&str> {
+    EXTENSIONS.iter().find_map(|ext| {
+        path.len()
+            .checked_sub(ext.len())
+            .filter(|&n| path[n..].eq_ignore_ascii_case(ext))
+            .map(|n| &path[..n])
+    })
+}
+
 fn split_last(path: &str) -> Option<DistInfo<'_>> {
     let file = path.rsplit('/').next()?;
-    let stem = EXTENSIONS.iter().find_map(|ext| {
-        file.len()
-            .checked_sub(ext.len())
-            .filter(|&n| file[n..].eq_ignore_ascii_case(ext))
-            .map(|n| &file[..n])
-    })?;
+    let stem = stem(file)?;
     // The version starts after the last '-' that is followed by a digit or
     // by 'v' and a digit.
     let bytes = stem.as_bytes();
