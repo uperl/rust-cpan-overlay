@@ -1,7 +1,7 @@
 # MetaCPAN-compatible API — Design Proposal
 
 **Issues:** [#18](https://github.com/uperl/rust-cpan-overlay/issues/18), and the module index of [#24](https://github.com/uperl/rust-cpan-overlay/issues/24)  
-**Status:** Proposed; nothing is implemented  
+**Status:** Accepted; nothing is implemented  
 **Date:** 2026-12-30
 
 ## 1. Problem
@@ -26,7 +26,9 @@ only needs another base URL. `upt` already has that setting (`cpan.metacpan-base
    version, from the overlay's older releases and MetaCPAN together.
 4. **A module index in the Config Store**, next to the catalog, says what each older
    release provides. The publishing tool makes it, so there is nothing to upload.
-5. **Never guess.** What can't be answered completely is an error, and never a 404. A 404
+5. **Private names stay here.** MetaCPAN is never asked about a name that the overlay knows
+   to be private, even if the release that had it is long gone.
+6. **Never guess.** What can't be answered completely is an error, and never a 404. A 404
    means that there is no such release.
 
 Resolving names doesn't need the [metadata documents](HISTORICAL-ARTIFACTS.md#7-release-metadata).
@@ -58,8 +60,10 @@ mirror.
 **MetaCPAN's `download_url`:**
 
 - Without a version, it prefers the release with status `latest`. If a range excludes that,
-  the highest version with status `cpan` follows. Releases that are only on BackPAN are found
-  only with `==`: `Try::Tiny` `>=0.25,<0.32` is a 404, though 0.31 exists.
+  the highest version with status `cpan` follows.
+- Releases that are only on BackPAN are found only with `==`: `Try::Tiny` `>=0.25,<0.32` is a
+  404, though 0.31 exists. `dev=1` doesn't change that.
+- `==` also finds developer releases, with or without `dev=1`.
 - `version` in the answer is the version of the *release*. `HTTP::Request::Common` `==6.00`
   gives HTTP-Message 6.02, whose module still has version 6.00. So the answer doesn't say
   which module version was found.
@@ -67,8 +71,10 @@ mirror.
 - An invalid version is a 400.
 - One answer took 0.3 to 1.6 seconds, and is marked `cache-control: private`.
 
-**A nested `file/_search`** can exclude distributions and return the version of the module
-itself, in one query with one result.
+**A nested `file/_search`** returns the version of the module itself. With `collapse`, one query
+gives the best release of *each* distribution that has the module: for
+`HTTP::Request::Common`, those are HTTP-Message, libwww-perl, Apache-Test and mod_perl. It took
+about 2 seconds.
 
 **Sizes:** `release/{distribution}` was 74 to 81 kB for Try-Tiny, mostly test and
 metadata details that `upt` doesn't use.
@@ -103,37 +109,92 @@ MetaCPAN doesn't know what that overlay changes.
   the policy: an `until-newer` patch is inactive once upstream is newer.
 - **Covered:** a public distribution that is suppressed, or replaced by an active patched
   release.
+- **Gone:** a module that the merged index lacks because of the overlay. It is in `removes`
+  of an active patched release, or belongs to a suppressed distribution, and no `LOCAL` release
+  provides it.
 - **History:** `LOCAL` releases in the catalog that aren't active or withdrawn.
+- **Private:** a name that only the overlay has. Section 5.5 says how it knows.
 
 ### 5.2 `download_url/{module}`
 
-1. If an active `LOCAL` release provides the module, and its version fits, that is the
-   answer.
-2. Otherwise, the candidates are
-   - releases in the history with a version of the module that fits
-   - MetaCPAN's answer to the same question, unless its distribution is covered. If an active
-     `LOCAL` release provides the module, MetaCPAN isn't asked at all: the index has given the
-     module to the overlay, whichever public distributions have it too.
+**Is MetaCPAN a source at all?** Not for a module that
 
-   History only counts if a version was asked for. Without one, the answer has to agree with
-   the index.
-3. A public release with status `latest` is active, so it comes first. Otherwise the
-   highest version *of the module* wins. If they are equal, the overlay's own does.
-4. Without a candidate, it is a 404.
+- an active `LOCAL` release provides: the index has given it to the overlay, whichever public
+  distributions have it too
+- is gone, also if *another* public distribution once had it
+- is private
 
-| Example: public Foo-Bar 1.24 and 1.25, `LOCAL` 1.24.1 and 1.24.2 | Plain | `<1.24.2` | `==1.24` | `>=1.25` |
+For any other, MetaCPAN's candidates count, except those of covered distributions.
+
+**Which release?** The first of these rules that applies:
+
+1. **`dev=1`:** the highest version of all candidates: the active `LOCAL` release, the history
+   and MetaCPAN's. Being active is no advantage here. This is the one exception to "active first".
+2. **The active release**, if its version fits: the `LOCAL` one, or the public one with status
+   `latest`.
+3. **The highest version** among MetaCPAN's candidates and, if a version was asked for, in the
+   history.
+4. Otherwise, 404.
+
+A query without a version has to agree with the index about whether there is such a module. So
+without a version, the history only counts with `dev=1`, and only if the active `LOCAL`
+release or MetaCPAN has the module too. A module that is gone, or that only the history has, is
+a 404.
+
+"Highest" is about the version *of the module*. If those are equal, a `LOCAL` release wins over a
+public one, the active one over the history, and then the higher release version.
+
+**Examples.** Public Foo-Bar 1.24 and 1.25; `LOCAL` 1.2401 and 1.2402. All have `Foo::Bar`, with
+the version of the release:
+
+| `Foo::Bar` | Plain | `<1.2402` | `==1.24` | `>=1.25` |
 |---|---|---|---|---|
-| Patched, 1.24.2 active | 1.24.2 | 1.24.1 | 404 | 404 |
-| Not patched any more, public 1.25 active | 1.25 | 1.24.1 | 1.24 | 1.25 |
-| Suppressed, `LOCAL` releases in the history | 404 | 1.24.1 | 404 | 404 |
+| Patched, 1.2402 active | 1.2402 | 1.2401 | 404 | 404 |
+| Not patched any more, public 1.25 active | 1.25 | 1.2401 | 1.24 | 1.25 |
+| Suppressed, `LOCAL` releases in the history | 404 | 1.2401 | 404 | 404 |
 
 The 404s in the first row are deliberate. A patch says that the public release
 isn't good enough here, so finding it by version would undo the patch without anyone noticing.
 Whoever wants the original can name it: `release/AUTHOR/Foo-Bar-1.24`.
 
-`dev=1` works as on MetaCPAN: developer releases count too, and the highest version wins, also
-over the active one. For a `LOCAL` release, that is one with `_` or `-TRIAL` in its version.
-Without `dev`, those are only found with `==`, or if they are active.
+`Foo::Legacy` is in public Foo-Bar 1.24 and `LOCAL` 1.2401, each time with the version of the
+release. `LOCAL` 1.2402 has it in `removes`, and public 1.25 doesn't have it. Another public
+distribution, Old-Foo, has version 0.9 of it:
+
+| `Foo::Legacy` | Plain | `dev=1` | `>=1.0` | `==0.9` |
+|---|---|---|---|---|
+| 1.2402 active, and no other distribution in the index has it: gone | 404 | 404 | 1.2401 | 404 |
+| Not patched any more, and the index has Old-Foo for it | Old-Foo | 1.2401 | 1.2401 | Old-Foo |
+| Not patched any more, and the index doesn't have it: private (section 5.5) | 404 | 404 | 1.2401 | 404 |
+
+So an older `LOCAL` release can still be found by a version of a module that was removed later,
+as after a suppression. If that must not happen, the release has to be withdrawn.
+
+`dev=1`, with `LOCAL` 1.0 active, and 0.9 and 1.1_01 in the history:
+
+| `Foo::Bar` | Plain | `dev=1` | `>=1.0` | `>=1.0`, `dev=1` | `==1.1_01` |
+|---|---|---|---|---|---|
+| Personal, or patched | 1.0 | 1.1_01 | 1.0 | 1.1_01 | 1.1_01 |
+| Not active any more, but public, with 1.2 `latest` and 1.3_01 | 1.2 | 1.3_01 | 1.2 | 1.3_01 | 1.1_01 |
+| Not active any more, and private | 404 | 404 | 1.0 | 1.1_01 | 1.1_01 |
+
+With `dev=1`, an older stable release can win as well, if somebody went back to a lower version.
+MetaCPAN does the same.
+
+**Which releases are eligible?**
+
+| Query | Public, by MetaCPAN's status | `LOCAL` |
+|---|---|---|
+| Plain | `latest`, `cpan`; no developer releases | The active one |
+| Range | The same | The active one, and the history without developer releases |
+| `dev=1`, plain or with a range | `latest`, `cpan`; with developer releases | The active one, and the history |
+| Exact (`==`) | `latest`, `cpan`, `backpan`; with developer releases | The active one, and the history |
+
+- That is MetaCPAN's own rule. So a range doesn't promise the highest version that ever existed:
+  one that is only on BackPAN isn't considered. `upt project` needs another query for
+  that (section 10).
+- The history has no BackPAN: what isn't withdrawn can be downloaded.
+- A `LOCAL` developer release is one with `_` or `-TRIAL` in its version.
 
 A module without a version (`undef`) counts as 0. Versions are compared as Perl does,
 and ranges are parsed by the rules that metadata documents already use, after
@@ -143,11 +204,11 @@ undoing the `===` problem. An invalid one is a 400.
 
 | Query | Answer |
 |---|---|
-| `download_url/distribution/{distribution}` | The same, with distribution names and versions. Needs only the catalog. |
-| `release/{distribution}` | The active `LOCAL` release. 404 if suppressed. Otherwise MetaCPAN's. |
-| `module/{module}` | The same for the release that provides the module. |
-| `release/{author}/{release}` | By identity: `LOCAL` ones from the catalog, and 410 if withdrawn; all others from MetaCPAN, covered or not. |
-| `POST release/_search` | Forwarded if it is only about the distribution `perl`, and that isn't covered. |
+| `download_url/distribution/{distribution}` | The same, with distribution names and versions. MetaCPAN is no source if the distribution is active in the overlay, suppressed or private. |
+| `release/{distribution}` | The active `LOCAL` release. 404 if suppressed or private. Otherwise MetaCPAN's. |
+| `module/{module}` | The active `LOCAL` release that provides it. 404 if gone or private. Otherwise MetaCPAN's; if that is covered, 404. |
+| `release/{author}/{release}` | By identity: `LOCAL` ones from the catalog, and 410 if withdrawn; all others from MetaCPAN, covered or not, but 404 if the distribution is private. |
+| `POST release/_search` | Only the two queries for the distribution `perl` that `upt` sends, if that isn't covered. |
 | Anything else | 501, with a message that says so |
 
 ### 5.4 Asking MetaCPAN
@@ -155,15 +216,54 @@ undoing the `===` problem. An invalid one is a 400.
 Usually MetaCPAN gets the same `download_url` query, and its answer is returned
 unchanged. Two cases need more:
 
-- Its answer is covered. Another distribution may also have the module, so the overlay
-  asks again with a search that leaves out covered distributions.
-- Its answer isn't `latest`, and the history has a candidate. Comparing them needs the
-  module's version, which that search returns too.
+- Its answer is covered. Another distribution may also have the module.
+- The history has a candidate, and MetaCPAN's answer doesn't win already by being `latest`.
+  Comparing them needs the module's version.
 
-So one request needs at most two queries to MetaCPAN. Only the parts of the request that the
-overlay understands are passed on, and no client headers, such as `Authorization`.
+Both use the same search, which gives the best release of each distribution. The overlay then
+drops the covered ones itself. It doesn't put them in the query, because that would tell
+MetaCPAN what is patched and suppressed here.
 
-### 5.5 One difference from the index
+The search has to have the same meaning as `download_url`: the same rules for status, developer
+releases, `indexed` and `authorized`, and the same order. If there are more distributions than fit
+in one answer, that is an error, because the right one could be missing.
+
+So one request needs at most two queries to MetaCPAN. The overlay writes them itself, from
+the parts of the request that it understands. It passes on no client headers, such as
+`Authorization`.
+
+### 5.5 Private names
+
+An overlay with access control may have modules and distributions whose *names* are nobody else's
+business. An active one is never asked about anyway. The others need a rule, because the history
+outlives the manifest that said what they are.
+
+**A name is private if a `LOCAL` release has it, and the public index doesn't.** In detail:
+
+| Name | Private, if the overlay's upstream index doesn't have it |
+|---|---|
+| Module, in any `LOCAL` release, active or not, withdrawn or not | Yes. A patch can add private modules too. |
+| Distribution with only personal releases | Yes |
+| Distribution with a patched release | No. A patch has a public original, even if that is gone from the index. |
+
+- The kind of each release is in the module index (section 7), so no old manifest is needed.
+- What was private and is later published on CPAN gets into the upstream index, and is public
+  from then on. Nothing has to be configured.
+- Module and distribution names are checked together, with `::` and `-` as the same. After a
+  404 for a module, `upt` asks for a distribution, and that may be the same private name.
+- The answer for a private name comes from the catalog alone, whatever version was asked for.
+- If the module index is missing, the overlay can't tell. Then it doesn't ask MetaCPAN at all, and
+  answers 503.
+
+This errs on the side of silence. If a patched release has a module that CPAN has dropped from
+its index, `==` no longer finds the old public release.
+
+**What it can't do:** recognize a name that no `LOCAL` release ever had, such as a typing error, or a
+module that isn't published yet. Those are sent. Versions asked for a public module are sent too. A
+list of private prefixes in the manifest could close the first gap, and is best decided together with
+access control.
+
+### 5.6 One difference from the index
 
 Public answers come from MetaCPAN, not from `02packages`. They normally agree, but for a
 short time after an upload they may not. Looking every module up in the index would mean
@@ -177,10 +277,10 @@ decompressing 23 MB for each request. What the *overlay* changes always applies.
   "checksum_sha256": "…",
   "date": "2026-11-26T00:00:00",
   "distribution": "Foo-Bar",
-  "download_url": "https://cpan.example.com/authors/id/L/LO/LOCAL/Foo-Bar-1.24.2.tar.gz",
-  "release": "Foo-Bar-1.24.2",
+  "download_url": "https://cpan.example.com/authors/id/L/LO/LOCAL/Foo-Bar-1.2402.tar.gz",
+  "release": "Foo-Bar-1.2402",
   "status": "latest",
-  "version": "1.24.2"
+  "version": "1.2402"
 }
 ```
 
@@ -206,14 +306,17 @@ field, so that nobody takes it for an empty list. A release without a document i
 
 ## 7. Module index
 
-The history needs to know which modules each release provides, with their versions. The
-catalog doesn't say, and the manifests that did may be gone.
+The history needs to know which modules each release provides, with their versions, and whether
+it is personal or patched. The catalog doesn't say, and the manifests that did may be gone.
 
 ```json
 {
   "modules_version": 1,
-  "releases": {
-    "Foo-Bar-1.24.1.tar.gz": {"Foo::Bar": "1.24.1", "Foo::Bar::Util": null}
+  "patched": {
+    "Foo-Bar-1.2401.tar.gz": {"Foo::Bar": "1.2401", "Foo::Bar::Util": null}
+  },
+  "personal": {
+    "Personal-Tools-0.01.tar.gz": {"Personal::Tools": "0.01"}
   }
 }
 ```
@@ -229,13 +332,14 @@ the SHA-256, and `modules_<N>_0` … are the parts, for catalog N.
 - **Made by `catalog publish`** and the other publishing commands, from the previous index, the
   manifests in the Config Store, and the new one. Nothing has to be uploaded, so an ordinary
   update still needs only a manifest.
-- **Complete or absent.** It has every release that isn't withdrawn. If the tool doesn't know
-  what one provides, it says which, publishes the catalog without an index, and accepts an older
-  manifest or a metadata document that knows.
+- **Complete or absent.** It has every release in the catalog. If the tool doesn't know
+  what one provides, or its kind, it says which, publishes the catalog without an index, and
+  accepts an older manifest or a metadata document that knows.
 - **It can be corrected**, unlike a metadata document. If a release has both, they must agree.
-- A withdrawn release is left out.
+- **Withdrawn releases stay in it**, only so that their names stay private. The catalog says that
+  they are withdrawn, and they are never an answer.
 
-**Size:** the 11 releases with 27 packages of a real overlay take 993 bytes, or about 90 for
+**Size:** the 11 releases with 27 packages of a real overlay take 995 bytes, or about 90 for
 each release. 700 releases, the most that a catalog is meant for, would take about 63 kB, or 8
 values and a header.
 
@@ -254,12 +358,14 @@ Alternatives considered:
 |---|---|
 | MetaCPAN is needed, and fails, times out or answers something unexpected | 502 |
 | The catalog is needed and unavailable | 503 |
-| A version was asked for, the active release doesn't fit, and there is no module index | 503, and the log says why |
+| There is no module index, and neither the active `LOCAL` release nor the catalog alone gives the answer | 503, and the log says why. MetaCPAN isn't asked. |
+| MetaCPAN's search has more distributions than fit in one answer | 502 |
 | The merged index can't be built, and there is no last known good one | 503 |
 
 All errors are JSON, like MetaCPAN's: `{"code": 502, "message": "…"}`. None is cached.
 
-For a module that an active `LOCAL` release provides, `download_url` works without MetaCPAN.
+For a module that is active in the overlay, gone or private, `download_url` works without
+MetaCPAN.
 
 ## 9. Limits
 
@@ -268,10 +374,10 @@ For a module that an active `LOCAL` release provides, `download_url` works witho
   one for the upstream index, unless it is cached, one for a metadata document, and two for
   MetaCPAN, plus any redirects.
 - **CPU:** 50 ms for each request. The merged index is far too large to read every time. What
-  the API needs from it is small: the active `LOCAL` packages, the packages that are left
-  out, and the covered distributions. This is stored in the cache whenever the index is built, as
-  the suppressed packages are now. If it isn't cached, the index is built first, as it is for a
-  mirror client.
+  the API needs from it is small: the active `LOCAL` packages, the gone ones, the covered
+  distributions and the private names. This is stored in the cache whenever the index is built, as
+  the suppressed packages are now, separately for each manifest and module index. If it isn't
+  cached, the index is built first, as it is for a mirror client.
 - **Config Store:** 500 entries, and 100 on trial accounts. During a switch, two module
   indexes need at least 4 entries, or 18 with 700 releases.
 - **Load on MetaCPAN:** about as much as if the clients asked it directly. Answers aren't
@@ -290,19 +396,42 @@ limits them:
 - A list of candidates can have names, versions, dates and checksums, but not prerequisites:
   each would need a document. The client asks for those with `release/{author}/{release}`, for the
   candidates that it looks at.
-- Covered public releases are left out, as in section 5.
+- What section 5 leaves out is left out here too: covered public releases, and MetaCPAN as a
+  whole for modules that are active in the overlay, gone or private.
+- **Complete** means every eligible release, not the best one. BackPAN counts here, unlike in
+  `download_url`, and each candidate says its status, so that the client can prefer others:
+
+  | Query | Eligible, public and `LOCAL` |
+  |---|---|
+  | Plain, or a range | `latest`, `cpan`, `backpan`, without developer releases |
+  | The same with `dev=1` | With developer releases |
+  | Exact (`==`) | With developer releases |
+
+- If the overlay can't get all of MetaCPAN's candidates, that is an error, and not a shorter list.
 - Pages must be stable while something is published. An answer names the generation and the
   catalog that it is from, and asking for the next page of another one is an error.
 
 ## 11. Tests
 
-- **Core, without a server:** every cell of the tables in sections 5.2, 5.3 and 8; module and
-  release versions that differ; ranges; `dev`; ties; `undef`.
-- **Module index:** made from manifests; missing releases; withdrawn ones; a mismatch with a
-  document; interrupted publication; older builds with an index present.
+- **Core, without a server:** every cell of the tables in sections 5.2, 5.3, 5.5 and 8; module and
+  release versions that differ; ranges; ties; `undef`. In particular:
+  - a removed module, that another public distribution has or had
+  - `dev=1` without a version, for each row of its table
+  - releases that are only on BackPAN, with a plain, exact, ranged and `dev=1` query, each
+    through `download_url` and through the search, which must agree
+- **Module index:** made from manifests; missing releases; unknown kinds; withdrawn ones; a
+  mismatch with a document; interrupted publication; older builds with an index present.
 - **End to end with Viceroy**, against a stand-in for MetaCPAN: `upt cpan install` of active,
-  patched, suppressed and public modules, and `upt perl build` up to the download. The
-  stand-in records what it was asked, to check that nothing private is sent.
+  patched, suppressed and public modules, and `upt perl build` up to the download.
+- **Privacy:** the stand-in records every request. None may contain
+  - the name of a personal module or distribution, active, in the history, or withdrawn, after
+    the manifest that had it was deleted; by module, by distribution, by release, and with a
+    version that doesn't exist
+  - a private module of a patched release
+  - the names of covered distributions, unless the client sent them
+  - client headers
+
+  A name that was private and is now in the upstream index *is* asked about.
 - **By hand:** compare a sample of plain and ranged answers with the real MetaCPAN.
 
 ## 12. Steps
@@ -316,16 +445,19 @@ limits them:
    are published.
 4. **Candidates**, after their queries are agreed in rust-upt#50.
 
-## 13. Decisions needed
+## 13. Decisions
 
-1. **Are public releases of a patched distribution found by version?** The same goes for public
-   releases with a module that an active `LOCAL` release provides. Proposed: no, not even
-   with `==`; only by author and name. The alternative is to allow `==`, which
-   helps a dependency that insists on the original version, but bypasses the patch.
-2. **Do older `LOCAL` releases of a suppressed distribution count?** Proposed: yes, if a version
-   was asked for. A suppression is about the public ones.
-3. **Highest version, or the overlay's own first?** Proposed: the highest. Preferring the
-   overlay's would save a query, but could choose a retired patch over a newer public release.
-4. **The path** `/metacpan/v1/`, instead of the `/v1/` that #18 mentions.
-5. **501 for everything else**, rather than forwarding it. Forwarding would make more of
+Agreed in the review of [#39](https://github.com/uperl/rust-cpan-overlay/pull/39):
+
+1. **Public releases of a patched distribution aren't found by version**, not even with `==`; only
+   by author and name. The same goes for public releases with a module that an active `LOCAL`
+   release provides. Allowing `==` would help a dependency that insists on the original version,
+   but bypass the patch.
+2. **Older `LOCAL` releases of a suppressed distribution count**, if a version was asked for. A
+   suppression is about the public ones.
+3. **The highest version wins**, after the active release, and the overlay's own if they are equal.
+   Always preferring the overlay's would save a query, but could choose a retired patch over
+   a newer public release.
+4. **The path is `/metacpan/v1/`**, instead of the `/v1/` that #18 mentions.
+5. **Everything else is a 501**, and not forwarded. Forwarding would make more of
    MetaCPAN work, such as documentation, but its answers would ignore the overlay.
