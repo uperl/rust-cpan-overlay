@@ -2,6 +2,7 @@
 """End-to-end tests of the historical catalog under Viceroy.
 
     cargo build --release --target wasm32-wasip1 -p cpan-overlay-compute
+    cargo build -p cpan-overlay-core --example catalog
     examples/viceroy/test-catalog.py
 
 Every test serves its own overlay, from settings and origins made up here, so
@@ -29,6 +30,7 @@ import traceback
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 WASM = ROOT / "target/wasm32-wasip1/release/cpan-overlay-compute.wasm"
+TOOL = ROOT / "target/debug/examples/catalog"
 LOCAL = "/authors/id/L/LO/LOCAL"
 PUBLIC = "/authors/id/A/AU/AUTHOR/Other-1.0.tar.gz"
 PART = 8000
@@ -115,15 +117,15 @@ class World:
         for o in (self.cpan, self.old, self.new):
             o.close()
 
-    def put(self, name, version, backend="old"):
+    def put(self, name, version, backend="old", data=None):
         """Store an archive, and return its catalog record."""
-        file, data = f"{name}-{version}.tar.gz", body(name, version)
+        file, data = f"{name}-{version}.tar.gz", data or body(name, version)
         if backend == "kv":
             self.kv[file] = data
         elif backend == "new":
-            self.new.files["/files/" + file] = data.encode()
+            self.new.files["/files/" + file] = data if isinstance(data, bytes) else data.encode()
         else:
-            self.old.files["/" + file] = data.encode()
+            self.old.files["/" + file] = data if isinstance(data, bytes) else data.encode()
         return {
             "name": name, "version": version, "path": f"L/LO/LOCAL/{file}",
             "backend": backend, "object": file, "sha256": sha256(data),
@@ -279,6 +281,103 @@ class Overlay:
             assert path in text, (path, text)
         assert self.request(PUBLIC)[:2] == (200, b"public")
         assert self.request("/")[0] == 200
+
+
+# Stands in for the Fastly CLI, with a file for a store ID.
+FASTLY = """#!/usr/bin/env python3
+import json, sys
+_, command, *rest = sys.argv[1:]
+args = dict(zip(rest[0::2], rest[1::2]))
+file, key = args["--store-id"], args.get("--key")
+with open(file) as f:
+    s = json.load(f)
+if command == "list":
+    print(json.dumps([{"item_key": k, "item_value": v} for k, v in s.items()]))
+    sys.exit()
+if (key in s) == (command == "create"):
+    sys.exit("ERROR: 409 Conflict: Duplicate config store item key" if key in s else "ERROR: 404")
+if command == "delete":
+    del s[key]
+else:
+    s[key] = sys.stdin.read()
+with open(file, "w") as f:
+    json.dump(s, f)
+"""
+
+
+class Live:
+    """An overlay whose settings the catalog tool can change. Viceroy only reads
+    them when it starts, so this restarts it, behind an address that stays."""
+
+    def __init__(self, world, settings):
+        self.world, self.overlay, self.seen = world, None, None
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = pathlib.Path(self.dir.name)
+        (self.path / "bin").mkdir()
+        (self.path / "backup").mkdir()
+        (self.path / "bin/fastly").write_text(FASTLY)
+        (self.path / "bin/fastly").chmod(0o755)
+        self.store = self.path / "store.json"
+        self.store.write_text(json.dumps(settings))
+        live = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                status, data, headers = live.now().request(self.path, self.command)
+                self.send_response(status)
+                for k, v in headers.items():
+                    if k in ("cache-control", "content-length", "location"):
+                        self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_HEAD = do_GET
+
+            def log_message(self, *args):
+                pass
+
+        # One at a time, so that nothing is asked during a restart.
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()
+        if self.overlay:
+            self.overlay.close()
+        self.dir.cleanup()
+
+    def now(self):
+        """The overlay with the current settings."""
+        text = self.store.read_text()
+        if text != self.seen:
+            if self.overlay:
+                self.overlay.close()
+            self.overlay, self.seen = Overlay(self.world, json.loads(text)), text
+        return self.overlay
+
+    def file(self, name, value):
+        (self.path / name).write_text(json.dumps(value))
+        return str(self.path / name)
+
+    def tool(self, command, *args, fails=None):
+        """Run the tool. `fails` is what it should say if it should fail."""
+        common = ["--backup", str(self.path / "backup"), "--yes"]
+        if command not in ("discard", "init"):
+            common += ["--url", self.url, "--wait", "0"]
+        env = {**os.environ, "PATH": f"{self.path / 'bin'}:{os.environ['PATH']}"}
+        before = self.store.read_text()
+        r = subprocess.run([str(TOOL), command, *args, *common, str(self.store)],
+                           env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        assert (r.returncode == 0) == (fails is None), (command, args, r.stderr)
+        if fails:
+            assert fails in r.stderr, (fails, r.stderr)
+            assert self.store.read_text() == before, "changed, although it failed"
+        return r.stderr
 
 
 TESTS = []
@@ -448,6 +547,64 @@ def migration(w):
 
 
 @test
+def the_life_of_an_overlay_with_the_tool(w):
+    """Migrate, go back and forth, withdraw, move storage and roll back."""
+    zipped = [gzip.compress(v.encode(), mtime=0) for v in ("one", "two")]
+    one, two = w.put("Foo", "1.0", data=zipped[0]), w.put("Foo", "1.1", data=zipped[1])
+    old = w.manifest(two, backends=("cpan", "old"))
+    s = {**settings(old, mode=None),
+         "manifest_t-0": json.dumps(w.manifest(one, backends=("cpan", "old")))}
+    with Live(w, s) as live:
+        live.now().refuses(503, two)
+        live.tool("migrate")
+        live.now().serves(two)
+        live.now().refuses(404, one)
+        live.tool("migrate")
+        live.now().refuses(404, one)
+        assert "2 archives as expected" in live.tool("migrate")
+        live.now().serves(one, two)
+        live.tool("migrate", "--undo")
+        live.now().refuses(404, one)
+        live.tool("migrate")
+        live.now().serves(one, two)
+
+        # As `withdrawn` has it.
+        why = ["--path", one["path"], "--category", "security", "--date", "2026-12-01",
+               "--note", "Use another"]
+        text = "withdrawn on 2026-12-01 (security): Use another"
+        assert text in live.tool("withdraw", *why, fails="repeat exactly that")
+        selected = ["--path", two["path"], *why[2:], "--public-text", text]
+        live.tool("withdraw", *selected, fails="active generation t-1")
+        live.tool("withdraw", *why, "--public-text", text)
+        live.now().refuses(410, one)
+        live.now().serves(two)
+        live.now().lists(two)
+        live.tool("migrate", "--undo", fails="is withdrawn, and would be served again")
+        live.tool("publish", "--activate", "t-0", fails="is withdrawn")
+
+        define = live.file("new.json", w.backends["new"])
+        move = ["--from", "old", "--to", "new", "--define", define]
+        live.tool("move", *move, fails="status 404")
+        w.put("Foo", "1.1", "new", data=zipped[1])
+        live.tool("move", *move)
+        w.old.files.clear()
+        live.now().serves(two)
+        live.now().refuses(410, one)
+        catalog = json.loads(json.loads(live.store.read_text())["catalog_3_0"])
+        assert catalog["retired_backends"] == {"old": w.old.url}, catalog
+        live.tool("move", *move, fails="is like this already")
+        live.tool("move", *move, "--resume")
+
+    manifest = w.manifest(w.put("Foo", "1.0", data=zipped[0]), backends=("cpan", "old"))
+    with Live(w, {}) as live:
+        new = ["--manifest", live.file("m.json", manifest), "--generation", "1"]
+        live.tool("init", *new)
+        live.now().serves(one)
+        live.now().public_works(one)
+        live.tool("init", *new, fails="exists already")
+
+
+@test
 def full_size_catalog(w):
     """As many artifacts as section 6 expects to fit. Prints what it costs."""
     one = w.put("Foo", "1.0")
@@ -485,6 +642,8 @@ def run(f):
 if __name__ == "__main__":
     if not WASM.exists():
         sys.exit(f"{WASM} not found: build it first, as described in this script")
+    if not TOOL.exists():
+        sys.exit(f"{TOOL} not found: build it first, as described in this script")
     VICEROY = find_viceroy()
     chosen = [t for t in TESTS if not sys.argv[1:] or t.__name__ in sys.argv[1:]]
     failed = 0

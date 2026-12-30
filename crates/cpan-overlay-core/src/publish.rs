@@ -541,7 +541,7 @@ fn check_rules(state: &State, change: &Change) -> Checked {
 
 /// Whether the first catalog has every release there is a record of. Later
 /// ones can't lose any.
-fn against_releases(catalog: &Catalog, state: &State) -> Vec<String> {
+pub(crate) fn against_releases(catalog: &Catalog, state: &State) -> Vec<String> {
     let mut p = Vec::new();
     // The active generation is checked anyway.
     for (generation, manifest) in state.by_preference() {

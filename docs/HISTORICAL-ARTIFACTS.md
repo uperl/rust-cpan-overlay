@@ -1,7 +1,7 @@
 # Historical artifacts — Design Proposal
 
 **Issue:** [#3](https://github.com/uperl/rust-cpan-overlay/issues/3)  
-**Status:** Accepted; the server side, backfill, validation and publishing are implemented, but the tools to migrate, withdraw and move are not  
+**Status:** Accepted; the server side and the tool to migrate, publish, withdraw and move are implemented; the client tests and release metadata documents are not  
 **Date:** 2026-12-29
 
 ## 1. Problem
@@ -250,7 +250,8 @@ missing key, and the release notes must say this prominently.
 The change from `legacy` to `required` is one-way once an artifact has been
 withdrawn or moved. The tool refuses to go back if the catalog has a tombstone, or
 a locator that differs from one in a retained manifest, and it never deletes
-either key. Someone who sets `legacy` by hand can still bypass this, which is a
+either key. It also refuses to withdraw or move anything in `legacy` mode, where that
+would have no effect. Someone who sets `legacy` by hand can still bypass this, which is a
 deliberate act rather than an accident.
 
 If the `catalog` key is lost, restore it to the latest number, taken from the
@@ -378,7 +379,8 @@ should define a generated module-to-release index for that.
 note is optional. The note must not say what was leaked, describe how to exploit
 something, or name people, customers or internal systems. "Use 1.2401 or later"
 is fine; "contained the deploy key for host X" is not. The tool shows the exact
-public text and asks for confirmation. Details belong in the owner's private
+public text, and only goes on if that is repeated as an argument. A withdrawal can be
+reworded later, but not undone. Details belong in the owner's private
 records, never in the catalog, since old catalogs can be copied too.
 
 Withdrawal stops the overlay serving the bytes, but it isn't a recall:
@@ -502,11 +504,16 @@ For an existing overlay:
 5. Check active and historical archives, `.sha256` and `CHECKSUMS`.
 6. Only now allow withdrawals and storage moves.
 
+The tool does steps 1, 3 and 4 with 5, one each time it is run. Before step 4 it
+fetches every artifact again, waits, and checks that step 2 was done: only a build that knows the
+catalog answers an unknown `LOCAL` path with `no-store`.
+
 Until step 6, setting `legacy` again undoes the migration safely. After the first
 withdrawal or storage move, problems are fixed by publishing a corrected catalog.
 
-A new overlay starts with `required` and an empty catalog 1, and never uses
-`legacy`. The Viceroy example does the same.
+A new overlay starts with `required` and a catalog 1 with the releases of its first
+manifest, if any, and never uses `legacy`. The tool writes `active` last, so nothing is
+served before the rest is there. The Viceroy example uses `required` too.
 
 The first catalog is the union of the releases in all manifest generations
 still in the Config Store. Check each against its backend. If two generations have

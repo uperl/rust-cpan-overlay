@@ -14,6 +14,13 @@
 //!         [--url OVERLAY] [--wait SECONDS] [--resume]
 //!         [--backup DIR --yes] STORE-ID
 //!     catalog discard [--backup DIR --yes] STORE-ID
+//!     catalog migrate [--catalog first.json | --undo] [PUBLISHING].. STORE-ID
+//!     catalog init --manifest new.json --generation NEW [--kv STORE=DIR]..
+//!         [--resume] [--backup DIR --yes] STORE-ID
+//!     catalog withdraw --path PATH --category security|legal|other --date DATE
+//!         [--note TEXT] [--public-text TEXT] [PUBLISHING].. STORE-ID
+//!     catalog move --from BACKEND | --path PATH.. --to BACKEND
+//!         [--define backend.json] [--objects names.json] [PUBLISHING].. STORE-ID
 //!
 //! The first three only read files. `backfill` lists every release in any manifest
 //! generation, and stops if generations disagree about one. `verify` fetches every
@@ -34,6 +41,21 @@
 //! that the previous catalog doesn't have, and always if there is no previous one.
 //! Use `--wait 0` if the catalog is known to have propagated.
 //!
+//! PUBLISHING stands for the options that these have in common with `publish`:
+//! `--ignore`, `--kv`, `--url`, `--wait`, `--resume`, `--backup` and `--yes`.
+//!
+//! `migrate` does the next step for an overlay without a catalog: allow that,
+//! publish the first catalog, or use it, which needs `--url`. Run it again for each.
+//! `--undo` stops using the catalog, unless something was withdrawn or moved.
+//! `init` sets up a new overlay in an empty Config Store.
+//!
+//! `withdraw` stops serving an archive, for good. It shows what will be public, and
+//! only does it if `--public-text` repeats that. Afterwards, delete the bytes from
+//! where they are stored. `move` is for bytes that have been copied to another
+//! backend, which must be linked to the service. `--define` has the backend as in
+//! a catalog, unless that has it already, and `--objects` maps old to new object
+//! names, if they differ. Keep the old bytes until it is done.
+//!
 //! **Only one publisher may run at a time**, also when resuming or discarding.
 //!
 //! A generation that can't be read is an error. `--ignore` leaves it out, and
@@ -49,12 +71,15 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cpan_overlay_core::catalog::{Artifact, Availability, Catalog, MAX_ENTRIES};
+use cpan_overlay_core::catalog::{Artifact, Availability, Catalog, MAX_ENTRIES, Withdrawn};
 use cpan_overlay_core::manifest::{Backend, Delivery, Manifest};
 use cpan_overlay_core::publish::{self, Change, Settings, State};
+use cpan_overlay_core::publisher::edit::{self, Move, Selection};
+use cpan_overlay_core::publisher::migrate::{self, Migration};
 use cpan_overlay_core::publisher::{self, Environment, Publication, Select};
 use cpan_overlay_core::redirect::{self, Hop, Reply, Url};
 use cpan_overlay_core::{origin_url, sha256_hex};
+use serde::de::DeserializeOwned;
 
 const USAGE: &str = "usage:
   catalog backfill [--ignore GENERATION].. <settings.json>
@@ -64,7 +89,21 @@ const USAGE: &str = "usage:
   catalog publish [--ignore GENERATION].. [--kv STORE=DIR].. [--catalog new.json]
       [--manifest new.json --generation NEW | --activate GENERATION]
       [--url OVERLAY] [--wait SECONDS] [--resume] [--backup DIR --yes] <store-id>
-  catalog discard [--backup DIR --yes] <store-id>";
+  catalog discard [--backup DIR --yes] <store-id>
+  catalog migrate [--catalog first.json | --undo] [PUBLISHING].. <store-id>
+  catalog init --manifest new.json --generation NEW [--kv STORE=DIR]..
+      [--resume] [--backup DIR --yes] <store-id>
+  catalog withdraw --path PATH --category security|legal|other --date YYYY-MM-DD
+      [--note TEXT] [--public-text TEXT] [PUBLISHING].. <store-id>
+  catalog move --from BACKEND | --path PATH.. --to BACKEND
+      [--define backend.json] [--objects names.json] [PUBLISHING].. <store-id>
+PUBLISHING is any of [--ignore GENERATION].. [--kv STORE=DIR].. [--url OVERLAY]
+  [--wait SECONDS] [--resume] [--backup DIR --yes]";
+
+/// The options of every command that changes an overlay.
+const PUBLISHING: &[&str] = &[
+    "--ignore", "--kv", "--url", "--wait", "--resume", "--backup", "--yes",
+];
 
 /// How many files `verify` fetches at once.
 const FETCHES: usize = 4;
@@ -94,33 +133,45 @@ fn main() -> ExitCode {
 fn run(args: &[String]) -> Result<String, Problems> {
     let usage = || vec![USAGE.to_string()];
     let (command, args) = args.split_first().ok_or_else(usage)?;
-    let allowed: &[&str] = match command.as_str() {
-        "backfill" => &["--ignore"],
-        "verify" => &["--kv"],
-        "check" => &["--ignore", "--catalog", "--manifest", "--activate"],
-        "publish" => &[
-            "--ignore",
-            "--kv",
-            "--catalog",
-            "--manifest",
-            "--generation",
-            "--activate",
-            "--url",
-            "--wait",
-            "--backup",
-            "--resume",
-            "--yes",
-        ],
-        "discard" => &["--backup", "--yes"],
+    let (own, common): (&[&str], &[&str]) = match command.as_str() {
+        "backfill" => (&["--ignore"], &[]),
+        "verify" => (&["--kv"], &[]),
+        "check" => (&["--ignore", "--catalog", "--manifest", "--activate"], &[]),
+        "publish" => (
+            &["--catalog", "--manifest", "--generation", "--activate"],
+            PUBLISHING,
+        ),
+        "discard" => (&["--backup", "--yes"], &[]),
+        "migrate" => (&["--catalog", "--undo"], PUBLISHING),
+        // Nothing is served yet, so there is no overlay to check or wait for.
+        "init" => (
+            &[
+                "--manifest",
+                "--generation",
+                "--kv",
+                "--resume",
+                "--backup",
+                "--yes",
+            ],
+            &[],
+        ),
+        "withdraw" => (
+            &["--path", "--category", "--date", "--note", "--public-text"],
+            PUBLISHING,
+        ),
+        "move" => (
+            &["--from", "--path", "--to", "--define", "--objects"],
+            PUBLISHING,
+        ),
         _ => return Err(usage()),
     };
     let mut options: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut files = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
-        if allowed.contains(&arg.as_str()) {
+        if own.contains(&arg.as_str()) || common.contains(&arg.as_str()) {
             let value = match arg.as_str() {
-                "--yes" | "--resume" => String::new(),
+                "--yes" | "--resume" | "--undo" => String::new(),
                 _ => args.next().ok_or_else(usage)?.clone(),
             };
             options.entry(arg).or_default().push(value);
@@ -145,7 +196,7 @@ fn run(args: &[String]) -> Result<String, Problems> {
         stores.insert(store.to_string(), PathBuf::from(dir));
     }
 
-    if command == "publish" || command == "discard" {
+    if own.contains(&"--yes") || !common.is_empty() {
         let confirmed = !option("--yes").is_empty();
         let fastly = Fastly {
             store_id: file.clone(),
@@ -160,34 +211,147 @@ fn run(args: &[String]) -> Result<String, Problems> {
         if confirmed && fastly.backup.is_none() {
             return Err(vec!["--yes needs --backup DIR".into()]);
         }
-        if command == "discard" {
-            publisher::discard(&fastly, confirmed)?;
-        } else {
-            let catalog = single(option("--catalog"))?;
-            let catalog = catalog.map(|f| read_catalog(&f)).transpose()?;
-            let json = match single(option("--manifest"))? {
-                Some(f) => Some(
-                    publish::compact_manifest(&read(&f)?).map_err(|e| vec![format!("{f}: {e}")])?,
-                ),
-                None => None,
-            };
-            let new = single(option("--generation"))?;
-            let old = single(option("--activate"))?;
-            let manifest = match (&json, &new, &old) {
-                (Some(json), Some(generation), None) => Some(Select::New { generation, json }),
-                (None, None, Some(generation)) => Some(Select::Existing(generation)),
-                (None, None, None) if catalog.is_some() => None,
-                _ => return Err(usage()),
-            };
-            let ignore = option("--ignore");
-            let publication = Publication {
-                catalog: catalog.as_ref(),
-                manifest,
-                ignore: &ignore,
-                resume: !option("--resume").is_empty(),
-                confirmed,
-            };
-            publisher::publish(&fastly, &publication)?;
+        let ignore = option("--ignore");
+        let resume = !option("--resume").is_empty();
+        let compact = |file: Option<String>| match file {
+            Some(f) => publish::compact_manifest(&read(&f)?)
+                .map(Some)
+                .map_err(|e| vec![format!("{f}: {e}")]),
+            None => Ok(None),
+        };
+        let publication = Publication {
+            catalog: None,
+            manifest: None,
+            ignore: &ignore,
+            resume,
+            confirmed,
+        };
+        // A catalog that was changed, unless there is nothing left to do.
+        let changed = |old: &Catalog, new: &Catalog| {
+            if old == new && !resume {
+                return Err(vec![
+                    "the catalog is like this already; use --resume to check the overlay again"
+                        .to_string(),
+                ]);
+            }
+            let catalog = Some(new);
+            publisher::publish(
+                &fastly,
+                &Publication {
+                    catalog,
+                    ..publication
+                },
+            )
+        };
+        match command.as_str() {
+            "discard" => publisher::discard(&fastly, confirmed)?,
+            "publish" => {
+                let catalog = single(option("--catalog"))?;
+                let catalog = catalog.map(|f| read_catalog(&f)).transpose()?;
+                let json = compact(single(option("--manifest"))?)?;
+                let new = single(option("--generation"))?;
+                let old = single(option("--activate"))?;
+                let manifest = match (&json, &new, &old) {
+                    (Some(json), Some(generation), None) => Some(Select::New { generation, json }),
+                    (None, None, Some(generation)) => Some(Select::Existing(generation)),
+                    (None, None, None) if catalog.is_some() => None,
+                    _ => return Err(usage()),
+                };
+                let catalog = catalog.as_ref();
+                publisher::publish(
+                    &fastly,
+                    &Publication {
+                        catalog,
+                        manifest,
+                        ..publication
+                    },
+                )?;
+            }
+            "migrate" => {
+                let catalog = single(option("--catalog"))?;
+                if option("--undo").is_empty() {
+                    let catalog = catalog.map(|f| read_catalog(&f)).transpose()?;
+                    let how = Migration {
+                        catalog: catalog.as_ref(),
+                        ignore: &ignore,
+                        resume,
+                        confirmed,
+                    };
+                    migrate::migrate(&fastly, &how)?;
+                } else if catalog.is_some() {
+                    return Err(usage());
+                } else {
+                    migrate::undo(&fastly, &ignore, confirmed)?;
+                }
+            }
+            "init" => {
+                let json = compact(single(option("--manifest"))?)?.ok_or_else(usage)?;
+                let generation = single(option("--generation"))?.ok_or_else(usage)?;
+                migrate::init(&fastly, &generation, &json, resume, confirmed)?;
+            }
+            "withdraw" => {
+                let path = single(option("--path"))?.ok_or_else(usage)?;
+                let category = single(option("--category"))?.ok_or_else(usage)?;
+                let withdrawn = Withdrawn {
+                    date: single(option("--date"))?.ok_or_else(usage)?,
+                    category: serde_json::from_value(category.into()).map_err(|_| usage())?,
+                    note: single(option("--note"))?,
+                };
+                let repeated = single(option("--public-text"))?;
+                let state = fastly.state(&ignore)?;
+                let old = edit::current(&state)?;
+                let new = edit::withdraw(old, &path, &withdrawn)?;
+                let text = withdrawn.to_string();
+                fastly.say(&format!(
+                    "everyone will be able to read this about {path}, and it can't be undone:\n\n  \
+                     {text}\n"
+                ));
+                if confirmed && repeated.as_deref() != Some(&text) {
+                    return Err(vec![
+                        "repeat exactly that as --public-text if it is safe to publish".into(),
+                    ]);
+                }
+                changed(old, &new)?;
+                if confirmed {
+                    fastly.say(
+                        "next: delete the archive where it is stored. If it had a secret in it, \
+                         replace that: there may be copies",
+                    );
+                }
+            }
+            "move" => {
+                let paths = option("--path");
+                let from = single(option("--from"))?;
+                let to = single(option("--to"))?.ok_or_else(usage)?;
+                let define: Option<Backend> = read_json(single(option("--define"))?)?;
+                let objects = read_json(single(option("--objects"))?)?.unwrap_or_default();
+                let which = match &from {
+                    Some(from) if paths.is_empty() => Selection::Backend(from),
+                    None if !paths.is_empty() => Selection::Paths(&paths),
+                    _ => return Err(usage()),
+                };
+                let state = fastly.state(&ignore)?;
+                let old = edit::current(&state)?;
+                let new = edit::relocate(
+                    old,
+                    &Move {
+                        which,
+                        to: &to,
+                        define: define.as_ref(),
+                        objects: &objects,
+                    },
+                )?;
+                if matches!(new.backends.get(&to), Some(Backend::Http { .. })) {
+                    fastly.say(&format!(
+                        "note: the service needs a Fastly backend {to} before this"
+                    ));
+                }
+                changed(old, &new)?;
+                if confirmed {
+                    fastly.say("next: the old storage isn't used for these any more");
+                }
+            }
+            _ => return Err(usage()),
         }
         return Ok(if confirmed {
             "done\n"
@@ -266,6 +430,11 @@ fn read(file: &str) -> Result<String, Problems> {
     std::fs::read_to_string(file).map_err(|e| vec![format!("{file}: {e}")])
 }
 
+fn read_json<T: DeserializeOwned>(file: Option<String>) -> Result<Option<T>, Problems> {
+    file.map(|f| serde_json::from_str(&read(&f)?).map_err(|e| vec![format!("{f}: {e}")]))
+        .transpose()
+}
+
 fn read_catalog(file: &str) -> Result<Catalog, Problems> {
     Catalog::from_json(&read(file)?).map_err(|e| vec![format!("{file}: {e}")])
 }
@@ -281,6 +450,10 @@ struct Fastly {
 }
 
 impl Fastly {
+    fn state(&self, ignore: &[String]) -> Result<State, Problems> {
+        State::load(&self.list().map_err(|e| vec![e])?, ignore)
+    }
+
     /// Run a `config-store-entry` command. A value is passed on stdin, so it isn't
     /// on the command line, where its size is limited.
     fn entry(&self, command: &str, key: &[&str], value: Option<&str>) -> Result<String, String> {
@@ -375,26 +548,10 @@ impl Environment for Fastly {
             self.say("note: not checking the overlay, which doesn't use the catalog yet");
             return Ok(());
         }
-        let mut problems = Vec::new();
-        for a in &artifacts.artifacts {
-            let url = origin_url(url, &format!("authors/id/{}", a.path), None);
-            let found = curl(&url, true)
-                .map_err(|e| vec![e])
-                .and_then(|r| match r.status {
-                    200 => publish::check_archive(a, &r.response),
-                    status => Err(vec![format!("status {status}")]),
-                });
-            problems.extend(
-                found
-                    .err()
-                    .into_iter()
-                    .flatten()
-                    .map(|e| format!("{url}: {e}")),
-            );
-        }
+        let mut problems = served_as(url, artifacts);
         if problems.is_empty() {
             self.say(&format!(
-                "the overlay serves {} new archives",
+                "the overlay has {} archives as expected",
                 artifacts.artifacts.len()
             ));
             return Ok(());
@@ -406,6 +563,25 @@ impl Environment for Fastly {
         Err(problems)
     }
 
+    fn knows_catalog(&self, path: &str) -> Result<(), Problems> {
+        let Some(url) = &self.url else {
+            return Err(vec!["--url is needed, to check the overlay".into()]);
+        };
+        let url = origin_url(url, &format!("authors/id/{path}"), None);
+        let headers = curl_head(&url).map_err(|e| vec![e])?.to_ascii_lowercase();
+        let is_404 = headers.lines().next().is_some_and(|l| l.contains(" 404"));
+        if is_404
+            && headers
+                .lines()
+                .any(|l| l.trim() == "cache-control: no-store")
+        {
+            return Ok(());
+        }
+        Err(vec![format!(
+            "{url} is not answered by a build that knows the catalog; deploy one first"
+        )])
+    }
+
     fn pause(&self) {
         std::thread::sleep(Duration::from_secs(2));
     }
@@ -413,6 +589,63 @@ impl Environment for Fastly {
     fn say(&self, message: &str) {
         eprintln!("{message}");
     }
+}
+
+/// Check that the overlay serves these artifacts with the right bytes, or if they
+/// are withdrawn doesn't, and that `.sha256` and `CHECKSUMS` agree.
+fn served_as(url: &str, artifacts: &Catalog) -> Problems {
+    let mut problems = Vec::new();
+    let mut lists: BTreeMap<String, Result<String, String>> = BTreeMap::new();
+    for a in &artifacts.artifacts {
+        let url = origin_url(url, &format!("authors/id/{}", a.path), None);
+        let get = |url: &str| curl(url, true);
+        let mut problem = |e: String| problems.push(format!("{url}: {e}"));
+        let (dir, file) = url.rsplit_once('/').unwrap_or_default();
+        let file = file.replace("%2B", "+");
+        let list = lists.entry(dir.to_string()).or_insert_with(|| {
+            let r = get(&format!("{dir}/CHECKSUMS"))?;
+            match r.status {
+                200 => Ok(String::from_utf8_lossy(&r.response).into_owned()),
+                status => Err(format!("CHECKSUMS: status {status}")),
+            }
+        });
+        match list {
+            Ok(list) if list.contains(&format!("'{file}' => ")) == a.withdrawn.is_some() => {
+                problem("CHECKSUMS is not as expected".into());
+            }
+            Ok(_) => {}
+            Err(e) => problem(e.clone()),
+        }
+        let sha256 = get(&format!("{url}.sha256"));
+        if a.withdrawn.is_some() {
+            for (what, reply) in [("", get(&url)), (".sha256: ", sha256)] {
+                match reply {
+                    Ok(r) if r.status == 410 => {}
+                    Ok(r) => problem(format!("{what}status {}, not 410", r.status)),
+                    Err(e) => problem(e),
+                }
+            }
+            continue;
+        }
+        match get(&url) {
+            Ok(r) if r.status == 200 => {
+                for e in publish::check_archive(a, &r.response)
+                    .err()
+                    .unwrap_or_default()
+                {
+                    problem(e);
+                }
+            }
+            Ok(r) => problem(format!("status {}", r.status)),
+            Err(e) => problem(e),
+        }
+        match sha256 {
+            Ok(r) if r.status == 200 && r.response.starts_with(a.sha256.as_bytes()) => {}
+            Ok(r) => problem(format!(".sha256 is not as expected, status {}", r.status)),
+            Err(e) => problem(e),
+        }
+    }
+    problems
 }
 
 /// Fetch everything that isn't withdrawn, and compare digests.
@@ -523,28 +756,47 @@ fn curl(url: &str, follow: bool) -> Result<Reply<Vec<u8>>, String> {
     }
 }
 
-fn curl_once(url: &str, follow: bool) -> Result<Reply<Vec<u8>>, String> {
+/// A `curl` command with the options for any request.
+fn curl_command() -> Command {
     let mut command = Command::new("curl");
     // `-q` first, to ignore the user's settings.
     command.args(["-q", "--silent", "--show-error", "--globoff"]);
     command.args(["--proto", "=http,https", "--max-filesize", MAX_BYTES]);
     command.args(["--connect-timeout", "20", "--max-time", "300"]);
-    if follow {
-        command.args(["--location", "--max-redirs", "10"]);
-    }
-    // The body goes to stdout, and this to stderr.
-    command.args(["--write-out", "%{stderr}%{http_code} %{redirect_url}"]);
+    command
+}
+
+fn curl_output(mut command: Command, url: &str) -> Result<(Vec<u8>, String), String> {
     let out = command
         .args(["--url", url])
         .output()
         .map_err(|e| format!("cannot run curl: {e}"))?;
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     if !out.status.success() {
         return Err(format!(
             "{url}: {}",
             stderr.lines().next().unwrap_or("curl failed")
         ));
     }
+    Ok((out.stdout, stderr))
+}
+
+/// The status line and headers of a HEAD request.
+fn curl_head(url: &str) -> Result<String, String> {
+    let mut command = curl_command();
+    command.arg("--head");
+    let (headers, _) = curl_output(command, url)?;
+    Ok(String::from_utf8_lossy(&headers).into_owned())
+}
+
+fn curl_once(url: &str, follow: bool) -> Result<Reply<Vec<u8>>, String> {
+    let mut command = curl_command();
+    if follow {
+        command.args(["--location", "--max-redirs", "10"]);
+    }
+    // The body goes to stdout, and this to stderr.
+    command.args(["--write-out", "%{stderr}%{http_code} %{redirect_url}"]);
+    let (response, stderr) = curl_output(command, url)?;
     let (status, location) = stderr
         .lines()
         .last()
@@ -553,7 +805,7 @@ fn curl_once(url: &str, follow: bool) -> Result<Reply<Vec<u8>>, String> {
     Ok(Reply {
         status: status.parse().map_err(|_| "unexpected status from curl")?,
         location: Some(location.to_string()).filter(|l| !l.is_empty()),
-        response: out.stdout,
+        response,
     })
 }
 
@@ -567,13 +819,30 @@ mod tests {
     const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
     const ARCHIVE: &[u8] = include_bytes!("../tests/fixtures/checksums/Personal-Tools-0.01.tar.gz");
 
+    /// Status, header lines and body.
+    type Answer = (u16, &'static str, Vec<u8>);
+
     /// Serve the archive at `/files/good`, and other things that a server may
     /// do elsewhere. Returns the URL.
     fn serve() -> String {
+        let mut busy = 0;
+        serve_with(move |path| match path {
+            "/files/good" => (200, "", ARCHIVE.into()),
+            "/files/other" => (200, "", b"other".into()),
+            "/files/moved" => (302, "Location: /files/good\r\n", Vec::new()),
+            "/files/busy" if busy > 0 => (200, "", ARCHIVE.into()),
+            "/files/busy" => {
+                busy += 1;
+                (503, "", Vec::new())
+            }
+            _ => (404, "", b"no".into()),
+        })
+    }
+
+    fn serve_with(mut answer: impl FnMut(&str) -> Answer + Send + 'static) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
-            let mut busy = 0;
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -583,26 +852,85 @@ mod tests {
                 while reader.read_line(&mut line).unwrap() > 2 {
                     line.clear();
                 }
-                let (status, location, body) = match request.split(' ').nth(1).unwrap() {
-                    "/files/good" => (200, "", ARCHIVE),
-                    "/files/other" => (200, "", &b"other"[..]),
-                    "/files/moved" => (302, "Location: /files/good\r\n", &b""[..]),
-                    "/files/busy" if busy > 0 => (200, "", ARCHIVE),
-                    "/files/busy" => {
-                        busy += 1;
-                        (503, "", &b""[..])
-                    }
-                    _ => (404, "", &b"no"[..]),
-                };
+                let (status, headers, body) = answer(request.split(' ').nth(1).unwrap());
                 let head = format!(
-                    "HTTP/1.1 {status} X\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status} X\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 stream.write_all(head.as_bytes()).unwrap();
-                stream.write_all(body).unwrap();
+                if !request.starts_with("HEAD") {
+                    stream.write_all(&body).unwrap();
+                }
             }
         });
         url
+    }
+
+    #[test]
+    fn checks_what_an_overlay_serves() {
+        // Artifact 0 is available, and 1 is withdrawn.
+        let c = catalog(json!({"type": "kv", "store": "x"}), &["x"]);
+        const FILE: &str = "/authors/id/L/LO/LOCAL/Personal-Tools-0.";
+        // What is wrong with an overlay, and what should be said about it.
+        for (wrong, want) in [
+            ("", ""),
+            ("gone", "0.0.tar.gz: status 404"),
+            ("bytes", "0.0.tar.gz: the 5 bytes have"),
+            ("digest", "0.0.tar.gz: .sha256 is not as expected"),
+            ("withdrawn", "0.1.tar.gz: status 200, not 410"),
+            ("list", "0.1.tar.gz: CHECKSUMS is not as expected"),
+            ("no list", "0.0.tar.gz: CHECKSUMS: status 404"),
+        ] {
+            let url = serve_with(move |path| {
+                let line = format!("{}  x\n", sha256_hex(ARCHIVE)).into_bytes();
+                let (file, ok, not) = (path.strip_prefix(FILE), 200, (404, "", Vec::new()));
+                match (file, wrong) {
+                    (Some("0.tar.gz"), "gone") => not,
+                    (Some("0.tar.gz"), "bytes") => (ok, "", b"other".into()),
+                    (Some("0.tar.gz"), _) => (ok, "", ARCHIVE.into()),
+                    (Some("0.tar.gz.sha256"), "digest") => (ok, "", b"0".into()),
+                    (Some("0.tar.gz.sha256"), _) => (ok, "", line),
+                    (Some("1.tar.gz"), "withdrawn") => (ok, "", ARCHIVE.into()),
+                    (Some("1.tar.gz" | "1.tar.gz.sha256"), _) => (410, "", Vec::new()),
+                    (None, "no list") => not,
+                    (None, _) if path.ends_with("/LOCAL/CHECKSUMS") => {
+                        let mut list = "'Personal-Tools-0.0.tar.gz' => {".to_string();
+                        if wrong == "list" {
+                            list += "'Personal-Tools-0.1.tar.gz' => {";
+                        }
+                        (ok, "", list.into_bytes())
+                    }
+                    _ => not,
+                }
+            });
+            let problems = served_as(&url, &c);
+            if want.is_empty() {
+                assert_eq!(problems, [""; 0]);
+            } else {
+                let found = problems.iter().any(|p| p.contains(want));
+                assert!(found, "missing {want:?} in {problems:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn notices_an_old_build() {
+        let overlay = |url| Fastly {
+            store_id: "x".into(),
+            stores: BTreeMap::new(),
+            backup: None,
+            url,
+            wait: 0,
+        };
+        let new = serve_with(|_| (404, "Cache-Control: no-store\r\n", Vec::new()));
+        overlay(Some(new)).knows_catalog("x").unwrap();
+        for answer in [(404, ""), (200, "Cache-Control: no-store\r\n")] {
+            let old = serve_with(move |_| (answer.0, answer.1, Vec::new()));
+            let err = overlay(Some(old)).knows_catalog("x").unwrap_err();
+            assert!(err[0].contains("deploy one first"), "{err:?}");
+        }
+        let err = overlay(None).knows_catalog("x").unwrap_err();
+        assert!(err[0].contains("--url is needed"), "{err:?}");
     }
 
     /// A catalog with one artifact for each object, and a withdrawn one.
@@ -718,6 +1046,13 @@ mod tests {
             "publish --generation a x",
             "publish --wait soon --activate a x",
             "discard --yes x",
+            "migrate --undo --catalog a x",
+            "init --generation a x",
+            "init --manifest a --generation b --url c x",
+            "withdraw --path a --category silly --date 2026-12-30 x",
+            "withdraw --path a --category legal x",
+            "move --to a x",
+            "move --from a --path b --to c x",
         ] {
             let args: Vec<String> = args.split_whitespace().map(String::from).collect();
             run(&args).unwrap_err();
