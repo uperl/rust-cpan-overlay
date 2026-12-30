@@ -2,7 +2,8 @@ name: Release
 
 # On a push to main that changes [workspace.package].version in Cargo.toml:
 # build the Fastly Compute package, then tag v<version> and create a GitHub
-# release carrying it. The tag and release are only created once the build
+# release carrying it, with docs/release-notes/v<version>.md on top if there is
+# one. The tag and release are only created once the build
 # has succeeded. Deployment to a Fastly service is a separate, explicit step
 # (`fastly compute deploy`); nothing here touches a Fastly account.
 
@@ -93,8 +94,16 @@ jobs:
 
       - name: Tag and create release
         run: |
+          # What was written for this version, if anything, goes before the
+          # generated list of changes.
+          notes=()
+          file="docs/release-notes/v${VERSION}.md"
+          if [ -f "$file" ]; then
+            notes=(--notes "$(cat "$file")")
+          fi
           gh release create "v${VERSION}" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "v${VERSION}" \
+            "${notes[@]}" \
             --generate-notes

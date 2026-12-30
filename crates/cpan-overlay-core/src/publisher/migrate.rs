@@ -46,7 +46,10 @@ pub fn migrate(env: &impl Environment, how: &Migration) -> Result<(), Vec<String
             State::load(&settings, how.ignore)?;
             env.say("step 1 of 3: allow archives without a catalog for now");
             if set_mode(env, &settings, "legacy", how.confirmed)? {
-                env.say("next: deploy a build that knows the catalog, and check that it works");
+                env.say(
+                    "next: wait 5 minutes for that to propagate, deploy a build that knows the \
+                     catalog, and check that it works",
+                );
             }
             Ok(())
         }

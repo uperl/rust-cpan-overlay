@@ -57,8 +57,8 @@ artifacts:
 * `catalog`, `catalog_<N>`, `catalog_<N>_0` …: the catalog. See
   [Historical artifacts](#historical-artifacts).
 
-> **Upgrading from 0.2.1 or older:** set `catalog_mode` to `legacy` *before*
-> deploying a newer build. Without it, the overlay's own archives, their
+> **Upgrading from 0.2.1 or older:** set `catalog_mode` to `legacy`, and wait 5
+> minutes for that to propagate, *before* deploying a newer build. Without it, the overlay's own archives, their
 > `.sha256` and `CHECKSUMS` are 503s. Older builds ignore the setting. This is the
 > first step of [starting to use the catalog](#starting-to-use-the-catalog).
 
@@ -121,13 +121,14 @@ is next:
 
 ```sh
 catalog migrate --backup backups --yes <store-id>   # 1. catalog_mode = legacy
-# Now deploy a build that knows the catalog, and check that it works.
+# Wait 5 minutes, deploy a build that knows the catalog, and check that it works.
 catalog migrate --backup backups --yes <store-id>   # 2. publish the first catalog
 catalog migrate --url https://cpan.example.com \
     --backup backups --yes <store-id>               # 3. catalog_mode = required
 ```
 
-Step 3 fetches every archive from its backend, checks that the overlay runs a new
+Step 1 also checks that this version accepts every manifest generation. Step 3 fetches
+every archive from its backend, checks that the overlay runs a new
 enough build, and afterwards checks what it serves. If something is wrong then,
 `catalog migrate --undo` goes back; it takes the same options, and also waits and
 checks. That is refused after the first withdrawal or
