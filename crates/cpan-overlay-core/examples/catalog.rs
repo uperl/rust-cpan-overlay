@@ -1,5 +1,5 @@
-//! Make the first catalog of an overlay, and check changes before they are
-//! published. This never writes to Fastly. See docs/HISTORICAL-ARTIFACTS.md.
+//! Make the first catalog of an overlay, check changes, and publish them. See
+//! docs/HISTORICAL-ARTIFACTS.md.
 //!
 //!     fastly config-store-entry list --store-id=ID --json > settings.json
 //!     alias catalog='cargo run -q -p cpan-overlay-core --example catalog --'
@@ -8,12 +8,33 @@
 //!     catalog verify [--kv STORE=DIR].. catalog.json
 //!     catalog check [--ignore GENERATION].. [--catalog new.json]
 //!         [--manifest new.json | --activate GENERATION] settings.json
+//!     catalog publish [--ignore GENERATION].. [--kv STORE=DIR]..
+//!         [--catalog new.json]
+//!         [--manifest new.json --generation NEW | --activate GENERATION]
+//!         [--url OVERLAY] [--wait SECONDS] [--resume]
+//!         [--backup DIR --yes] STORE-ID
+//!     catalog discard [--backup DIR --yes] STORE-ID
 //!
-//! `backfill` lists every release in any manifest generation, and stops if
-//! generations disagree about one. `verify` fetches every archive and metadata
-//! document in a catalog, and compares digests. It needs `curl`, and the bytes in
-//! a KV store as files in a directory, named by key. `check` says whether an
-//! overlay may get a new catalog, a new manifest, or an earlier one again.
+//! The first three only read files. `backfill` lists every release in any manifest
+//! generation, and stops if generations disagree about one. `verify` fetches every
+//! archive and metadata document in a catalog, and compares digests. It needs
+//! `curl`, and the bytes in a KV store as files in a directory, named by key.
+//! `check` says whether an overlay may get a new catalog, a new manifest, or an
+//! earlier one again.
+//!
+//! `publish` does all that with the Config Store itself, through the Fastly CLI.
+//! With `--yes` it then saves a backup, writes the catalog, switches to it, waits
+//! for it to propagate (300 seconds unless `--wait` says otherwise), and only then
+//! switches the manifest. With `--url` it checks after the wait that the overlay
+//! serves the new archives. After an interruption, or if that check fails, repeat
+//! the same command with `--resume`, or give up a catalog that isn't in use yet with
+//! `discard`.
+//!
+//! It also waits after a catalog alone, before a manifest that selects releases
+//! that the previous catalog doesn't have, and always if there is no previous one.
+//! Use `--wait 0` if the catalog is known to have propagated.
+//!
+//! **Only one publisher may run at a time**, also when resuming or discarding.
 //!
 //! A generation that can't be read is an error. `--ignore` leaves it out, and
 //! so any release that only it has.
@@ -21,15 +42,17 @@
 //! What to know is written to stderr. The exit status is 1 if anything is wrong.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cpan_overlay_core::catalog::{Artifact, Availability, Catalog, MAX_ENTRIES};
 use cpan_overlay_core::manifest::{Backend, Delivery, Manifest};
 use cpan_overlay_core::publish::{self, Change, Settings, State};
+use cpan_overlay_core::publisher::{self, Environment, Publication, Select};
 use cpan_overlay_core::redirect::{self, Hop, Reply, Url};
 use cpan_overlay_core::{origin_url, sha256_hex};
 
@@ -37,7 +60,11 @@ const USAGE: &str = "usage:
   catalog backfill [--ignore GENERATION].. <settings.json>
   catalog verify [--kv STORE=DIR].. <catalog.json>
   catalog check [--ignore GENERATION].. [--catalog new.json]
-      [--manifest new.json | --activate GENERATION] <settings.json>";
+      [--manifest new.json | --activate GENERATION] <settings.json>
+  catalog publish [--ignore GENERATION].. [--kv STORE=DIR].. [--catalog new.json]
+      [--manifest new.json --generation NEW | --activate GENERATION]
+      [--url OVERLAY] [--wait SECONDS] [--resume] [--backup DIR --yes] <store-id>
+  catalog discard [--backup DIR --yes] <store-id>";
 
 /// How many files `verify` fetches at once.
 const FETCHES: usize = 4;
@@ -71,6 +98,20 @@ fn run(args: &[String]) -> Result<String, Problems> {
         "backfill" => &["--ignore"],
         "verify" => &["--kv"],
         "check" => &["--ignore", "--catalog", "--manifest", "--activate"],
+        "publish" => &[
+            "--ignore",
+            "--kv",
+            "--catalog",
+            "--manifest",
+            "--generation",
+            "--activate",
+            "--url",
+            "--wait",
+            "--backup",
+            "--resume",
+            "--yes",
+        ],
+        "discard" => &["--backup", "--yes"],
         _ => return Err(usage()),
     };
     let mut options: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -78,7 +119,10 @@ fn run(args: &[String]) -> Result<String, Problems> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if allowed.contains(&arg.as_str()) {
-            let value = args.next().ok_or_else(usage)?.clone();
+            let value = match arg.as_str() {
+                "--yes" | "--resume" => String::new(),
+                _ => args.next().ok_or_else(usage)?.clone(),
+            };
             options.entry(arg).or_default().push(value);
         } else if arg.starts_with('-') {
             return Err(usage());
@@ -91,12 +135,69 @@ fn run(args: &[String]) -> Result<String, Problems> {
     };
     let mut option = |name| options.remove(name).unwrap_or_default();
 
-    if command == "verify" {
-        let mut stores = BTreeMap::new();
-        for kv in option("--kv") {
-            let (store, dir) = kv.split_once('=').ok_or_else(usage)?;
-            stores.insert(store.to_string(), PathBuf::from(dir));
+    let single = |mut values: Vec<String>| match values.len() {
+        0 | 1 => Ok(values.pop()),
+        _ => Err(usage()),
+    };
+    let mut stores = BTreeMap::new();
+    for kv in option("--kv") {
+        let (store, dir) = kv.split_once('=').ok_or_else(usage)?;
+        stores.insert(store.to_string(), PathBuf::from(dir));
+    }
+
+    if command == "publish" || command == "discard" {
+        let confirmed = !option("--yes").is_empty();
+        let fastly = Fastly {
+            store_id: file.clone(),
+            stores,
+            backup: single(option("--backup"))?.map(PathBuf::from),
+            url: single(option("--url"))?,
+            wait: match single(option("--wait"))? {
+                Some(s) => s.parse().map_err(|_| usage())?,
+                None => 300,
+            },
+        };
+        if confirmed && fastly.backup.is_none() {
+            return Err(vec!["--yes needs --backup DIR".into()]);
         }
+        if command == "discard" {
+            publisher::discard(&fastly, confirmed)?;
+        } else {
+            let catalog = single(option("--catalog"))?;
+            let catalog = catalog.map(|f| read_catalog(&f)).transpose()?;
+            let json = match single(option("--manifest"))? {
+                Some(f) => Some(
+                    publish::compact_manifest(&read(&f)?).map_err(|e| vec![format!("{f}: {e}")])?,
+                ),
+                None => None,
+            };
+            let new = single(option("--generation"))?;
+            let old = single(option("--activate"))?;
+            let manifest = match (&json, &new, &old) {
+                (Some(json), Some(generation), None) => Some(Select::New { generation, json }),
+                (None, None, Some(generation)) => Some(Select::Existing(generation)),
+                (None, None, None) if catalog.is_some() => None,
+                _ => return Err(usage()),
+            };
+            let ignore = option("--ignore");
+            let publication = Publication {
+                catalog: catalog.as_ref(),
+                manifest,
+                ignore: &ignore,
+                resume: !option("--resume").is_empty(),
+                confirmed,
+            };
+            publisher::publish(&fastly, &publication)?;
+        }
+        return Ok(if confirmed {
+            "done\n"
+        } else {
+            "nothing was changed; use --yes\n"
+        }
+        .into());
+    }
+
+    if command == "verify" {
         return verify(&read_catalog(file)?, &stores);
     }
 
@@ -118,10 +219,6 @@ fn run(args: &[String]) -> Result<String, Problems> {
         return Ok(json + "\n");
     }
 
-    let single = |mut values: Vec<String>| match values.len() {
-        0 | 1 => Ok(values.pop()),
-        _ => Err(usage()),
-    };
     let catalog = single(option("--catalog"))?
         .map(|f| read_catalog(&f))
         .transpose()?;
@@ -129,8 +226,10 @@ fn run(args: &[String]) -> Result<String, Problems> {
     let manifest = match (single(option("--manifest"))?, single(option("--activate"))?) {
         (Some(_), Some(_)) => return Err(usage()),
         (Some(f), None) => {
-            let json = manifest_json.insert(read(&f)?);
-            Some(Manifest::from_json(json).map_err(|e| vec![format!("{f}: {e}")])?)
+            let problem = |e| vec![format!("{f}: {e}")];
+            // As `publish` would store it.
+            let json = publish::compact_manifest(&read(&f)?).map_err(problem)?;
+            Some(Manifest::from_json(manifest_json.insert(json)).map_err(problem)?)
         }
         (None, Some(g)) => Some(
             state
@@ -169,6 +268,151 @@ fn read(file: &str) -> Result<String, Problems> {
 
 fn read_catalog(file: &str) -> Result<Catalog, Problems> {
     Catalog::from_json(&read(file)?).map_err(|e| vec![format!("{file}: {e}")])
+}
+
+/// A Config Store, through the Fastly CLI, which has the credentials.
+struct Fastly {
+    store_id: String,
+    stores: BTreeMap<String, PathBuf>,
+    backup: Option<PathBuf>,
+    /// The overlay itself.
+    url: Option<String>,
+    wait: u64,
+}
+
+impl Fastly {
+    /// Run a `config-store-entry` command. A value is passed on stdin, so it isn't
+    /// on the command line, where its size is limited.
+    fn entry(&self, command: &str, key: &[&str], value: Option<&str>) -> Result<String, String> {
+        let mut c = Command::new("fastly");
+        c.args(["config-store-entry", command, "--store-id", &self.store_id]);
+        c.args(key);
+        if value.is_some() {
+            c.arg("--stdin");
+        }
+        c.stdin(if value.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+        c.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = c.spawn().map_err(|e| format!("cannot run fastly: {e}"))?;
+        if let (Some(value), Some(mut stdin)) = (value, child.stdin.take()) {
+            // If that fails, the command does too, and says why.
+            let _ = stdin.write_all(value.as_bytes());
+        }
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        if out.status.success() {
+            return String::from_utf8(out.stdout).map_err(|e| e.to_string());
+        }
+        let text = String::from_utf8_lossy(&out.stderr) + String::from_utf8_lossy(&out.stdout);
+        let line = text.lines().find(|l| l.contains("ERROR:"));
+        Err(line.unwrap_or_else(|| text.trim()).to_string())
+    }
+}
+
+/// Whether Fastly refused to create a key because it exists. A concurrent change is
+/// a 409 too, but may be tried again.
+fn is_duplicate(error: &str) -> bool {
+    error.contains("409") && error.contains("Duplicate config store item key")
+}
+
+impl Environment for Fastly {
+    fn list(&self) -> Result<Settings, String> {
+        let mut tries = 1;
+        loop {
+            match self.entry("list", &["--json"], None) {
+                Ok(json) => return Settings::from_json(&json),
+                Err(e) if tries == TRIES => return Err(e),
+                Err(_) => self.pause(),
+            }
+            tries += 1;
+        }
+    }
+
+    fn create(&self, key: &str, value: &str) -> Result<bool, String> {
+        match self.entry("create", &["--key", key], Some(value)) {
+            Ok(_) => Ok(true),
+            Err(e) if is_duplicate(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn update(&self, key: &str, value: &str) -> Result<(), String> {
+        self.entry("update", &["--key", key], Some(value)).map(drop)
+    }
+
+    fn delete(&self, key: &str) -> Result<(), String> {
+        self.entry("delete", &["--key", key], None).map(drop)
+    }
+
+    fn verify(&self, artifacts: &Catalog) -> Result<(), Problems> {
+        verify(artifacts, &self.stores).map(drop)
+    }
+
+    fn back_up(&self, settings: &Settings) -> Result<(), String> {
+        let dir = self.backup.as_ref().ok_or("no backup directory")?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_err(|e| e.to_string())?.as_millis();
+        let file = dir.join(format!("{}-{now}.json", self.store_id));
+        std::fs::File::create_new(&file)
+            .and_then(|mut f| {
+                f.write_all(settings.to_json().as_bytes())?;
+                f.sync_all()
+            })
+            .map_err(|e| format!("{}: {e}", file.display()))?;
+        self.say(&format!("backup: {}", file.display()));
+        Ok(())
+    }
+
+    fn propagate(&self, artifacts: &Catalog, served: bool) -> Result<(), Problems> {
+        self.say(&format!("waiting {} seconds for propagation", self.wait));
+        std::thread::sleep(Duration::from_secs(self.wait));
+        let Some(url) = &self.url else {
+            return Ok(());
+        };
+        if !served {
+            self.say("note: not checking the overlay, which doesn't use the catalog yet");
+            return Ok(());
+        }
+        let mut problems = Vec::new();
+        for a in &artifacts.artifacts {
+            let url = origin_url(url, &format!("authors/id/{}", a.path), None);
+            let found = curl(&url, true)
+                .map_err(|e| vec![e])
+                .and_then(|r| match r.status {
+                    200 => publish::check_archive(a, &r.response),
+                    status => Err(vec![format!("status {status}")]),
+                });
+            problems.extend(
+                found
+                    .err()
+                    .into_iter()
+                    .flatten()
+                    .map(|e| format!("{url}: {e}")),
+            );
+        }
+        if problems.is_empty() {
+            self.say(&format!(
+                "the overlay serves {} new archives",
+                artifacts.artifacts.len()
+            ));
+            return Ok(());
+        }
+        problems.push(
+            "the catalog is current, but not served as expected; nothing after it was changed"
+                .into(),
+        );
+        Err(problems)
+    }
+
+    fn pause(&self) {
+        std::thread::sleep(Duration::from_secs(2));
+    }
+
+    fn say(&self, message: &str) {
+        eprintln!("{message}");
+    }
 }
 
 /// Fetch everything that isn't withdrawn, and compare digests.
@@ -446,6 +690,18 @@ mod tests {
     }
 
     #[test]
+    fn only_a_duplicate_key_is_one() {
+        // As Fastly says it.
+        assert!(is_duplicate(
+            "ERROR: the Fastly API returned 409 Conflict: Duplicate config store item key: a."
+        ));
+        assert!(!is_duplicate(
+            "ERROR: the Fastly API returned 409 Conflict: Conflict (Failed to update resources \
+             for dictionary x due to concurrent requests.)."
+        ));
+    }
+
+    #[test]
     fn unusable_arguments() {
         for args in [
             "",
@@ -456,6 +712,12 @@ mod tests {
             "verify --kv x a",
             "backfill --kv",
             "check --manifest a --activate b",
+            // Before anything is run.
+            "publish x",
+            "publish --yes --activate a x",
+            "publish --generation a x",
+            "publish --wait soon --activate a x",
+            "discard --yes x",
         ] {
             let args: Vec<String> = args.split_whitespace().map(String::from).collect();
             run(&args).unwrap_err();

@@ -73,8 +73,8 @@ withdrawn. [docs/HISTORICAL-ARTIFACTS.md](docs/HISTORICAL-ARTIFACTS.md) describe
 the format, and what to do in which order.
 
 The `catalog` example program makes the first catalog of an existing overlay,
-verifies the archives in a catalog, and checks a change before it is published. It
-works on a copy of the Config Store, and never writes to Fastly:
+verifies archives, checks a change before it is published, and publishes it. The
+first commands work on a copy of the Config Store:
 
 ```sh
 fastly config-store-entry list --store-id=<id> --json > settings.json
@@ -88,8 +88,32 @@ catalog check --manifest new.json settings.json      # may this be activated?
 catalog check --activate 2026-11-26.1 settings.json  # and this, again?
 ```
 
-There are no tools yet to publish a catalog, so keep existing overlays in `legacy`
-mode for now. After the first withdrawal or
+`publish` uses the Fastly CLI, and changes nothing without `--yes`:
+
+```sh
+catalog publish --catalog catalog.json <store-id>    # only says what it would do
+catalog publish --catalog new-catalog.json \
+    --manifest new.json --generation 2026-12-01.0 \
+    --url https://cpan.example.com --backup backups --yes <store-id>
+catalog publish --activate 2026-11-26.1 --backup backups --yes <store-id>  # roll back
+```
+
+It checks everything again, saves a backup, publishes the catalog, waits 5 minutes for
+that to propagate, and then activates the manifest. A catalog published alone gets the
+same wait. **Run only one publisher at a time
+for each overlay.** In GitHub Actions, for example:
+
+```yaml
+concurrency:
+  group: publish-overlay
+  cancel-in-progress: false
+```
+
+If it is interrupted, or the check of `--url` fails, nothing is broken: repeat the same command with `--resume`, or
+give up an unfinished catalog with `catalog discard`.
+
+There are no tools yet for the migration to `required`, for withdrawals and for moving
+storage, so keep existing overlays in `legacy` mode for now. After the first withdrawal or
 storage move, never go back to `legacy` or to a build that doesn't know the
 catalog: both ignore withdrawals.
 

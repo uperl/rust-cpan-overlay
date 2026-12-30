@@ -17,7 +17,7 @@ use crate::{Error, archive};
 
 /// A copy of the overlay's Config Store.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Settings(BTreeMap<String, String>);
+pub struct Settings(pub(crate) BTreeMap<String, String>);
 
 impl Settings {
     /// From the output of `fastly config-store-entry list --json`, or from an
@@ -50,12 +50,16 @@ impl Settings {
         Ok(Settings(all))
     }
 
-    fn get(&self, key: &str) -> Result<Option<String>, Infallible> {
+    pub fn to_json(&self) -> String {
+        serde_json::Value::from_iter(self.0.clone()).to_string()
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Result<Option<String>, Infallible> {
         Ok(self.0.get(key).cloned())
     }
 
     /// The names of all manifest generations.
-    fn generations(&self) -> BTreeSet<String> {
+    pub(crate) fn generations(&self) -> BTreeSet<String> {
         let keys = || self.0.keys().filter_map(|k| k.strip_prefix("manifest_"));
         let mut names = BTreeSet::new();
         let mut parts = BTreeSet::new();
@@ -91,7 +95,7 @@ pub struct State {
     /// The current catalog, also if the mode is `legacy`.
     pub catalog: Option<Catalog>,
     /// The number of the catalog, or 0.
-    number: u32,
+    pub(crate) number: u32,
     /// Every key in the Config Store, also of generations that are ignored.
     keys: BTreeSet<String>,
 }
@@ -142,7 +146,7 @@ impl State {
         }) {
             p.push(format!(
                 "there is {key}, but no {}: it was lost (section 5.1 of the design), \
-                 or the first publication was interrupted (section 9.1)",
+                 or the first publication was interrupted and can be resumed (section 9.1)",
                 catalog::POINTER_KEY
             ));
         }
@@ -206,14 +210,11 @@ impl State {
             keys.insert(catalog::header_key(number));
             keys.extend((0..packed.parts.len()).map(|i| catalog::part_key(number, i)));
         }
-        // Under a new name, and with a `_parts` entry if it is split.
-        let new = change.manifest_json.map_or(0, |json| {
-            match json.chars().count().div_ceil(catalog::MAX_PART_LEN) {
-                0 | 1 => 1,
-                parts => parts + 1,
-            }
-        });
-        keys.len() + new
+        // As if the name were new, even if some of it is there already.
+        keys.len()
+            + change
+                .manifest_json
+                .map_or(0, |json| manifest_entries("", json).len())
     }
 
     /// All generations, the active one first and then the newest, as far as
@@ -365,7 +366,7 @@ pub fn backfill(state: &State) -> Result<Backfill, Vec<String>> {
     Ok(Backfill { catalog, notes })
 }
 
-fn artifact(d: &Distribution) -> Artifact {
+pub(crate) fn artifact(d: &Distribution) -> Artifact {
     Artifact {
         name: d.name.clone(),
         version: d.version.clone(),
@@ -392,6 +393,33 @@ pub struct Change<'a> {
     /// The text of a new manifest as it will be stored. `None` for one that is
     /// in the Config Store already.
     pub manifest_json: Option<&'a str>,
+}
+
+/// The text of a manifest in the form in which it is stored: without white space,
+/// and in ASCII, so that it can be split anywhere.
+pub fn compact_manifest(text: &str) -> Result<String, Error> {
+    Manifest::from_json(text)?;
+    let v: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| Error::Manifest(vec![e.to_string()]))?;
+    Ok(catalog::to_ascii(&v.to_string()))
+}
+
+/// The settings that store a [compact](compact_manifest) manifest. If there are
+/// several, the first one claims the name.
+pub(crate) fn manifest_entries(generation: &str, json: &str) -> Vec<(String, String)> {
+    let key = manifest::generation_key(generation);
+    let chars: Vec<char> = json.chars().collect();
+    if chars.len() <= catalog::MAX_PART_LEN {
+        return vec![(key, json.to_string())];
+    }
+    let parts = chars.chunks(catalog::MAX_PART_LEN);
+    let mut all = vec![(format!("{key}_parts"), parts.len().to_string())];
+    all.extend(
+        parts
+            .enumerate()
+            .map(|(i, part)| (format!("{key}_{i}"), part.iter().collect())),
+    );
+    all
 }
 
 /// The outcome of [`check`].
@@ -654,14 +682,14 @@ pub fn check_archive(a: &Artifact, bytes: &[u8]) -> Result<(), Vec<String>> {
     done(p)
 }
 
-fn problems(e: Error) -> Vec<String> {
+pub(crate) fn problems(e: Error) -> Vec<String> {
     match e {
         Error::Manifest(p) | Error::Catalog(p) | Error::Merge(p) => p,
         Error::Index(e) => vec![e],
     }
 }
 
-fn done(problems: Vec<String>) -> Result<(), Vec<String>> {
+pub(crate) fn done(problems: Vec<String>) -> Result<(), Vec<String>> {
     if problems.is_empty() {
         Ok(())
     } else {

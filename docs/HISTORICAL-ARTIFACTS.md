@@ -1,7 +1,7 @@
 # Historical artifacts — Design Proposal
 
 **Issue:** [#3](https://github.com/uperl/rust-cpan-overlay/issues/3)  
-**Status:** Accepted; the server side, backfill and validation are implemented, but the tools to publish are not  
+**Status:** Accepted; the server side, backfill, validation and publishing are implemented, but the tools to migrate, withdraw and move are not  
 **Date:** 2026-12-29
 
 ## 1. Problem
@@ -77,7 +77,10 @@ download a historical public release doesn't mean that clients can verify it
 - Fastly calls its edge data stores
   [eventually consistent](https://www.fastly.com/documentation/guides/compute/edge-data-storage/about-edge-data-stores).
   Its documentation gives no propagation time or ordering between keys, and
-  describes no conditional writes. In one earlier test, switching `active` took
+  describes no conditional writes. In a test on 2026-12-30, creating a key that
+  exists was refused with a 409 and left the value unchanged, also when two creates ran
+  at once. Other concurrent writes to a store can fail with a 409 too, so write one
+  entry at a time. The API showed every write at once. In one earlier test, switching `active` took
   about 53 seconds to be seen.
 - [GitHub immutable releases](https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases)
   lock a release's assets and tag. Ordinary release assets can be replaced.
@@ -405,6 +408,14 @@ since `object` and provenance can name internal systems.
 7. Write the manifest generation. Check that `active` is still the one from step
    1, then switch it.
 
+Step 2 checks the bytes where the overlay will get them: at the catalog's locations, and
+in `legacy` mode also at the manifest's own. Step 6 also applies to a catalog that is
+published alone, and is repeated after an interruption. A manifest published alone
+waits too if it selects something that the previous catalog doesn't have.
+
+A generation name must not end in `.parts` or look like a part of another generation,
+since their keys would be the same.
+
 **Rollback** switches `active` only, and is validated like any other activation. A
 generation that selects a withdrawn release is rejected; publish a new generation
 based on it instead, without that release. The catalog never goes back. If one is
@@ -417,8 +428,10 @@ storage. If the old backend is no longer used, list it in `retired_backends`. Ol
 ### 9.1 One publisher at a time
 
 Two publishers starting from catalog N would each add a record, and the later
-switch would lose the other's. Since Fastly documents no conditional write, the
-checks in steps 5 and 7 can't rule this out on their own.
+switch would lose the other's. Creating the header `catalog_<N+1>` first claims the
+number, which stops the second publisher. But Fastly doesn't document that, and nothing
+like it protects `active`: the checks in steps 5 and 7 can't rule out a change just
+after them.
 
 **Each overlay therefore has one serialized publisher.** All changes, including
 withdrawals and rollbacks, go through it: for example a GitHub Actions workflow
@@ -430,8 +443,8 @@ These checks catch mistakes, but don't replace serialization:
 - A publisher whose starting catalog or manifest is no longer current stops, and
   starts again from step 1. It never merges or overwrites.
 - `catalog_<N+1>` is *created*, not upserted. If the key exists, another publisher
-  is running or was interrupted, so stop. Fastly doesn't document what creating an
-  existing key does; test this before relying on it.
+  is running or was interrupted, so stop. Continuing must be asked for (`--resume`),
+  and only works with exactly the same content.
 - After the switch, read the catalog back and validate it against N again.
 
 **Interrupted publication:**
@@ -439,9 +452,9 @@ These checks catch mistakes, but don't replace serialization:
 | Stopped after | State | Recovery |
 |---|---|---|
 | 2 | Unreferenced files in the backend | Run again; identical bytes are accepted, others rejected |
-| 4 | `catalog_<N+1>` exists, not in use | Once no publisher is running: finish if it is complete and still valid, otherwise delete it and start again |
-| 5 or 6 | Artifact available, not indexed | Continue from step 6 |
-| 7, before the switch | Unused manifest generation | Switch to it if still valid, or delete it |
+| 4 | `catalog_<N+1>` exists, maybe incomplete, not in use | Once no publisher is running: resume with the same content, or discard it and start again |
+| 5 or 6 | Artifact available, not indexed | Resume, which repeats step 6 |
+| 7, before the switch | Unused manifest generation, maybe incomplete | Resume with the same content, or delete it by hand |
 
 During a publication, both catalogs, all manifest generations and any new one must fit in
 the Config Store together, so the validator counts the entries that this takes, out of 500. If they

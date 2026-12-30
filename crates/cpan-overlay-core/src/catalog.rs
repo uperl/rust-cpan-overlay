@@ -604,7 +604,7 @@ fn result(problems: Vec<String>) -> Result<(), Error> {
 
 /// Escape what isn't ASCII in JSON text, where it can only be in strings.
 /// Config Stores don't accept every character, and count them, not bytes.
-fn to_ascii(json: &str) -> String {
+pub(crate) fn to_ascii(json: &str) -> String {
     let mut out = String::with_capacity(json.len());
     for c in json.chars() {
         if c.is_ascii() {
