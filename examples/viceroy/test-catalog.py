@@ -20,7 +20,6 @@ import os
 import pathlib
 import re
 import shutil
-import socket
 import statistics
 import subprocess
 import sys
@@ -201,25 +200,21 @@ class Overlay:
             toml += ["[[local_server.kv_stores.distributions]]",
                      f"key = {json.dumps(key)}", f"data = {json.dumps(data)}"]
         (d / "fastly.toml").write_text("\n".join(toml) + "\n")
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.port = s.getsockname()[1]
         self.logfile = d / "log"
+        # Viceroy chooses a free port and logs it. If one were chosen here, something
+        # else could take it before Viceroy does, and answer instead.
         with open(self.logfile, "wb") as log:
             self.process = subprocess.Popen(
-                [VICEROY, "-C", str(d / "fastly.toml"), "--addr", f"127.0.0.1:{self.port}", str(WASM)],
-                stdout=log, stderr=subprocess.STDOUT)
+                [VICEROY, "-v", "-C", str(d / "fastly.toml"), "--addr", "127.0.0.1:0", str(WASM)],
+                stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "RUST_LOG": "info"})
         deadline = time.monotonic() + 40
-        while True:
-            try:
-                socket.create_connection(("127.0.0.1", self.port), 1).close()
-                return
-            except OSError:
-                if self.process.poll() is not None or time.monotonic() > deadline:
-                    log = self.log()
-                    self.close()
-                    raise RuntimeError("viceroy did not start:\n" + log)
-                time.sleep(0.05)
+        while not (ready := re.search(r"Listening on http://127\.0\.0\.1:(\d+)\n", self.log())):
+            if self.process.poll() is not None or time.monotonic() > deadline:
+                log = self.log()
+                self.close()
+                raise RuntimeError("viceroy did not start:\n" + log)
+            time.sleep(0.05)
+        self.port = int(ready[1])
 
     def __enter__(self):
         return self
