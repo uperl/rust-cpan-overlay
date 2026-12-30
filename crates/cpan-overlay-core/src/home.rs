@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::Prefix;
 use crate::index::{SuppressedPackages, package_order};
 use crate::manifest::{Entry, Manifest};
 
@@ -16,14 +17,20 @@ const SCRIPT: &str = "<script>document.addEventListener('click',e=>{\
     b.setAttribute('aria-expanded',open);b.closest('tr').classList.toggle('open',open)})</script>";
 
 /// `suppressed` is from the merge that made the current index, if that is known.
-pub fn render(manifest: &Manifest, suppressed: Option<&SuppressedPackages>) -> String {
+/// Links are below `prefix`, and `site.public_url` has it already; see
+/// [`Prefix::complete`].
+pub fn render(
+    manifest: &Manifest,
+    prefix: &Prefix,
+    suppressed: Option<&SuppressedPackages>,
+) -> String {
     let title = manifest.site.title.as_deref().unwrap_or("CPAN Overlay");
     let url = manifest
         .site
         .public_url
         .as_deref()
         .map(|u| u.trim_end_matches('/').to_string())
-        .unwrap_or_else(|| "https://this-overlay.example".to_string());
+        .unwrap_or_else(|| format!("https://this-overlay.example{prefix}"));
 
     let mut html = String::new();
     html.push_str("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">");
@@ -67,7 +74,7 @@ pub fn render(manifest: &Manifest, suppressed: Option<&SuppressedPackages>) -> S
         let mut entries: Vec<_> = manifest.distributions.iter().collect();
         entries.sort_by_cached_key(|e| e.name().to_ascii_lowercase());
         for e in entries {
-            html.push_str(&row(e, suppressed));
+            html.push_str(&row(e, prefix, suppressed));
         }
         html.push_str("</table>");
         html.push_str(SCRIPT);
@@ -82,10 +89,10 @@ pub fn render(manifest: &Manifest, suppressed: Option<&SuppressedPackages>) -> S
 
 /// One distribution: a `tbody` holding its row and, below it, a full-width row
 /// with its details, which the button in the first one shows and hides.
-fn row(entry: &Entry, suppressed: Option<&SuppressedPackages>) -> String {
+fn row(entry: &Entry, prefix: &Prefix, suppressed: Option<&SuppressedPackages>) -> String {
     let (version, download, upstream, summary, packages) = match entry {
         Entry::Release(d) => {
-            let href = esc(&format!("/authors/id/{}", d.path));
+            let href = esc(&format!("{prefix}/authors/id/{}", d.path));
             let download = format!(
                 "<a href=\"{href}\">{}</a> (<a href=\"{href}.sha256\" title=\"{}\">SHA-256</a>)",
                 esc(d.file_name()),
@@ -123,7 +130,7 @@ fn row(entry: &Entry, suppressed: Option<&SuppressedPackages>) -> String {
     let replaces = upstream.as_ref().map_or("&mdash;".to_string(), |u| {
         format!(
             "<a href=\"{}\">{}</a>",
-            esc(&format!("/authors/id/{}", u.path)),
+            esc(&format!("{prefix}/authors/id/{}", u.path)),
             esc(&u.version)
         )
     });
@@ -179,7 +186,27 @@ mod tests {
     }
 
     fn page(v: &Value, suppressed: Option<&SuppressedPackages>) -> String {
-        render(&Manifest::from_json(&v.to_string()).unwrap(), suppressed)
+        let manifest = Manifest::from_json(&v.to_string()).unwrap();
+        render(&manifest, &Prefix::default(), suppressed)
+    }
+
+    #[test]
+    fn links_are_below_the_prefix() {
+        let prefix = Prefix::from_setting(Some("/perl/cpan")).unwrap();
+        let mut m = Manifest::from_json(&sample().to_string()).unwrap();
+        let root = render(&m, &Prefix::default(), None);
+        prefix.complete(&mut m);
+        let html = render(&m, &prefix, None);
+        assert!(html.contains("cpanm --from https://cpan.example.com/perl/cpan Some::Module"));
+        // Otherwise it is the same page.
+        let links = root.matches("href=\"/").count();
+        assert!(links > 3);
+        assert_eq!(html.matches("href=\"/perl/cpan/authors/id/").count(), links);
+        let without = html.replace("/perl/cpan", "");
+        assert_eq!(without, root);
+        m.site.public_url = None;
+        let html = render(&m, &prefix, None);
+        assert!(html.contains("https://this-overlay.example/perl/cpan Some::Module"));
     }
 
     /// The row of the distribution `name`, and the one with its details.

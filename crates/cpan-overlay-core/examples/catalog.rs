@@ -34,7 +34,7 @@
 //! With `--yes` it then saves a backup, writes the catalog, switches to it, waits
 //! for it to propagate (300 seconds unless `--wait` says otherwise), and only then
 //! switches the manifest. With `--url` it checks after the wait that the overlay
-//! serves the new archives. After an interruption, or if that check fails, repeat
+//! serves the new archives; that URL has the `path_prefix` if there is one. After an interruption, or if that check fails, repeat
 //! the same command with `--resume`, or give up a catalog that isn't in use yet with
 //! `discard`.
 //!
@@ -79,12 +79,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cpan_overlay_core::catalog::{Artifact, Availability, Catalog, MAX_ENTRIES, Withdrawn};
 use cpan_overlay_core::manifest::{Backend, Delivery, Manifest};
+use cpan_overlay_core::mount::PREFIX_KEY;
 use cpan_overlay_core::publish::{self, Change, Settings, State};
 use cpan_overlay_core::publisher::edit::{self, Leftover, Move, Selection};
 use cpan_overlay_core::publisher::migrate::{self, Migration};
 use cpan_overlay_core::publisher::{self, Environment, Publication, Select};
 use cpan_overlay_core::redirect::{self, Hop, Reply, Url};
-use cpan_overlay_core::{origin_url, sha256_hex};
+use cpan_overlay_core::{Prefix, origin_url, sha256_hex};
 use serde::de::DeserializeOwned;
 
 const USAGE: &str = "usage:
@@ -224,6 +225,9 @@ fn run(args: &[String]) -> Result<String, Problems> {
         };
         if confirmed && fastly.backup.is_none() {
             return Err(vec!["--yes needs --backup DIR".into()]);
+        }
+        if let Some(url) = &fastly.url {
+            fastly.check_url(url)?;
         }
         let ignore = option("--ignore");
         let resume = !option("--resume").is_empty();
@@ -490,6 +494,20 @@ struct Fastly {
 }
 
 impl Fastly {
+    /// Say so if `--url` seems to lack the prefix, before anything is changed. It
+    /// isn't an error, as something in front of the overlay can add that.
+    fn check_url(&self, url: &str) -> Result<(), Problems> {
+        let settings = self.list().map_err(|e| vec![e])?;
+        let Ok(prefix) = settings.get(PREFIX_KEY);
+        let prefix = Prefix::from_setting(prefix.as_deref()).map_err(|e| vec![e])?;
+        if !url.trim_end_matches('/').ends_with(prefix.as_str()) {
+            self.say(&format!(
+                "warning: the overlay is mounted at {prefix}, but --url {url} doesn't end with that"
+            ));
+        }
+        Ok(())
+    }
+
     fn wait_for_propagation(&self) {
         self.say(&format!("waiting {} seconds for propagation", self.wait));
         std::thread::sleep(Duration::from_secs(self.wait));
@@ -673,7 +691,8 @@ impl Environment for Fastly {
             return Ok(());
         }
         Err(vec![format!(
-            "{url} is not answered by a build that knows the catalog; deploy one first"
+            "{url} is not answered by a build that knows the catalog; deploy one first, or \
+             correct --url, which has the path_prefix if there is one"
         )])
     }
 

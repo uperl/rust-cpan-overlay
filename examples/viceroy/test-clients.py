@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""What cpanm and Carton do with historical archives, end to end.
+"""What cpanm, Carton and upt do with an overlay and its historical archives, end to end.
 
     cargo build --release --target wasm32-wasip1 -p cpan-overlay-compute
     examples/viceroy/test-clients.py [test...]
 
-Needs Python 3, Viceroy, make, cpanm, Carton and Module::Signature. The last two can
-be in a directory of their own:
+Needs Python 3, Viceroy, make, cpanm, upt, Carton and Module::Signature. The last two
+can be in a directory of their own:
 
     cpanm -L /some/dir Carton Module::Signature
     PATH=/some/dir/bin:$PATH PERL5LIB=/some/dir/lib/perl5 examples/viceroy/test-clients.py
@@ -17,6 +17,7 @@ back to are answered by a proxy, which also shows what was asked of them.
 import gzip
 import importlib.util
 import io
+import json
 import os
 import pathlib
 import shutil
@@ -89,6 +90,11 @@ class Client:
         self.project = self.path / "project"
         for d in ("home", "gnupg", "project"):
             (self.path / d).mkdir(mode=0o700)
+        config = self.path / "home/.config/upt"
+        config.mkdir(parents=True)
+        base = json.dumps(str(self.project / "local"))
+        (config / "config.toml").write_text(
+            f'[perl]\ndefault = "test"\n[perl.test]\ninstall-base = {base}\n')
         self.public = Origin({})
 
     def __enter__(self):
@@ -173,7 +179,7 @@ class Client:
 
 
 def o_url(o):
-    return f"http://127.0.0.1:{o.port}"
+    return f"http://127.0.0.1:{o.port}{o.prefix}"
 
 
 def overlay(w, manifest, *catalogs):
@@ -329,8 +335,55 @@ def carton_and_public_releases_deleted_from_cpan(w):
             assert ok and client.has("Other", "1.0"), out
 
 
+@test
+def cpanm_below_a_prefix(_):
+    """The same as above, with the mirror below a path."""
+    catalog.below_a_prefix(cpanm_verifies_historical_archives)
+
+
+@test
+def carton_below_a_prefix(_):
+    catalog.below_a_prefix(carton_reproduces_superseded_and_removed_releases,
+                           carton_fails_on_a_withdrawn_release)
+
+
+def installs_by_name(w, prefix):
+    """From the index, with each client, and with and without a slash at the end."""
+    w.prefix = prefix
+    foo = put(w, "Foo", "1.0")
+    publish_upstream(w, "1.0", listed=["1.0"], stored=["1.0"])
+    with Client() as client, overlay(w, w.manifest(foo), w.catalog(foo)) as o:
+        for url in (o_url(o), o_url(o) + "/"):
+            for name in ("Foo", "Other"):
+                for command in (
+                    ["cpanm", "--verify", "-L", "local", "--from", url, name],
+                    ["upt", "cpan", "install", "--source", "mirror", "--mirror-base-url", url, name],
+                ):
+                    client.clean()
+                    ok, out = client.run(*command)
+                    assert ok and client.has(name, "1.0"), (command, out)
+                    assert client.public.seen == [], client.public.seen
+        client.lock(o, "Other", "1.0")
+        client.reproduces(o, "Other", "1.0")
+
+
+@test
+def installs_by_name_at_the_root(w):
+    installs_by_name(w, "")
+
+
+@test
+def installs_by_name_below_a_prefix(w):
+    installs_by_name(w, "/myprefix")
+
+
+@test
+def installs_by_name_below_a_nested_prefix(w):
+    installs_by_name(w, "/perl/cpan")
+
+
 def check_tools():
-    missing = [t for t in ("make", "cpanm", "carton", "cpansign") if not shutil.which(t)]
+    missing = [t for t in ("make", "cpanm", "carton", "cpansign", "upt") if not shutil.which(t)]
     # Without it cpanm only warns, and verifies nothing.
     if subprocess.run(["perl", "-MModule::Signature", "-e1"], capture_output=True).returncode:
         missing.append("Module::Signature")

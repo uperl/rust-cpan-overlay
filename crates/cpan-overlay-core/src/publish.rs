@@ -12,6 +12,7 @@ use serde::Deserialize;
 
 use crate::catalog::{self, Artifact, CATALOG_VERSION, Catalog};
 use crate::manifest::{self, ACTIVE_KEY, Backend, Backends, Distribution, Manifest, Origins};
+use crate::mount::{self, Prefix};
 use crate::published::{self, CatalogMode};
 use crate::{Error, archive};
 
@@ -54,7 +55,7 @@ impl Settings {
         serde_json::Value::from_iter(self.0.clone()).to_string()
     }
 
-    pub(crate) fn get(&self, key: &str) -> Result<Option<String>, Infallible> {
+    pub fn get(&self, key: &str) -> Result<Option<String>, Infallible> {
         Ok(self.0.get(key).cloned())
     }
 
@@ -151,6 +152,9 @@ impl State {
             ));
         }
         let Ok(mode) = get(catalog::MODE_KEY);
+        // The overlay is a 503 with an invalid one.
+        let Ok(prefix) = get(mount::PREFIX_KEY);
+        p.extend(Prefix::from_setting(prefix.as_deref()).err());
         done(p)?;
         Ok(State {
             mode: CatalogMode::from_setting(mode.as_deref()),
@@ -770,6 +774,26 @@ pub(crate) fn done(problems: Vec<String>) -> Result<(), Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_prefix_is_checked() {
+        let manifest = include_str!("../tests/fixtures/manifest.json");
+        let load = |prefix: &str| {
+            let mut s = Settings::default();
+            for (k, v) in [
+                ("active", "1"),
+                ("manifest_1", manifest),
+                ("path_prefix", prefix),
+            ] {
+                s.0.insert(k.into(), v.into());
+            }
+            s.0.insert("catalog_mode".into(), "legacy".into());
+            State::load(&s, &[])
+        };
+        assert!(load("/perl/cpan/").is_ok());
+        let err = load("/a/../b").unwrap_err();
+        assert!(err[0].contains("path_prefix"), "{err:?}");
+    }
+
     use super::*;
     use serde_json::{Value, json};
 
