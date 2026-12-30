@@ -408,6 +408,14 @@ since `object` and provenance can name internal systems.
 7. Write the manifest generation. Check that `active` is still the one from step
    1, then switch it.
 
+Step 2 checks the bytes where the overlay will get them: at the catalog's locations, and
+in `legacy` mode also at the manifest's own. Step 6 also applies to a catalog that is
+published alone, and is repeated after an interruption. A manifest published alone
+waits too if it selects something that the previous catalog doesn't have.
+
+A generation name must not end in `.parts` or look like a part of another generation,
+since their keys would be the same.
+
 **Rollback** switches `active` only, and is validated like any other activation. A
 generation that selects a withdrawn release is rejected; publish a new generation
 based on it instead, without that release. The catalog never goes back. If one is
@@ -445,7 +453,7 @@ These checks catch mistakes, but don't replace serialization:
 |---|---|---|
 | 2 | Unreferenced files in the backend | Run again; identical bytes are accepted, others rejected |
 | 4 | `catalog_<N+1>` exists, maybe incomplete, not in use | Once no publisher is running: resume with the same content, or discard it and start again |
-| 5 or 6 | Artifact available, not indexed | Continue from step 6 |
+| 5 or 6 | Artifact available, not indexed | Resume, which repeats step 6 |
 | 7, before the switch | Unused manifest generation, maybe incomplete | Resume with the same content, or delete it by hand |
 
 During a publication, both catalogs, all manifest generations and any new one must fit in

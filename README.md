@@ -99,7 +99,8 @@ catalog publish --activate 2026-11-26.1 --backup backups --yes <store-id>  # rol
 ```
 
 It checks everything again, saves a backup, publishes the catalog, waits 5 minutes for
-that to propagate, and then activates the manifest. **Run only one publisher at a time
+that to propagate, and then activates the manifest. A catalog published alone gets the
+same wait. **Run only one publisher at a time
 for each overlay.** In GitHub Actions, for example:
 
 ```yaml
@@ -108,7 +109,7 @@ concurrency:
   cancel-in-progress: false
 ```
 
-If it is interrupted, nothing is broken: repeat the same command with `--resume`, or
+If it is interrupted, or the check of `--url` fails, nothing is broken: repeat the same command with `--resume`, or
 give up an unfinished catalog with `catalog discard`.
 
 There are no tools yet for the migration to `required`, for withdrawals and for moving

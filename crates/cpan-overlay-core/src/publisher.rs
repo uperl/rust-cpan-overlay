@@ -9,9 +9,10 @@
 //! that exists, also if two try at once. Manifests have no such protection, so
 //! an overlay still needs a single publisher.
 
-use crate::catalog::{self, Catalog, Header};
-use crate::manifest::{self, ACTIVE_KEY, Manifest};
+use crate::catalog::{self, Artifact, Catalog, Header};
+use crate::manifest::{self, ACTIVE_KEY, Backends, Manifest};
 use crate::publish::{self, Change, Settings, State, done, problems};
+use crate::published::CatalogMode;
 
 /// How often a write is tried.
 const TRIES: usize = 3;
@@ -31,8 +32,9 @@ pub trait Environment {
     fn verify(&self, artifacts: &Catalog) -> Result<(), Vec<String>>;
     /// Keep a copy of the settings before the first change.
     fn back_up(&self, settings: &Settings) -> Result<(), String>;
-    /// Wait until a new catalog is seen everywhere, and check that these new
-    /// artifacts are served if `served`.
+    /// Wait until the current catalog is seen everywhere, and check that these
+    /// artifacts are served if `served`. This is repeated if it fails or is
+    /// interrupted, and then publication is resumed.
     fn propagate(&self, artifacts: &Catalog, served: bool) -> Result<(), Vec<String>>;
     /// Wait a moment before trying again.
     fn pause(&self);
@@ -76,6 +78,7 @@ pub fn publish(env: &impl Environment, new: &Publication) -> Result<(), Vec<Stri
             return Err(one(format!("invalid generation name {generation:?}")));
         }
         entries = publish::manifest_entries(generation, json);
+        check_name(&settings, generation, &entries)?;
         let active = settings.0.get(ACTIVE_KEY).map(String::as_str) == Some(generation);
         let exists = settings.generations().contains(generation);
         unfinished(&settings, &entries, exists, new.resume || active)
@@ -108,7 +111,9 @@ pub fn publish(env: &impl Environment, new: &Publication) -> Result<(), Vec<Stri
         }
     };
     let generation = generation.filter(|g| *g != state.active);
-    if catalog.is_none() && generation.is_none() {
+    // A catalog alone may be current, but not have propagated yet. A manifest
+    // is only activated after that.
+    if catalog.is_none() && generation.is_none() && (new.catalog.is_none() || manifest.is_some()) {
         env.say("this is published already");
         return Ok(());
     }
@@ -129,15 +134,28 @@ pub fn publish(env: &impl Environment, new: &Publication) -> Result<(), Vec<Stri
         .map(|c| prepare(&settings, &state, c, new.resume))
         .transpose()?;
 
-    let artifacts = additions(&state, new.catalog, manifest.as_ref());
+    let targets = Targets::new(
+        &settings,
+        &state,
+        new.catalog,
+        manifest.as_ref().filter(|_| generation.is_some()),
+    );
+    let all = [&targets.catalog, &targets.manifest];
     env.say(&format!(
         "verifying {} artifacts",
-        artifacts.artifacts.len()
+        all.iter().map(|c| c.artifacts.len()).sum::<usize>()
     ));
-    env.verify(&artifacts)?;
+    for artifacts in all {
+        if !artifacts.artifacts.is_empty() {
+            env.verify(artifacts)?;
+        }
+    }
     if !new.confirmed {
         if let Some((number, _)) = &prepared {
             env.say(&format!("would publish catalog {number}"));
+        }
+        if targets.propagate {
+            env.say("would wait for the catalog to propagate");
         }
         if let Some(g) = generation {
             env.say(&format!("would activate generation {g}"));
@@ -145,7 +163,9 @@ pub fn publish(env: &impl Environment, new: &Publication) -> Result<(), Vec<Stri
         return Ok(());
     }
 
-    env.back_up(&settings).map_err(one)?;
+    if catalog.is_some() || generation.is_some() {
+        env.back_up(&settings).map_err(one)?;
+    }
     let mut pointers = Pointers::of(&settings);
     if let (Some((number, entries)), Some(catalog)) = (&prepared, catalog) {
         env.say(&format!("writing catalog {number}"));
@@ -168,14 +188,12 @@ pub fn publish(env: &impl Environment, new: &Publication) -> Result<(), Vec<Stri
         env.say(&format!("catalog {number} is current"));
     }
 
+    if targets.propagate {
+        env.propagate(&targets.catalog, state.mode == CatalogMode::Required)?;
+    }
     let Some(generation) = generation else {
         return Ok(());
     };
-    if new.catalog.is_some() {
-        // Again after an interruption, since it isn't known when that was.
-        let served = state.mode == crate::CatalogMode::Required;
-        env.propagate(&artifacts, served)?;
-    }
     if json.is_some() {
         env.say(&format!("writing generation {generation}"));
         create_all(env, &settings, &entries, new.resume)?;
@@ -278,6 +296,23 @@ fn prepare(
     Ok((number, entries))
 }
 
+/// Check that the keys of a new generation mean only that. `a.parts` would be stored
+/// where the number of parts of `a` is, and `a.3` where part 3 of it is. Nothing
+/// may change for the other generations, also not for one that is incomplete.
+fn check_name(settings: &Settings, generation: &str, entries: &Entries) -> Result<(), Vec<String>> {
+    let mut want = settings.generations();
+    want.insert(generation.to_string());
+    let mut after = settings.clone();
+    after.0.extend(entries.iter().cloned());
+    if generation.ends_with(".parts") || after.generations() != want {
+        return Err(one(format!(
+            "generation {generation}: its keys could be mistaken for parts of another \
+             generation; use another name"
+        )));
+    }
+    Ok(())
+}
+
 /// Check that nothing is stored under a name yet, or if this may `resume`, only
 /// some of the same `entries`. `exists` says whether there is anything at all.
 fn unfinished(
@@ -307,41 +342,88 @@ fn unfinished(
     Ok(())
 }
 
-/// The artifacts whose bytes must be there now, though they may not have been
-/// needed so far: new or moved ones, and those that `manifest` selects and the
-/// active one doesn't.
-fn additions(state: &State, catalog: Option<&Catalog>, manifest: Option<&Manifest>) -> Catalog {
-    // Without a catalog, a manifest says where the bytes are.
-    let from_manifest = |m: &Manifest| Catalog {
+/// What must be in place, because the overlay is about to rely on it.
+struct Targets {
+    /// Artifacts in the new or current catalog, at the locations there: new and
+    /// moved ones, and if the catalog is what is served, those that are newly
+    /// selected.
+    catalog: Catalog,
+    /// In legacy mode, artifacts that the new manifest has at other locations
+    /// than the active one, or that this doesn't have. Without those that are the
+    /// same in `catalog`.
+    manifest: Catalog,
+    /// Whether something in `catalog` may not have reached every location yet.
+    propagate: bool,
+}
+
+impl Targets {
+    /// `catalog` is the one to publish, even if it is current already, and
+    /// `manifest` the one to activate.
+    fn new(
+        settings: &Settings,
+        state: &State,
+        catalog: Option<&Catalog>,
+        manifest: Option<&Manifest>,
+    ) -> Self {
+        let active = &state.manifests[&state.active];
+        let required = state.mode == CatalogMode::Required;
+
+        // What locations may still have instead.
+        let mut previous = state.catalog.clone();
+        let mut certain = false;
+        if catalog.is_none() || catalog == state.catalog.as_ref() {
+            let number = state.number.saturating_sub(1);
+            previous = stored(settings, number).ok();
+            // It may only be deleted after its successor has propagated.
+            certain = number > 0 && !settings.0.contains_key(&catalog::header_key(number));
+        }
+        let mut ours = catalog
+            .or(state.catalog.as_ref())
+            .cloned()
+            .unwrap_or_else(|| located(active, |_| false));
+        let backends = ours.backends.clone();
+        let is_new = |a: &Artifact| !has(previous.as_ref(), a, &backends);
+        ours.artifacts.retain(|a| {
+            let selects = |m: &Manifest| m.distribution_by_path(&a.path).is_some();
+            let selected = required && manifest.is_some_and(selects) && !selects(active);
+            a.withdrawn.is_none() && (selected || (catalog.is_some() && is_new(a)))
+        });
+        let propagate = catalog.is_some() || (!certain && ours.artifacts.iter().any(is_new));
+
+        let old = located(active, |_| true);
+        let theirs = match manifest {
+            Some(m) if !required => located(m, |a| {
+                !has(Some(&old), a, &m.backends) && !has(Some(&ours), a, &m.backends)
+            }),
+            _ => located(active, |_| false),
+        };
+        Targets {
+            catalog: ours,
+            manifest: theirs,
+            propagate,
+        }
+    }
+}
+
+/// Whether a catalog has the same record, for the same place.
+fn has(catalog: Option<&Catalog>, a: &Artifact, backends: &Backends) -> bool {
+    catalog.is_some_and(|c| {
+        c.artifact_by_path(&a.path) == Some(a)
+            && a.backend
+                .as_ref()
+                .is_none_or(|b| c.backends.get(b) == backends.get(b))
+    })
+}
+
+/// Some releases of a manifest, where that says they are.
+fn located(m: &Manifest, which: impl Fn(&Artifact) -> bool) -> Catalog {
+    Catalog {
         catalog_version: catalog::CATALOG_VERSION,
         namespace: m.namespace.clone(),
         backends: m.backends.clone(),
         retired_backends: Default::default(),
-        artifacts: m.releases().map(publish::artifact).collect(),
-    };
-    let active = &state.manifests[&state.active];
-    let old = match (&state.catalog, catalog) {
-        (Some(old), _) => Some(old.clone()),
-        // The first catalog, so everything is new.
-        (None, Some(_)) => None,
-        (None, None) => Some(from_manifest(active)),
-    };
-    let mut new = match (catalog.or(state.catalog.as_ref()), manifest) {
-        (Some(c), _) => c.clone(),
-        (None, m) => from_manifest(m.unwrap_or(active)),
-    };
-    let backends = &new.backends;
-    new.artifacts.retain(|a| {
-        let known = old.as_ref().is_some_and(|old| {
-            let backend = a.backend.as_ref();
-            old.artifact_by_path(&a.path) == Some(a)
-                && backend.is_none_or(|b| old.backends.get(b) == backends.get(b))
-        });
-        let selected = manifest.is_some_and(|m| m.distribution_by_path(&a.path).is_some())
-            && active.distribution_by_path(&a.path).is_none();
-        a.withdrawn.is_none() && (!known || selected)
-    });
-    new
+        artifacts: m.releases().map(publish::artifact).filter(which).collect(),
+    }
 }
 
 /// What a publisher relies on not to change meanwhile.
@@ -462,7 +544,7 @@ fn one(problem: impl Into<String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CatalogMode, load_catalog};
+    use crate::load_catalog;
     use serde_json::{Value, json};
     use std::cell::{Cell, RefCell};
 
@@ -478,6 +560,8 @@ mod tests {
         meddle: Cell<Option<(usize, &'static str, &'static str)>>,
         writes: Cell<usize>,
         missing: RefCell<Vec<String>>,
+        /// The new catalog isn't seen yet.
+        slow: Cell<bool>,
         log: RefCell<Vec<String>>,
     }
 
@@ -565,6 +649,9 @@ mod tests {
         fn verify(&self, new: &Catalog) -> Result<(), Vec<String>> {
             let paths: Vec<_> = new.artifacts.iter().map(|a| a.path.clone()).collect();
             self.note(format!("verify {}", paths.join(" ")));
+            for a in &new.artifacts {
+                self.note(format!("objects {}", a.object.as_deref().unwrap()));
+            }
             done(
                 self.missing
                     .borrow()
@@ -582,6 +669,9 @@ mod tests {
         }
         fn propagate(&self, new: &Catalog, served: bool) -> Result<(), Vec<String>> {
             self.note(format!("propagate {} {served}", new.artifacts.len()));
+            if self.slow.get() {
+                return Err(one("not seen yet"));
+            }
             Ok(())
         }
         fn pause(&self) {}
@@ -895,6 +985,219 @@ mod tests {
             );
             assert_eq!(env.writes.get(), 0);
         }
+    }
+
+    #[test]
+    fn generations_are_not_mistaken_for_parts() {
+        let rename = |s: &mut Settings, name: &str, json: &str| {
+            s.0.retain(|k, _| !k.starts_with("manifest_"));
+            s.0.insert("active".into(), name.into());
+            s.0.extend(publish::manifest_entries(name, json));
+        };
+        let (short, multiple) = (tools("0.02"), long("0.02"));
+        let refused = "could be mistaken for parts of another";
+        // The active generation, a new one, and whether that is fine.
+        for (active, old, name, new, want) in [
+            ("example", &short, "example.parts", &short, Some(refused)),
+            ("example", &short, "example.parts", &multiple, Some(refused)),
+            ("other", &short, "example.parts", &short, Some(refused)),
+            ("example", &multiple, "example.parts", &short, Some("")),
+            ("example", &multiple, "example.1", &short, Some("")),
+            ("example.1", &short, "example", &multiple, Some("")),
+            ("example", &short, "example.1", &short, None),
+            ("example", &multiple, "example.7", &short, None),
+            ("example.7", &short, "example", &multiple, None),
+            ("example", &multiple, "example.1.0", &multiple, None),
+        ] {
+            let case = format!("{name} after {active}");
+            let (mut settings, first) = required();
+            rename(&mut settings, active, old);
+            // So that the active manifest matches.
+            let mut s = legacy();
+            rename(&mut s, active, old);
+            let catalog = extended(&first, old, 0);
+            let env = Fake::new(s);
+            env.settings.borrow_mut().0.extend(
+                [("catalog", "1"), ("catalog_mode", "required")]
+                    .map(|(k, v)| (k.to_string(), v.to_string())),
+            );
+            let packed = catalog.pack(1, None).unwrap();
+            let header = serde_json::to_string(&packed.header).unwrap();
+            env.settings
+                .borrow_mut()
+                .0
+                .insert("catalog_1".into(), header);
+            let part = packed.parts[0].clone();
+            env.settings
+                .borrow_mut()
+                .0
+                .insert("catalog_1_0".into(), part);
+            let start = env.settings.borrow().clone();
+            let before = env.server();
+
+            let mut p = publication(None, None);
+            p.manifest = Some(Select::New {
+                generation: name,
+                json: new,
+            });
+            if let Some(want) = want {
+                fails(publish(&env, &p), want);
+                p.resume = true;
+                fails(publish(&env, &p), want);
+                assert_eq!(env.writes.get(), 0, "{case}");
+                continue;
+            }
+            // The active one stays readable after every write.
+            publish(&env, &p).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert_eq!(env.server().0, name);
+            for n in 0..env.writes.get() {
+                let env = Fake::new(start.clone());
+                env.dies_after.set(Some(n));
+                publish(&env, &p).unwrap_err();
+                assert_eq!(env.server(), before, "{case}, after {n}");
+                env.dies_after.set(None);
+                env.writes.set(0);
+                publish(&env, &Publication { resume: true, ..p }).unwrap();
+                assert_eq!(env.server().0, name);
+            }
+        }
+
+        // A part that an incomplete generation lacks is not free either.
+        let mut s = legacy();
+        s.0.insert("manifest_example_parts".into(), "3".into());
+        let ignore = ["example".to_string()];
+        let mut p = publication(None, None);
+        (p.ignore, p.manifest) = (
+            &ignore,
+            Some(Select::New {
+                generation: "example.1",
+                json: &short,
+            }),
+        );
+        fails(publish(&Fake::new(s), &p), refused);
+    }
+
+    /// A manifest with Personal-Tools at another place.
+    fn at(json: &str, object: &str) -> String {
+        let mut v: Value = serde_json::from_str(json).unwrap();
+        v["distributions"][1]["object"] = object.into();
+        publish::compact_manifest(&v.to_string()).unwrap()
+    }
+
+    /// What was verified: the object of each artifact.
+    fn verified(env: &Fake) -> Vec<String> {
+        let log = env.log.borrow();
+        let objects = log.iter().filter_map(|l| l.strip_prefix("objects "));
+        objects.map(String::from).collect()
+    }
+
+    #[test]
+    fn legacy_mode_needs_the_locations_in_the_manifest() {
+        let (mut settings, first) = required();
+        settings.0.insert("catalog_mode".into(), "legacy".into());
+        let json = tools("0.02");
+        let second = extended(&first, &json, 0);
+        let env = Fake::new(settings);
+        run(&env, Some(&second), None).unwrap();
+        assert_eq!(verified(&env), ["Personal-Tools-0.02.tar.gz"]);
+        let settings = env.settings.into_inner();
+
+        // Newly selected, elsewhere than the catalog says.
+        let env = Fake::new(settings.clone());
+        run(&env, None, Some(&at(&json, "b"))).unwrap();
+        assert_eq!(verified(&env), ["b"]);
+        assert!(!env.logged("propagate"));
+        // Selected already, but it moves.
+        let env = Fake::new(settings.clone());
+        run(&env, None, Some(&at(&tools("0.01"), "b"))).unwrap();
+        assert_eq!(verified(&env), ["b"]);
+        // The catalog and the manifest have different places for it.
+        let third = extended(&second, &tools("0.03"), 0);
+        let env = Fake::new(settings.clone());
+        run(&env, Some(&third), Some(&at(&tools("0.03"), "b"))).unwrap();
+        assert_eq!(verified(&env), ["Personal-Tools-0.03.tar.gz", "b"]);
+        // And the same place.
+        let env = Fake::new(settings.clone());
+        run(&env, Some(&third), Some(&tools("0.03"))).unwrap();
+        assert_eq!(verified(&env), ["Personal-Tools-0.03.tar.gz"]);
+
+        // If the catalog is what is served, only that matters.
+        let mut settings = settings;
+        settings.0.insert("catalog_mode".into(), "required".into());
+        let env = Fake::new(settings);
+        run(&env, None, Some(&at(&json, "b"))).unwrap();
+        assert_eq!(verified(&env), ["Personal-Tools-0.02.tar.gz"]);
+    }
+
+    #[test]
+    fn a_catalog_alone_propagates_too() {
+        let (settings, first) = required();
+        let second = extended(&first, &tools("0.02"), 0);
+        let env = Fake::new(settings);
+        let p = publication(Some(&second), None);
+        publish(
+            &env,
+            &Publication {
+                confirmed: false,
+                ..p
+            },
+        )
+        .unwrap();
+        assert!(env.logged("would wait"));
+        assert!(!env.logged("propagate 1"));
+
+        // It fails after the switch, and then again.
+        env.slow.set(true);
+        fails(run(&env, Some(&second), None), "not seen yet");
+        assert_eq!(env.get("catalog").unwrap(), "2");
+        for _ in 0..2 {
+            env.writes.set(0);
+            env.log.borrow_mut().clear();
+            fails(resume(&env, Some(&second), None), "not seen yet");
+            // With the same artifacts as at first.
+            assert!(env.logged("propagate 1 true"));
+        }
+        env.slow.set(false);
+        env.log.borrow_mut().clear();
+        resume(&env, Some(&second), None).unwrap();
+        assert!(env.logged("propagate 1 true"));
+        assert_eq!(env.writes.get(), 0);
+    }
+
+    #[test]
+    fn a_manifest_waits_for_an_earlier_catalog() {
+        let (settings, first) = required();
+        let json = tools("0.02");
+        let second = extended(&first, &json, 0);
+        let env = Fake::new(settings);
+        env.slow.set(true);
+        fails(run(&env, Some(&second), None), "not seen yet");
+        // Not activated either while the catalog may be missing somewhere.
+        env.writes.set(0);
+        fails(run(&env, None, Some(&json)), "not seen yet");
+        fails(run(&env, Some(&second), Some(&json)), "not seen yet");
+        assert_eq!((env.writes.get(), env.server().0.as_str()), (0, "1"));
+        env.slow.set(false);
+        env.log.borrow_mut().clear();
+        run(&env, None, Some(&json)).unwrap();
+        assert!(env.logged("propagate 1 true"));
+
+        // Not for what the catalog before that has too, as in a rollback.
+        let mut p = publication(None, None);
+        p.manifest = Some(Select::Existing("1"));
+        env.writes.set(0);
+        env.log.borrow_mut().clear();
+        publish(&env, &p).unwrap();
+        assert_eq!(verified(&env), ["Personal-Tools-0.01.tar.gz"]);
+        assert!(!env.logged("propagate"));
+        // Nor once that is deleted, which is only done after propagation.
+        for key in ["catalog_1", "catalog_1_0"] {
+            env.settings.borrow_mut().0.remove(key);
+        }
+        p.manifest = Some(Select::Existing("2.0"));
+        env.writes.set(0);
+        publish(&env, &p).unwrap();
+        assert!(!env.logged("propagate"));
     }
 
     #[test]

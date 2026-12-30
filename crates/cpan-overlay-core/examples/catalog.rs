@@ -26,8 +26,13 @@
 //! With `--yes` it then saves a backup, writes the catalog, switches to it, waits
 //! for it to propagate (300 seconds unless `--wait` says otherwise), and only then
 //! switches the manifest. With `--url` it checks after the wait that the overlay
-//! serves the new archives. After an interruption, repeat the same command with
-//! `--resume`, or give up a catalog that isn't in use yet with `discard`.
+//! serves the new archives. After an interruption, or if that check fails, repeat
+//! the same command with `--resume`, or give up a catalog that isn't in use yet with
+//! `discard`.
+//!
+//! It also waits after a catalog alone, before a manifest that selects releases
+//! that the previous catalog doesn't have, and always if there is no previous one.
+//! Use `--wait 0` if the catalog is known to have propagated.
 //!
 //! **Only one publisher may run at a time**, also when resuming or discarding.
 //!
@@ -394,7 +399,10 @@ impl Environment for Fastly {
             ));
             return Ok(());
         }
-        problems.push("the new catalog is current, but the manifest was not switched".into());
+        problems.push(
+            "the catalog is current, but not served as expected; nothing after it was changed"
+                .into(),
+        );
         Err(problems)
     }
 
