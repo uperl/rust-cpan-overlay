@@ -74,7 +74,11 @@ mirror.
 **A nested `file/_search`** returns the version of the module itself. With `collapse`, one query
 gives the best release of *each* distribution that has the module: for
 `HTTP::Request::Common`, those are HTTP-Message, libwww-perl, Apache-Test and mod_perl. It took
-about 2 seconds.
+2 to 3.5 seconds. Each hit is a complete file document, the same as `module/{module}` returns.
+
+**`module/{module}` and `release/{distribution}`** only find releases with status `latest`, while
+`download_url` falls back to `cpan`. `module/{module}` also finds documentation of that name. So on
+MetaCPAN itself, they can disagree with `download_url`.
 
 **Sizes:** `release/{distribution}` was 74 to 81 kB for Try-Tiny, mostly test and
 metadata details that `upt` doesn't use.
@@ -178,6 +182,14 @@ as after a suppression. If that must not happen, the release has to be withdrawn
 | Not active any more, but public, with 1.2 `latest` and 1.3_01 | 1.2 | 1.3_01 | 1.2 | 1.3_01 | 1.1_01 |
 | Not active any more, and private | 404 | 404 | 1.0 | 1.1_01 | 1.1_01 |
 
+The version that counts is the module's, also when the release's says the opposite. Public
+Foo-Bar 3.0 is `latest`, and has `Foo::Bar::Util` 1.1. `LOCAL` Foo-Bar 2.5 is in the history, and
+has `Foo::Bar::Util` 1.2:
+
+| `Foo::Bar::Util` | Plain | `dev=1` | `>=1.0` | `>=1.0`, `dev=1` | `>=1.2` |
+|---|---|---|---|---|---|
+| Public 3.0 active | 3.0 | `LOCAL` 2.5 | 3.0 | `LOCAL` 2.5 | `LOCAL` 2.5 |
+
 With `dev=1`, an older stable release can win as well, if somebody went back to a lower version.
 MetaCPAN does the same.
 
@@ -205,28 +217,38 @@ undoing the `===` problem. An invalid one is a 400.
 | Query | Answer |
 |---|---|
 | `download_url/distribution/{distribution}` | The same, with distribution names and versions. MetaCPAN is no source if the distribution is active in the overlay, suppressed or private. |
-| `release/{distribution}` | The active `LOCAL` release. 404 if suppressed or private. Otherwise MetaCPAN's. |
-| `module/{module}` | The active `LOCAL` release that provides it. 404 if gone or private. Otherwise MetaCPAN's; if that is covered, 404. |
+| `module/{module}` | The release that `download_url/{module}` gives without a version, as a file document |
+| `release/{distribution}` | The release that `download_url/distribution/{distribution}` gives without a version, as a release document |
 | `release/{author}/{release}` | By identity: `LOCAL` ones from the catalog, and 410 if withdrawn; all others from MetaCPAN, covered or not, but 404 if the distribution is private. |
 | `POST release/_search` | Only the two queries for the distribution `perl` that `upt` sends, if that isn't covered. |
 | Anything else | 501, with a message that says so |
 
+`module` and `release` share the resolution of `download_url`, and only look different. A client that installs what
+`download_url` says, and then asks `module` whether that is current, must not get a 404 or
+another release. So `module` and `release` don't use MetaCPAN's endpoints of the same name, which
+have other rules. The overlay sends the search of section 5.4 instead, whose hits are the
+documents that it needs. `module/{module}` therefore finds modules only, and no documentation.
+
 ### 5.4 Asking MetaCPAN
 
-Usually MetaCPAN gets the same `download_url` query, and its answer is returned
-unchanged. Two cases need more:
+For `download_url`, MetaCPAN usually gets the same query, and its answer is returned
+unchanged. These cases need a search as well:
 
 - Its answer is covered. Another distribution may also have the module.
-- The history has a candidate, and MetaCPAN's answer doesn't win already by being `latest`.
-  Comparing them needs the module's version.
+- The history has a candidate, and MetaCPAN's answer
+  - isn't `latest`, or
+  - is `latest`, but the query has `dev=1`. Being active is no advantage then.
 
-Both use the same search, which gives the best release of each distribution. The overlay then
-drops the covered ones itself. It doesn't put them in the query, because that would tell
-MetaCPAN what is patched and suppressed here.
+  Comparing them needs the version of the module, and the answer only has that of the release.
+
+The search gives the best release of each distribution. For `module` and `release`, it is the only
+query. The overlay then drops the covered ones itself. It doesn't put them in the query, because
+that would tell MetaCPAN what is patched and suppressed here.
 
 The search has to have the same meaning as `download_url`: the same rules for status, developer
 releases, `indexed` and `authorized`, and the same order. If there are more distributions than fit
-in one answer, that is an error, because the right one could be missing.
+in one answer, that is an error, because the right one could be missing. For a distribution, the
+same search goes to `release/_search`, and can only have one hit.
 
 So one request needs at most two queries to MetaCPAN. The overlay writes them itself, from
 the parts of the request that it understands. It passes on no client headers, such as
@@ -417,12 +439,19 @@ limits them:
   release versions that differ; ranges; ties; `undef`. In particular:
   - a removed module, that another public distribution has or had
   - `dev=1` without a version, for each row of its table
+  - `dev=1`, when MetaCPAN's answer is `latest`, and a release in the history has a higher version
+    of the module, but a lower one of the distribution
+  - a covered release as MetaCPAN's first answer, and another distribution that is eligible:
+    `download_url` and `module` must both give that one
+  - for every plain case, `module` and `release` give the same release as `download_url`, also
+    if MetaCPAN has only a `cpan` release
   - releases that are only on BackPAN, with a plain, exact, ranged and `dev=1` query, each
     through `download_url` and through the search, which must agree
 - **Module index:** made from manifests; missing releases; unknown kinds; withdrawn ones; a
   mismatch with a document; interrupted publication; older builds with an index present.
 - **End to end with Viceroy**, against a stand-in for MetaCPAN: `upt cpan install` of active,
-  patched, suppressed and public modules, and `upt perl build` up to the download.
+  patched, suppressed and public modules, twice, so that the second time finds each one current;
+  and `upt perl build` up to the download.
 - **Privacy:** the stand-in records every request. None may contain
   - the name of a personal module or distribution, active, in the history, or withdrawn, after
     the manifest that had it was deleted; by module, by distribution, by release, and with a
