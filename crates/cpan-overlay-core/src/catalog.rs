@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{self, Archive, Backend, Backends, Manifest, Origins};
-use crate::{Error, origin_url, sha256_hex};
+use crate::manifest::{self, Archive, Backends, Manifest, Origins};
+use crate::{Error, sha256_hex};
 
 /// The only catalog version this build understands.
 pub const CATALOG_VERSION: u32 = 1;
@@ -29,8 +29,11 @@ pub const POINTER_KEY: &str = "catalog";
 /// The longest value a Fastly Config Store accepts, in characters.
 pub const MAX_PART_LEN: usize = 8000;
 
-/// The most parts a header may ask for: a Config Store has 500 entries.
-pub const MAX_PARTS: usize = 500;
+/// The most entries a Fastly Config Store has.
+pub const MAX_ENTRIES: usize = 500;
+
+/// The most parts a header may ask for.
+pub const MAX_PARTS: usize = MAX_ENTRIES;
 
 /// The longest public note on a withdrawal, in characters.
 const MAX_NOTE_LEN: usize = 500;
@@ -166,7 +169,7 @@ impl Catalog {
 
     /// The origin of every Fastly backend this catalog uses, or an earlier
     /// generation used.
-    fn origins(&self, p: &mut Vec<String>) -> Origins {
+    pub(crate) fn origins(&self, p: &mut Vec<String>) -> Origins {
         let mut all = manifest::origins(&self.backends, p);
         for (name, origin) in &self.retired_backends {
             manifest::add_origin(&mut all, name, origin.clone(), p);
@@ -263,8 +266,7 @@ impl Catalog {
     }
 
     /// One place can't hold two different files. `stored` is what is known to
-    /// be where so far, by location. Backends are compared by what they refer
-    /// to, since two names can mean the same place.
+    /// be where so far, by location.
     fn check_stored(
         &self,
         who: &str,
@@ -274,13 +276,8 @@ impl Catalog {
         stored: &mut BTreeMap<String, String>,
         p: &mut Vec<String>,
     ) {
-        let place = match self.backends.get(backend) {
-            Some(Backend::Http { base_url, .. }) => {
-                let url = origin_url(base_url, object, None);
-                url::Url::parse(&url).map_or(url, String::from)
-            }
-            Some(Backend::Kv { store }) => format!("KV store {store}, key {object}"),
-            None => return, // Reported already.
+        let Some(place) = manifest::place(&self.backends, backend, object) else {
+            return; // Reported already.
         };
         match stored.get(&place) {
             Some(other) if other != sha256 => p.push(format!(

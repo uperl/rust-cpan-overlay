@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use cpan_overlay_core::catalog::Catalog;
 use cpan_overlay_core::index::SuppressedPackages;
-use cpan_overlay_core::manifest::{Backend, Backends, Delivery, Manifest};
+use cpan_overlay_core::manifest::{ACTIVE_KEY, Backend, Backends, Delivery, Manifest};
 use cpan_overlay_core::redirect::{self, FollowError, Followed, Hop, Reply, Target, Url};
 use cpan_overlay_core::{
     Lookup, Route, Source, Stored, checksums, home, index, load_catalog, lookup, origin_url,
@@ -105,41 +105,13 @@ pub fn handle(req: Request) -> Response {
     resp
 }
 
-/// Config Store layout:
-///
-/// * `active` — the generation to serve, e.g. `2026-11-26.1`
-/// * `manifest_<generation>` — the manifest JSON, or
-/// * `manifest_<generation>_parts` = N plus `manifest_<generation>_0` ..
-///   `manifest_<generation>_<N-1>`, concatenated, for manifests larger than
-///   one Config Store value.
+/// The `active` manifest from the Config Store; see [`Manifest::load`].
 fn load_config() -> Result<Config, String> {
     let store =
         ConfigStore::try_open(CONFIG_STORE).map_err(|e| format!("open {CONFIG_STORE}: {e:?}"))?;
     let get = |key: &str| store.try_get(key).map_err(|e| format!("read {key}: {e:?}"));
-    let generation = get("active")?.ok_or("no active generation")?;
-    if generation.is_empty()
-        || !generation
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
-    {
-        return Err(format!("invalid generation name {generation:?}"));
-    }
-    let key = format!("manifest_{}", generation.replace('.', "_"));
-    let json = match get(&format!("{key}_parts"))? {
-        Some(n) => {
-            let n: usize = n
-                .trim()
-                .parse()
-                .map_err(|_| format!("{key}_parts is not a number"))?;
-            let mut json = String::new();
-            for i in 0..n {
-                json.push_str(&get(&format!("{key}_{i}"))?.ok_or(format!("missing {key}_{i}"))?);
-            }
-            json
-        }
-        None => get(&key)?.ok_or(format!("missing {key}"))?,
-    };
-    let manifest = Manifest::from_json(&json).map_err(|e| e.to_string())?;
+    let generation = get(ACTIVE_KEY)?.ok_or("no active generation")?;
+    let (manifest, json) = Manifest::load(&generation, get)?;
     Ok(Config {
         generation,
         digest: sha256_hex(json.as_bytes())[..16].to_string(),

@@ -1,0 +1,464 @@
+//! Make the first catalog of an overlay, and check changes before they are
+//! published. This never writes to Fastly. See docs/HISTORICAL-ARTIFACTS.md.
+//!
+//!     fastly config-store-entry list --store-id=ID --json > settings.json
+//!     alias catalog='cargo run -q -p cpan-overlay-core --example catalog --'
+//!
+//!     catalog backfill [--ignore GENERATION].. settings.json > catalog.json
+//!     catalog verify [--kv STORE=DIR].. catalog.json
+//!     catalog check [--ignore GENERATION].. [--catalog new.json]
+//!         [--manifest new.json | --activate GENERATION] settings.json
+//!
+//! `backfill` lists every release in any manifest generation, and stops if
+//! generations disagree about one. `verify` fetches every archive and metadata
+//! document in a catalog, and compares digests. It needs `curl`, and the bytes in
+//! a KV store as files in a directory, named by key. `check` says whether an
+//! overlay may get a new catalog, a new manifest, or an earlier one again.
+//!
+//! A generation that can't be read is an error. `--ignore` leaves it out, and
+//! so any release that only it has.
+//!
+//! What to know is written to stderr. The exit status is 1 if anything is wrong.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use cpan_overlay_core::catalog::{Artifact, Availability, Catalog, MAX_ENTRIES};
+use cpan_overlay_core::manifest::{Backend, Delivery, Manifest};
+use cpan_overlay_core::publish::{self, Change, Settings, State};
+use cpan_overlay_core::redirect::{self, Hop, Reply, Url};
+use cpan_overlay_core::{origin_url, sha256_hex};
+
+const USAGE: &str = "usage:
+  catalog backfill [--ignore GENERATION].. <settings.json>
+  catalog verify [--kv STORE=DIR].. <catalog.json>
+  catalog check [--ignore GENERATION].. [--catalog new.json]
+      [--manifest new.json | --activate GENERATION] <settings.json>";
+
+/// How many files `verify` fetches at once.
+const FETCHES: usize = 4;
+/// How often it tries to, and the largest file it accepts.
+const TRIES: u64 = 3;
+const MAX_BYTES: &str = "1073741824";
+
+type Problems = Vec<String>;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(out) => {
+            print!("{out}");
+            ExitCode::SUCCESS
+        }
+        Err(problems) => {
+            for p in problems {
+                eprintln!("error: {p}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Returns what goes to stdout.
+fn run(args: &[String]) -> Result<String, Problems> {
+    let usage = || vec![USAGE.to_string()];
+    let (command, args) = args.split_first().ok_or_else(usage)?;
+    let allowed: &[&str] = match command.as_str() {
+        "backfill" => &["--ignore"],
+        "verify" => &["--kv"],
+        "check" => &["--ignore", "--catalog", "--manifest", "--activate"],
+        _ => return Err(usage()),
+    };
+    let mut options: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut files = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if allowed.contains(&arg.as_str()) {
+            let value = args.next().ok_or_else(usage)?.clone();
+            options.entry(arg).or_default().push(value);
+        } else if arg.starts_with('-') {
+            return Err(usage());
+        } else {
+            files.push(arg);
+        }
+    }
+    let [file] = files[..] else {
+        return Err(usage());
+    };
+    let mut option = |name| options.remove(name).unwrap_or_default();
+
+    if command == "verify" {
+        let mut stores = BTreeMap::new();
+        for kv in option("--kv") {
+            let (store, dir) = kv.split_once('=').ok_or_else(usage)?;
+            stores.insert(store.to_string(), PathBuf::from(dir));
+        }
+        return verify(&read_catalog(file)?, &stores);
+    }
+
+    let ignored = option("--ignore");
+    let settings = Settings::from_json(&read(file)?).map_err(|e| vec![format!("{file}: {e}")])?;
+    let state = State::load(&settings, &ignored)?;
+    for generation in &ignored {
+        eprintln!("note: ignoring generation {generation}, and any release that only it has");
+    }
+    if command == "backfill" {
+        let made = publish::backfill(&state)?;
+        notes(&made.notes);
+        eprintln!(
+            "{} artifacts from {} generations; run verify before publishing them",
+            made.catalog.artifacts.len(),
+            state.manifests.len()
+        );
+        let json = serde_json::to_string_pretty(&made.catalog).map_err(|e| vec![e.to_string()])?;
+        return Ok(json + "\n");
+    }
+
+    let single = |mut values: Vec<String>| match values.len() {
+        0 | 1 => Ok(values.pop()),
+        _ => Err(usage()),
+    };
+    let catalog = single(option("--catalog"))?
+        .map(|f| read_catalog(&f))
+        .transpose()?;
+    let mut manifest_json = None;
+    let manifest = match (single(option("--manifest"))?, single(option("--activate"))?) {
+        (Some(_), Some(_)) => return Err(usage()),
+        (Some(f), None) => {
+            let json = manifest_json.insert(read(&f)?);
+            Some(Manifest::from_json(json).map_err(|e| vec![format!("{f}: {e}")])?)
+        }
+        (None, Some(g)) => Some(
+            state
+                .manifests
+                .get(&g)
+                .ok_or_else(|| vec![format!("there is no generation {g}")])?
+                .clone(),
+        ),
+        (None, None) => None,
+    };
+    let change = Change {
+        catalog: catalog.as_ref(),
+        manifest: manifest.as_ref(),
+        manifest_json: manifest_json.as_deref(),
+    };
+    let checked = publish::check(&state, &change);
+    notes(&checked.notes);
+    if !checked.problems.is_empty() {
+        return Err(checked.problems);
+    }
+    Ok(format!(
+        "ok: at most {} of {MAX_ENTRIES} Config Store entries\n",
+        checked.entries
+    ))
+}
+
+fn notes(notes: &[String]) {
+    for n in notes {
+        eprintln!("note: {n}");
+    }
+}
+
+fn read(file: &str) -> Result<String, Problems> {
+    std::fs::read_to_string(file).map_err(|e| vec![format!("{file}: {e}")])
+}
+
+fn read_catalog(file: &str) -> Result<Catalog, Problems> {
+    Catalog::from_json(&read(file)?).map_err(|e| vec![format!("{file}: {e}")])
+}
+
+/// Fetch everything that isn't withdrawn, and compare digests.
+fn verify(catalog: &Catalog, stores: &BTreeMap<String, PathBuf>) -> Result<String, Problems> {
+    let available: Vec<(&Artifact, &str, &str)> = catalog
+        .artifacts
+        .iter()
+        .filter_map(|a| match a.availability()? {
+            Availability::Available { backend, object } => Some((a, backend, object)),
+            Availability::Withdrawn(_) => None,
+        })
+        .collect();
+    let next = AtomicUsize::new(0);
+    let problems = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..FETCHES {
+            s.spawn(|| {
+                while let Some((a, backend, object)) =
+                    available.get(next.fetch_add(1, Ordering::Relaxed))
+                {
+                    let backend = &catalog.backends[*backend];
+                    let mut found = fetch(backend, object, stores)
+                        .map_err(|e| vec![e])
+                        .and_then(|bytes| publish::check_archive(a, &bytes))
+                        .err()
+                        .unwrap_or_default();
+                    if let Some(m) = &a.metadata {
+                        match fetch(backend, &m.object, stores).map(|b| sha256_hex(&b)) {
+                            Ok(sha256) if sha256 == m.sha256 => {}
+                            Ok(sha256) => {
+                                found.push(format!(
+                                    "metadata has SHA-256 {sha256}, not {}",
+                                    m.sha256
+                                ));
+                            }
+                            Err(e) => found.push(format!("metadata: {e}")),
+                        }
+                    }
+                    let found = found.into_iter().map(|e| format!("{}: {e}", a.path));
+                    problems.lock().unwrap().extend(found);
+                }
+            });
+        }
+    });
+    let mut problems = problems.into_inner().unwrap();
+    if problems.is_empty() {
+        return Ok(format!("ok: {} artifacts\n", available.len()));
+    }
+    problems.sort();
+    Err(problems)
+}
+
+/// Get an object the way the overlay or its clients would.
+fn fetch(
+    backend: &Backend,
+    object: &str,
+    stores: &BTreeMap<String, PathBuf>,
+) -> Result<Vec<u8>, String> {
+    let (base_url, delivery, redirects) = match backend {
+        Backend::Http {
+            base_url,
+            delivery,
+            redirects,
+        } => (base_url, delivery, redirects),
+        Backend::Kv { store } => {
+            let dir: &Path = stores
+                .get(store)
+                .ok_or_else(|| format!("not checked: use --kv {store}=DIR"))?;
+            let file = dir.join(object);
+            return std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()));
+        }
+    };
+    let url = origin_url(base_url, object, None);
+    let (status, body) = match delivery {
+        // The client follows whatever it gets.
+        Delivery::Redirect => {
+            let reply = curl(&url, true)?;
+            (reply.status, reply.response)
+        }
+        Delivery::Proxy => {
+            let parse = |url: &str| Url::parse(url).map_err(|e| format!("{url}: {e}"));
+            let send = |hop: &Hop| curl(hop.url.as_str(), false);
+            let done = redirect::follow(&parse(base_url)?, redirects.as_ref(), parse(&url)?, send)
+                .map_err(|e| e.to_string())?;
+            (done.status, done.response)
+        }
+    };
+    if status != 200 {
+        return Err(format!("{url}: status {status}"));
+    }
+    Ok(body)
+}
+
+/// One GET, repeated if it fails in a way that may be temporary.
+fn curl(url: &str, follow: bool) -> Result<Reply<Vec<u8>>, String> {
+    let mut tries = 1;
+    loop {
+        let reply = curl_once(url, follow);
+        let temporary = match &reply {
+            Ok(r) => r.status == 429 || r.status >= 500,
+            Err(_) => true,
+        };
+        if !temporary || tries == TRIES {
+            return reply;
+        }
+        std::thread::sleep(Duration::from_secs(tries));
+        tries += 1;
+    }
+}
+
+fn curl_once(url: &str, follow: bool) -> Result<Reply<Vec<u8>>, String> {
+    let mut command = Command::new("curl");
+    // `-q` first, to ignore the user's settings.
+    command.args(["-q", "--silent", "--show-error", "--globoff"]);
+    command.args(["--proto", "=http,https", "--max-filesize", MAX_BYTES]);
+    command.args(["--connect-timeout", "20", "--max-time", "300"]);
+    if follow {
+        command.args(["--location", "--max-redirs", "10"]);
+    }
+    // The body goes to stdout, and this to stderr.
+    command.args(["--write-out", "%{stderr}%{http_code} %{redirect_url}"]);
+    let out = command
+        .args(["--url", url])
+        .output()
+        .map_err(|e| format!("cannot run curl: {e}"))?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(format!(
+            "{url}: {}",
+            stderr.lines().next().unwrap_or("curl failed")
+        ));
+    }
+    let (status, location) = stderr
+        .lines()
+        .last()
+        .and_then(|line| line.split_once(' '))
+        .ok_or("unexpected output from curl")?;
+    Ok(Reply {
+        status: status.parse().map_err(|_| "unexpected status from curl")?,
+        location: Some(location.to_string()).filter(|l| !l.is_empty()),
+        response: out.stdout,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+    const ARCHIVE: &[u8] = include_bytes!("../tests/fixtures/checksums/Personal-Tools-0.01.tar.gz");
+
+    /// Serve the archive at `/files/good`, and other things that a server may
+    /// do elsewhere. Returns the URL.
+    fn serve() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut busy = 0;
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 2 {
+                    line.clear();
+                }
+                let (status, location, body) = match request.split(' ').nth(1).unwrap() {
+                    "/files/good" => (200, "", ARCHIVE),
+                    "/files/other" => (200, "", &b"other"[..]),
+                    "/files/moved" => (302, "Location: /files/good\r\n", &b""[..]),
+                    "/files/busy" if busy > 0 => (200, "", ARCHIVE),
+                    "/files/busy" => {
+                        busy += 1;
+                        (503, "", &b""[..])
+                    }
+                    _ => (404, "", &b"no"[..]),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(body).unwrap();
+            }
+        });
+        url
+    }
+
+    /// A catalog with one artifact for each object, and a withdrawn one.
+    fn catalog(backend: Value, objects: &[&str]) -> Catalog {
+        let artifact = |i: usize| {
+            json!({
+                "name": "Personal-Tools", "version": format!("0.{i}"),
+                "path": format!("L/LO/LOCAL/Personal-Tools-0.{i}.tar.gz"),
+                "sha256": sha256_hex(ARCHIVE),
+            })
+        };
+        let mut artifacts: Vec<Value> = Vec::new();
+        for (i, object) in objects.iter().enumerate() {
+            let mut a = artifact(i);
+            a["backend"] = "files".into();
+            a["object"] = (*object).into();
+            artifacts.push(a);
+        }
+        let mut withdrawn = artifact(objects.len());
+        withdrawn["withdrawn"] = json!({"date": "2026-12-29", "category": "other"});
+        artifacts.push(withdrawn);
+        let v = json!({
+            "catalog_version": 1, "namespace": "LOCAL",
+            "backends": {"files": backend}, "artifacts": artifacts,
+        });
+        Catalog::from_json(&v.to_string()).unwrap()
+    }
+
+    #[test]
+    fn verifies_http_backends() {
+        let base_url = format!("{}/files", serve());
+        let check = |options: Value, objects: &[&str]| {
+            let mut backend = json!({"type": "http", "base_url": base_url});
+            backend
+                .as_object_mut()
+                .unwrap()
+                .extend(options.as_object().unwrap().clone());
+            verify(&catalog(backend, objects), &BTreeMap::new())
+        };
+        // A temporary failure is not reported.
+        assert_eq!(
+            check(json!({}), &["good", "busy"]).unwrap(),
+            "ok: 2 artifacts\n"
+        );
+
+        let err = check(json!({}), &["good", "other", "gone", "moved"]).unwrap_err();
+        assert_eq!(err.len(), 3, "{err:?}");
+        assert!(err[0].contains("0.1.tar.gz: the 5 bytes have"), "{err:?}");
+        assert!(err[1].contains("/files/gone: status 404"), "{err:?}");
+        // The overlay wouldn't follow that either, unless it may.
+        assert!(err[2].contains("redirects are not enabled"), "{err:?}");
+        check(json!({"redirects": {}}), &["moved"]).unwrap();
+        check(json!({"delivery": "redirect"}), &["moved"]).unwrap();
+    }
+
+    #[test]
+    fn verifies_metadata() {
+        let backend = json!({"type": "http", "base_url": format!("{}/files", serve())});
+        let mut c = catalog(backend, &["good"]);
+        let metadata = |object: &str| {
+            let sha256 = sha256_hex(b"other");
+            serde_json::from_value(json!({"object": object, "sha256": sha256})).unwrap()
+        };
+        c.artifacts[0].metadata = metadata("other");
+        verify(&c, &BTreeMap::new()).unwrap();
+        c.artifacts[0].metadata = metadata("good");
+        let err = verify(&c, &BTreeMap::new()).unwrap_err();
+        assert!(err[0].contains("metadata has SHA-256"), "{err:?}");
+        c.artifacts[0].metadata = metadata("gone");
+        let err = verify(&c, &BTreeMap::new()).unwrap_err();
+        assert!(err[0].contains("metadata: http"), "{err:?}");
+    }
+
+    #[test]
+    fn verifies_kv_stores_from_files() {
+        let backend = json!({"type": "kv", "store": "dists"});
+        let c = catalog(backend, &["Personal-Tools-0.01.tar.gz"]);
+        let err = verify(&c, &BTreeMap::new()).unwrap_err();
+        assert!(
+            err[0].contains("not checked: use --kv dists=DIR"),
+            "{err:?}"
+        );
+        let dir = Path::new(DIR).join("checksums");
+        verify(&c, &BTreeMap::from([("dists".into(), dir)])).unwrap();
+    }
+
+    #[test]
+    fn unusable_arguments() {
+        for args in [
+            "",
+            "publish",
+            "verify",
+            "verify a b",
+            "verify --ignore x a",
+            "verify --kv x a",
+            "backfill --kv",
+            "check --manifest a --activate b",
+        ] {
+            let args: Vec<String> = args.split_whitespace().map(String::from).collect();
+            run(&args).unwrap_err();
+        }
+    }
+}

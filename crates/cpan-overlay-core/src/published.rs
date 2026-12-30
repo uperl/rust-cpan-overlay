@@ -50,7 +50,8 @@ pub fn load_catalog<E: std::fmt::Display>(
     })
 }
 
-fn load_required<E: std::fmt::Display>(
+/// The current catalog, whatever the mode.
+pub(crate) fn load_required<E: std::fmt::Display>(
     get: impl Fn(&str) -> Result<Option<String>, E>,
 ) -> Result<Catalog, String> {
     let need = |key: &str| match get(key) {

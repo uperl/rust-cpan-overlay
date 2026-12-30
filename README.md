@@ -72,8 +72,24 @@ available after updates, removals and rollbacks, unless it is deliberately
 withdrawn. [docs/HISTORICAL-ARTIFACTS.md](docs/HISTORICAL-ARTIFACTS.md) describes
 the format, and what to do in which order.
 
-There are no tools yet to migrate an existing overlay or to publish a catalog, so
-keep existing overlays in `legacy` mode for now. After the first withdrawal or
+The `catalog` example program makes the first catalog of an existing overlay,
+verifies the archives in a catalog, and checks a change before it is published. It
+works on a copy of the Config Store, and never writes to Fastly:
+
+```sh
+fastly config-store-entry list --store-id=<id> --json > settings.json
+alias catalog='cargo run -q -p cpan-overlay-core --example catalog --'
+
+catalog backfill settings.json > catalog.json   # every release in any generation
+catalog verify catalog.json                     # fetch them, compare digests (uses curl)
+catalog check --catalog catalog.json settings.json
+
+catalog check --manifest new.json settings.json      # may this be activated?
+catalog check --activate 2026-11-26.1 settings.json  # and this, again?
+```
+
+There are no tools yet to publish a catalog, so keep existing overlays in `legacy`
+mode for now. After the first withdrawal or
 storage move, never go back to `legacy` or to a build that doesn't know the
 catalog: both ignore withdrawals.
 
