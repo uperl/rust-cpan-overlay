@@ -1,7 +1,7 @@
 # Historical artifacts — Design Proposal
 
 **Issue:** [#3](https://github.com/uperl/rust-cpan-overlay/issues/3)  
-**Status:** Accepted; `cpan-overlay-core` implements the catalog, but the Compute adapter doesn't read it yet  
+**Status:** Accepted; the server side is implemented, but the tools to migrate and publish are not  
 **Date:** 2026-12-29
 
 ## 1. Problem
@@ -144,6 +144,10 @@ download a historical public release doesn't mean that clients can verify it
 4. **No withdrawn release is selected.** This applies to every manifest that is
    activated, including one selected again as a rollback.
 5. **The namespace never changes** (section 4.2).
+6. **An HTTP backend never changes its scheme, host or port.** On Fastly, the name
+   also selects the Fastly backend that requests go to, which has one host. New
+   storage gets a new name. For the same reason, the manifest's upstream backend
+   can't have another origin in the catalog.
 
 A validator compares the old catalog, the new catalog and the manifest, and
 rejects a violation before publication. The server can't enforce history, since
@@ -196,8 +200,9 @@ know that an archive hasn't been withdrawn. If a manifest that selects a withdra
 release is activated anyway, the index lists it, and downloading it is a 410.
 
 The cost is parsing the catalog for each `LOCAL` archive request. That is small
-next to a download, and index and upstream requests don't pay it. Measure it with
-a full-size catalog. If it matters, sharding (section 6) reduces it; a separate
+next to a download, and index and upstream requests don't pay it. Under Viceroy, a
+`.sha256` request took about 1 ms with one artifact, and 16 to 20 ms with 701 in 41
+parts. This hasn't been measured on Fastly. If it matters, sharding (section 6) reduces it; a separate
 withdrawal list would be one more thing to keep consistent.
 
 ### 5.1 Catalog mode
@@ -387,8 +392,8 @@ generation that selects a withdrawn release is rejected; publish a new generatio
 based on it instead, without that release. The catalog never goes back. If one is
 bad, publish a corrected N+1 that keeps every record and tombstone.
 
-**Moving storage:** copy the bytes, verify them at the new location, publish a
-catalog with the new locators, wait for propagation, and only then retire the old
+**Moving storage:** copy the bytes, verify them at the new location, link a new
+Fastly backend, publish a catalog with the new backend and locators, wait for propagation, and only then retire the old
 storage. Old manifests need no change.
 
 ### 9.1 One publisher at a time

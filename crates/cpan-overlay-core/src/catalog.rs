@@ -20,6 +20,12 @@ use crate::{Error, origin_url, sha256_hex};
 /// The only catalog version this build understands.
 pub const CATALOG_VERSION: u32 = 1;
 
+/// The key of the setting that says whether the catalog is required.
+pub const MODE_KEY: &str = "catalog_mode";
+
+/// The key of the current generation's number.
+pub const POINTER_KEY: &str = "catalog";
+
 /// The longest value a Fastly Config Store accepts, in characters.
 pub const MAX_PART_LEN: usize = 8000;
 
@@ -270,6 +276,9 @@ impl Catalog {
     /// Check that this catalog may replace `old`: nothing published is lost,
     /// changes identity, or comes back after being withdrawn.
     ///
+    /// A backend can't move to another host, because its name is also the name
+    /// of the Fastly backend that requests go to. New storage needs a new name.
+    ///
     /// Locations may change, and so may what only describes the bytes (`size`,
     /// `md5` and so on) or a withdrawal, so that mistakes can be corrected.
     pub fn check_successor(&self, old: &Catalog) -> Result<(), Error> {
@@ -279,6 +288,15 @@ impl Catalog {
                 "namespace can't change from {} to {}",
                 old.namespace, self.namespace
             ));
+        }
+        for (name, was) in &old.backends {
+            if let Some(now) = self.backends.get(name)
+                && let Some((was, now)) = different_origins(was, now)
+            {
+                p.push(format!(
+                    "backend {name} can't change from {was} to {now}; give new storage a new name"
+                ));
+            }
         }
         let new: BTreeMap<_, _> = self.artifacts.iter().map(|a| (&a.path, a)).collect();
         for was in &old.artifacts {
@@ -320,6 +338,16 @@ impl Catalog {
             p.push(format!(
                 "the manifest's namespace {} is not the catalog's, {}",
                 manifest.namespace, self.namespace
+            ));
+        }
+        // The only backend of the manifest that is used along with a catalog.
+        let upstream = &manifest.upstream.backend;
+        if let (Some(theirs), Some(ours)) =
+            (manifest.backends.get(upstream), self.backends.get(upstream))
+            && let Some((theirs, ours)) = different_origins(theirs, ours)
+        {
+            p.push(format!(
+                "backend {upstream} is {theirs} in the manifest, but {ours} in the catalog"
             ));
         }
         for d in manifest.releases() {
@@ -531,6 +559,20 @@ pub fn parse_number(text: &str) -> Result<u32, Error> {
         .ok()
         .filter(|&n: &u32| n > 0 && n.to_string() == s)
         .ok_or_else(|| error(format!("invalid catalog number {text:?}")))
+}
+
+/// The origins (scheme, host and port) of two HTTP backends, if they differ.
+/// A KV backend names its store explicitly, so its own name doesn't matter.
+fn different_origins(a: &Backend, b: &Backend) -> Option<(String, String)> {
+    let origin = |backend: &Backend| match backend {
+        Backend::Http { base_url, .. } => {
+            let url = url::Url::parse(base_url).ok()?;
+            Some(url.origin().ascii_serialization())
+        }
+        Backend::Kv { .. } => None,
+    };
+    let (a, b) = (origin(a)?, origin(b)?);
+    (a != b).then_some((a, b))
 }
 
 fn parse<T: DeserializeOwned>(what: &str, text: &str) -> Result<T, Error> {
@@ -889,6 +931,55 @@ mod tests {
             Catalog::from_json(&text).unwrap().check_successor(&old),
             "namespace can't change from LOCAL to OTHER",
         );
+    }
+
+    #[test]
+    fn a_backend_stays_at_its_origin() {
+        let old = catalog(&sample());
+        for url in [
+            "http://github.com",
+            "https://example.com",
+            "https://github.com:8443",
+        ] {
+            let mut v = sample();
+            v["backends"]["github"]["base_url"] = url.into();
+            fails(
+                catalog(&v).check_successor(&old),
+                "backend github can't change from https://github.com to",
+            );
+            // Under a new name it can.
+            let mut v = sample();
+            v["backends"]["new"] = json!({"type": "http", "base_url": url});
+            v["artifacts"][0]["backend"] = "new".into();
+            catalog(&v).check_successor(&old).unwrap();
+        }
+        // The same origin, but another path and other options.
+        let mut v = sample();
+        v["backends"]["github"]["base_url"] = "https://GitHub.com:443/example".into();
+        v["backends"]["github"]["delivery"] = "proxy".into();
+        catalog(&v).check_successor(&old).unwrap();
+        // Nothing is said about a backend that is gone.
+        let mut v = sample();
+        withdraw(&mut v, 0);
+        v["backends"].as_object_mut().unwrap().remove("github");
+        catalog(&v).check_successor(&old).unwrap();
+    }
+
+    #[test]
+    fn the_upstream_backend_is_the_same_in_both() {
+        let m = Manifest::from_json(&manifest().to_string()).unwrap();
+        let mut v = sample();
+        v["backends"]["cpan"] = json!({"type": "http", "base_url": "https://cpan.metacpan.org/x"});
+        catalog(&v).check_manifest(&m).unwrap();
+        v["backends"]["cpan"]["base_url"] = "https://www.cpan.org".into();
+        fails(
+            catalog(&v).check_manifest(&m),
+            "backend cpan is https://cpan.metacpan.org in the manifest, but https://www.cpan.org",
+        );
+        // An old location of artifacts doesn't matter.
+        let mut v = sample();
+        v["backends"]["github"]["base_url"] = "https://new.example".into();
+        catalog(&v).check_manifest(&m).unwrap();
     }
 
     #[test]
