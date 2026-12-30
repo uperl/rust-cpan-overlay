@@ -55,6 +55,8 @@ pub trait Environment {
 /// What to publish.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Publication<'a> {
+    /// Without one, a manifest's new releases are [added](publish::extend) to the
+    /// current catalog, if there is one.
     pub catalog: Option<&'a Catalog>,
     pub manifest: Option<Select<'a>>,
     /// Generations that can't be read.
@@ -107,8 +109,6 @@ pub fn publish(env: &impl Environment, new: &Publication) -> Result<(), Vec<Stri
     }
     let state = State::load(&readable, new.ignore)?;
 
-    // The parts that are done already, as after an interruption.
-    let catalog = new.catalog.filter(|c| state.catalog.as_ref() != Some(*c));
     let (generation, manifest, json) = match new.manifest {
         None => (None, None, None),
         Some(Select::Existing(g)) => {
@@ -121,14 +121,23 @@ pub fn publish(env: &impl Environment, new: &Publication) -> Result<(), Vec<Stri
             (Some(generation), Some(m), Some(json))
         }
     };
-    let generation = generation.filter(|g| *g != state.active);
-    // A catalog alone may be current, but not have propagated yet. A manifest
-    // is only activated after that.
-    if catalog.is_none() && generation.is_none() && (new.catalog.is_none() || manifest.is_some()) {
-        env.say("this is published already");
-        return Ok(());
+    let extended = match (new.catalog, &state.catalog, &manifest) {
+        (None, Some(current), Some(manifest)) => publish::extend(current, manifest)?,
+        _ => None,
+    };
+    if let Some(extended) = &extended {
+        for path in &extended.added {
+            env.say(&format!("new in the catalog: {path}"));
+        }
+        for note in &extended.notes {
+            env.say(&format!("note: {note}"));
+        }
     }
+    let wanted = new.catalog.or(extended.as_ref().map(|e| &e.catalog));
 
+    // The parts that are done already, as after an interruption.
+    let catalog = wanted.filter(|c| state.catalog.as_ref() != Some(*c));
+    let generation = generation.filter(|g| *g != state.active);
     let checked = publish::check(
         &state,
         &Change {
@@ -141,6 +150,22 @@ pub fn publish(env: &impl Environment, new: &Publication) -> Result<(), Vec<Stri
         env.say(&format!("note: {note}"));
     }
     done(checked.problems)?;
+    // Nothing is left to write. That doesn't show whether the catalog has
+    // propagated: not if it was published alone, nor if the manifest was active
+    // before it, as when that is repaired. So look again if asked to resume.
+    let wanted = if catalog.is_none() && generation.is_none() && manifest.is_some() {
+        if !new.resume || state.catalog.is_none() {
+            env.say("this is published already; resume it to check the overlay again");
+            return Ok(());
+        }
+        state.catalog.as_ref()
+    } else {
+        wanted
+    };
+    if wanted.is_none() && generation.is_none() {
+        env.say("there is nothing to publish");
+        return Ok(());
+    }
     let prepared = catalog
         .map(|c| prepare(&settings, &state, c, new.resume))
         .transpose()?;
@@ -148,7 +173,7 @@ pub fn publish(env: &impl Environment, new: &Publication) -> Result<(), Vec<Stri
     let targets = Targets::new(
         &settings,
         &state,
-        new.catalog,
+        wanted,
         manifest.as_ref().filter(|_| generation.is_some()),
     );
     let all = [&available(&targets.catalog), &targets.manifest];
@@ -872,7 +897,12 @@ mod tests {
         let (settings, first) = required();
         let json = tools("0.02");
         let env = Fake::new(settings);
-        fails(run(&env, None, Some(&json)), "is not in the catalog");
+        // One that is given has to be complete.
+        fails(
+            run(&env, Some(&first), Some(&json)),
+            "is not in the catalog",
+        );
+        assert!(!env.logged("new in the catalog"));
         let second = extended(&first, &json, 0);
         *env.missing.borrow_mut() = vec![path("0.02")];
         fails(run(&env, Some(&second), Some(&json)), &path("0.02"));
@@ -957,6 +987,233 @@ mod tests {
                 fails(result, "catalog: timed out");
             }
         }
+    }
+
+    #[test]
+    fn a_manifest_brings_its_new_releases() {
+        let (settings, first) = required();
+        let json = tools("0.02");
+        let want = extended(&first, &json, 0);
+        let env = Fake::new(settings.clone());
+        let mut dry = publication(None, Some(&json));
+        dry.confirmed = false;
+        publish(&env, &dry).unwrap();
+        assert!(env.logged(&format!("new in the catalog: {}", path("0.02"))));
+        assert!(env.logged("would publish catalog 2"));
+        assert_eq!(env.writes.get(), 0);
+
+        run(&env, None, Some(&json)).unwrap();
+        // Only the new one is fetched, and it is there before it is selected.
+        assert!(env.logged(&format!("verify {}", path("0.02"))));
+        let log = env.log.borrow().clone();
+        let at = |what: &str| log.iter().rposition(|l| l.contains(what)).expect(what);
+        assert!(at("catalog 2 is current") < at("propagate 1 true"));
+        assert!(at("propagate 1 true") < at("is active"));
+        let (active, manifest, catalog) = env.server();
+        assert_eq!(active, "2.0");
+        assert_eq!(manifest, Manifest::from_json(&json).unwrap());
+        assert_eq!(catalog, Some(want));
+        let done = env.settings.borrow().clone();
+
+        // Interrupted anywhere, and resumed with the same manifest.
+        for n in 0..env.writes.get() {
+            let env = Fake::new(settings.clone());
+            env.dies_after.set(Some(n));
+            fails(run(&env, None, Some(&json)), "connection lost");
+            env.server();
+            env.dies_after.set(None);
+            env.writes.set(0);
+            let resumed = Publication {
+                resume: true,
+                ..publication(None, Some(&json))
+            };
+            publish(&env, &resumed).unwrap();
+            assert_eq!(*env.settings.borrow(), done, "after {n} writes");
+            assert!(env.logged("propagate"), "after {n} writes");
+        }
+
+        // Going back needs nothing new.
+        let env = Fake::new(done);
+        let back = Publication {
+            manifest: Some(Select::Existing("1")),
+            ..publication(None, None)
+        };
+        publish(&env, &back).unwrap();
+        assert!(!env.logged("new in the catalog"));
+        assert_eq!(env.get("catalog").unwrap(), "2");
+    }
+
+    #[test]
+    fn repairs_a_manifest_that_was_activated_by_hand() {
+        let (mut settings, first) = required();
+        let json = tools("0.02");
+        settings.0.insert("manifest_2".into(), json.clone());
+        settings.0.insert("active".into(), "2".into());
+        let env = Fake::new(settings);
+        let repair = Publication {
+            manifest: Some(Select::Existing("2")),
+            ..publication(None, None)
+        };
+        publish(&env, &repair).unwrap();
+        let (active, _, catalog) = env.server();
+        assert_eq!(active, "2");
+        assert_eq!(catalog, Some(extended(&first, &json, 0)));
+        env.writes.set(0);
+        publish(&env, &repair).unwrap();
+        assert!(env.logged("published already"));
+        assert_eq!(env.writes.get(), 0);
+    }
+
+    /// Unlike for other manifests, `active` doesn't show that it was finished.
+    #[test]
+    fn a_repair_that_was_interrupted_is_checked_again() {
+        let (mut settings, first) = required();
+        let json = tools("0.02");
+        settings.0.insert("manifest_2".into(), json.clone());
+        settings.0.insert("active".into(), "2".into());
+        let whole = extended(&first, &json, 0);
+        for catalog in [None, Some(&whole)] {
+            let repair = |resume| Publication {
+                manifest: Some(Select::Existing("2")),
+                resume,
+                ..publication(catalog, None)
+            };
+            let env = Fake::new(settings.clone());
+            env.slow.set(true);
+            fails(publish(&env, &repair(false)), "not seen yet");
+            // The pointer was switched.
+            assert_eq!(env.get("catalog").unwrap(), "2");
+            env.writes.set(0);
+            fails(publish(&env, &repair(true)), "not seen yet");
+            env.slow.set(false);
+            env.log.borrow_mut().clear();
+            publish(&env, &repair(true)).unwrap();
+            assert!(env.logged(&format!("verify {}", path("0.02"))));
+            assert!(env.logged("propagate 1 true"));
+            assert_eq!(env.writes.get(), 0);
+
+            // After every number of writes.
+            for n in 0..3 {
+                let env = Fake::new(settings.clone());
+                env.dies_after.set(Some(n));
+                fails(publish(&env, &repair(false)), "connection lost");
+                env.dies_after.set(None);
+                env.writes.set(0);
+                publish(&env, &repair(true)).unwrap();
+                assert!(env.logged("propagate 1 true"), "after {n} writes");
+                assert_eq!(env.server().2.as_ref(), Some(&whole));
+            }
+        }
+    }
+
+    /// Although no release is missing, and nothing is to be written.
+    #[test]
+    fn an_active_manifest_that_is_wrong_is_not_published_already() {
+        let (mut settings, first) = required();
+        // Generation 1 is active, and matches the catalog but for one digest.
+        let mut v: Value = serde_json::from_str(&tools("0.01")).unwrap();
+        let ds = v["distributions"].as_array_mut().unwrap();
+        let d = ds.iter_mut().find(|d| d["path"] == path("0.01").as_str());
+        d.unwrap()["sha256"] = "1".repeat(64).into();
+        let mut changed = settings.clone();
+        changed.0.insert("manifest_1".into(), v.to_string());
+
+        let mut gone = first.clone();
+        let a = gone.artifacts.iter_mut().find(|a| a.path == path("0.01"));
+        let a = a.unwrap();
+        (a.backend, a.object, a.metadata) = (None, None, None);
+        a.withdrawn = Some(catalog::Withdrawn {
+            date: "2026-12-30".into(),
+            category: catalog::Category::Other,
+            note: None,
+        });
+        let packed = gone.pack(1, None).unwrap();
+        let header = serde_json::to_string(&packed.header).unwrap();
+        settings.0.insert(catalog::header_key(1), header);
+        for (i, part) in packed.parts.iter().enumerate() {
+            settings.0.insert(catalog::part_key(1, i), part.clone());
+        }
+
+        for (settings, want) in [(changed, "has sha256 111"), (settings, "is withdrawn")] {
+            let json = settings.0["manifest_1"].clone();
+            for resume in [false, true] {
+                let existing = Select::Existing("1");
+                let new = Select::New {
+                    generation: "1",
+                    json: &json,
+                };
+                for manifest in [existing, new] {
+                    let env = Fake::new(settings.clone());
+                    let again = Publication {
+                        manifest: Some(manifest),
+                        resume,
+                        ..publication(None, None)
+                    };
+                    fails(publish(&env, &again), want);
+                    assert!(!env.logged("published already"));
+                    assert_eq!(env.writes.get(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_manifest_cannot_change_what_the_catalog_has() {
+        let (settings, first) = required();
+        let env = Fake::new(settings.clone());
+        let refused = |env: &Fake, json: &str, want: &str| {
+            fails(run(env, None, Some(json)), want);
+            assert_eq!(env.writes.get(), 0);
+        };
+        // Other bytes at a path, along with a new release.
+        let mut v: Value = serde_json::from_str(&tools("0.02")).unwrap();
+        let old: Value = serde_json::from_str(&tools("0.01")).unwrap();
+        let ds = |v: &Value| v["distributions"].as_array().unwrap().clone();
+        let is_tools = |d: &&Value| d["path"].as_str() == Some(&path("0.01"));
+        let mut changed = ds(&old).iter().find(is_tools).unwrap().clone();
+        changed["sha256"] = "1".repeat(64).into();
+        let (new, mut others): (Vec<_>, Vec<_>) = ds(&v)
+            .into_iter()
+            .partition(|d| d["path"].as_str() == Some(&path("0.02")));
+        others.push(changed);
+        v["distributions"] = others.into();
+        refused(&env, &v.to_string(), "but");
+        // A backend name that means something else in the catalog.
+        v["distributions"] = new.into();
+        let name = v["distributions"][0]["backend"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut elsewhere = v.clone();
+        elsewhere["backends"][&name] = match &first.backends.get(&name) {
+            Some(manifest::Backend::Kv { .. }) => json!({"type": "kv", "store": "other"}),
+            _ => json!({"type": "http", "base_url": "https://github.com/other"}),
+        };
+        let json = publish::compact_manifest(&elsewhere.to_string()).unwrap();
+        refused(&env, &json, "in the catalog; use another name");
+
+        // Withdrawn releases don't come back.
+        let mut gone = first.clone();
+        let a = gone.artifacts.iter_mut().find(|a| a.path == path("0.01"));
+        let a = a.unwrap();
+        (a.backend, a.object, a.metadata) = (None, None, None);
+        a.withdrawn = Some(catalog::Withdrawn {
+            date: "2026-12-30".into(),
+            category: catalog::Category::Other,
+            note: None,
+        });
+        let env = Fake::new(settings);
+        run(&env, None, Some(&tools("0.02"))).unwrap();
+        env.writes.set(0);
+        let gone = extended(&gone, &tools("0.02"), 0);
+        run(&env, Some(&gone), None).unwrap();
+        env.writes.set(0);
+        let back = Publication {
+            manifest: Some(Select::Existing("1")),
+            ..publication(None, None)
+        };
+        fails(publish(&env, &back), "is withdrawn");
+        assert_eq!(env.writes.get(), 0);
     }
 
     #[test]

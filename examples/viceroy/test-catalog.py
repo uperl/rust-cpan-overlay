@@ -596,6 +596,22 @@ def the_life_of_an_overlay_with_the_tool(w):
         live.tool("move", *move, fails="is like this already")
         live.tool("move", *move, "--resume")
 
+        # An ordinary update needs only the manifest.
+        three = w.put("Foo", "1.2", "new", data=gzip.compress(b"three", mtime=0))
+        new = live.file("m.json", w.manifest(three, backends=("cpan", "new")))
+        update = ["--manifest", new, "--generation", "t-2"]
+        assert "new in the catalog: " + three["path"] in live.tool("publish", *update)
+        live.now().serves(two, three)
+        live.now().lists(two, three)
+        live.now().refuses(410, one)
+        live.now().public_works(three)
+        # Finished, but it can be checked again.
+        assert "published already" in live.tool("publish", "--activate", "t-2")
+        assert "1 archives as expected" in live.tool("publish", "--activate", "t-2", "--resume")
+        live.tool("publish", "--activate", "t-1")
+        live.now().serves(two, three)
+        live.now().public_works(two)
+
     # The same object at two paths, the second by another backend name.
     w.backends["alias"] = dict(w.backends["old"])
     one = w.put("Foo", "1.0", data=zipped[0])

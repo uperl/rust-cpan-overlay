@@ -427,6 +427,12 @@ since `object` and provenance can name internal systems.
 7. Write the manifest generation. Check that `active` is still the one from step
    1, then switch it.
 
+For step 3, the tool can make the new catalog itself: the current one, and each release in
+the new manifest that it doesn't have. What it has already is only compared. A backend
+name that means another place in the manifest than in the catalog is refused, and if only its
+options differ, those in the catalog apply. This also repairs a manifest that was activated without
+its catalog.
+
 Step 2 checks the bytes where the overlay will get them: at the catalog's locations, and
 in `legacy` mode also at the manifest's own. Step 6 also applies to a catalog that is
 published alone, and is repeated after an interruption. A manifest published alone

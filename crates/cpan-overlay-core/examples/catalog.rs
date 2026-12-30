@@ -45,6 +45,9 @@
 //! PUBLISHING stands for the options that these have in common with `publish`:
 //! `--ignore`, `--kv`, `--url`, `--wait`, `--resume`, `--backup` and `--yes`.
 //!
+//! `publish` adds the new releases of a manifest to the catalog, unless `--catalog`
+//! has the whole new one. `check` does the same.
+//!
 //! `migrate` does the next step for an overlay without a catalog: allow that,
 //! publish the first catalog, or use it, which needs `--url`. Run it again for each.
 //! `--undo` stops using the catalog, unless something was withdrawn or moved, and
@@ -430,8 +433,19 @@ fn run(args: &[String]) -> Result<String, Problems> {
         ),
         (None, None) => None,
     };
+    // As `publish` would do it.
+    let extended = match (&catalog, &state.catalog, &manifest) {
+        (None, Some(current), Some(manifest)) => publish::extend(current, manifest)?,
+        _ => None,
+    };
+    if let Some(extended) = &extended {
+        for path in &extended.added {
+            eprintln!("new in the catalog: {path}");
+        }
+        notes(&extended.notes);
+    }
     let change = Change {
-        catalog: catalog.as_ref(),
+        catalog: catalog.as_ref().or(extended.as_ref().map(|e| &e.catalog)),
         manifest: manifest.as_ref(),
         manifest_json: manifest_json.as_deref(),
     };

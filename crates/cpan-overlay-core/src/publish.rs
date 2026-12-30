@@ -330,10 +330,6 @@ pub fn backfill(state: &State) -> Result<Backfill, Vec<String>> {
         else {
             continue;
         };
-        let base = |b: &Backend| match b {
-            Backend::Http { base_url, .. } => base_url.trim_end_matches('/').to_string(),
-            Backend::Kv { store } => format!("KV store {store}"),
-        };
         let (now, then) = (base(backend), base(&manifest.backends[name]));
         if now != then {
             p.push(format!(
@@ -365,6 +361,76 @@ pub fn backfill(state: &State) -> Result<Backfill, Vec<String>> {
     // but only now that their releases are known.
     notes.extend(check_entries(checked.entries, state));
     Ok(Backfill { catalog, notes })
+}
+
+/// A catalog with the releases of a manifest that it didn't have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Extension {
+    pub catalog: Catalog,
+    /// The paths that were added, in the order of the manifest.
+    pub added: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+/// Add the releases of `manifest` that `catalog` lacks, or `None` if it has them
+/// all. What it has already stays as it is, right or not: [`check`] compares that.
+/// The result is always the same, so that a publication of it can be resumed.
+pub fn extend(catalog: &Catalog, manifest: &Manifest) -> Result<Option<Extension>, Vec<String>> {
+    let mut new = catalog.clone();
+    let (mut p, mut added) = (Vec::new(), Vec::new());
+    let mut notes = BTreeSet::new();
+    for d in manifest.releases() {
+        if catalog.artifact_by_path(&d.path).is_some() {
+            continue;
+        }
+        let place = |backends| manifest::place(backends, &d.backend, &d.object);
+        // Always there in a valid manifest.
+        if let Some(theirs) = manifest.backends.get(&d.backend) {
+            match new.backends.get(&d.backend) {
+                None => {
+                    new.backends.insert(d.backend.clone(), theirs.clone());
+                }
+                Some(ours) if place(&new.backends) != place(&manifest.backends) => {
+                    p.push(format!(
+                        "{}: backend {} is {} in the manifest, but {} in the catalog; use \
+                         another name",
+                        d.path,
+                        d.backend,
+                        base(theirs),
+                        base(ours)
+                    ));
+                }
+                Some(ours) if ours != theirs => {
+                    notes.insert(format!(
+                        "backend {} has other options in the manifest than in the catalog, \
+                         which are the ones that apply",
+                        d.backend
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        new.artifacts.push(artifact(d));
+        added.push(d.path.clone());
+    }
+    done(p)?;
+    if added.is_empty() {
+        return Ok(None);
+    }
+    new.validate().map_err(problems)?;
+    Ok(Some(Extension {
+        catalog: new,
+        added,
+        notes: notes.into_iter().collect(),
+    }))
+}
+
+/// What a backend refers to, to compare and to show.
+fn base(backend: &Backend) -> String {
+    match backend {
+        Backend::Http { base_url, .. } => base_url.trim_end_matches('/').to_string(),
+        Backend::Kv { store } => format!("KV store {store}"),
+    }
 }
 
 pub(crate) fn artifact(d: &Distribution) -> Artifact {
