@@ -185,6 +185,35 @@ catalog init --manifest manifest.json --generation 2026-12-01.0 \
     --backup backups --yes <store-id>
 ```
 
+#### Release metadata
+
+The catalog can have a metadata document for each release, with what it provides and
+needs. The overlay doesn't use them yet; they are for a
+[MetaCPAN-like API](https://github.com/uperl/rust-cpan-overlay/issues/18), and optional.
+Download the archives to a directory, take the current catalog, and then:
+
+```sh
+cargo run -p cpan-overlay-core --example release-metadata -- \
+    --manifest manifest.json --archives archive-dir --out documents \
+    catalog.json > new-catalog.json
+```
+
+This runs no Perl code. It writes a document for every release that has none yet, and
+lists what it leaves out. `--manifest` can be repeated, for releases that are only in older
+generations; the first one that has a release describes it. A release that isn't in the
+catalog yet is added, also from a manifest that is never published. So a release can
+be available without the index ever selecting it.
+
+**Read the documents before publishing: they can't be changed afterwards.** Look for
+`unknown` prerequisites, a missing `date`, and wrong `provides`. Then upload them to the
+backends of the archives, under the names they have in `documents`, and publish:
+
+```sh
+catalog verify new-catalog.json
+catalog publish --catalog new-catalog.json \
+    --url https://cpan.example.com --backup backups --yes <store-id>
+```
+
 #### Withdrawing an archive
 
 This is for leaked secrets, legal problems and malicious code, not for ordinary bugs.

@@ -16,10 +16,22 @@ sha2 = "0.11"
 thiserror.workspace = true
 url.workspace = true
 
+# Only for the example programs: nothing that runs in an overlay reads archives.
+[dev-dependencies]
+cpan-distribution-extractor = { git = "https://github.com/uperl/rust-cpan-distribution-extractor", tag = "v0.1.1", version = "0.1.1" }
+cpan-distribution-meta = { git = "https://github.com/uperl/rust-cpan-distribution-meta.git", tag = "v0.1.1", version = "0.1.1" }
+serde_norway = "0.9.42"
+tar = "0.4"
+tempfile = "3"
+
 [[example]]
 name = "archive-metadata"
 test = true
 
 [[example]]
 name = "catalog"
+test = true
+
+[[example]]
+name = "release-metadata"
 test = true

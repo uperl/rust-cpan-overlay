@@ -1,7 +1,7 @@
 # Historical artifacts — Design Proposal
 
 **Issue:** [#3](https://github.com/uperl/rust-cpan-overlay/issues/3)  
-**Status:** Accepted; the server side and the tool to migrate, publish, withdraw and move are implemented; the release metadata documents are not  
+**Status:** Accepted; the server side, the tool to migrate, publish, withdraw and move, and the release metadata documents are implemented; the module index of section 7 is not  
 **Date:** 2026-12-29
 
 ## 1. Problem
@@ -365,14 +365,59 @@ Alternatives considered:
 routing does. Each artifact can have an immutable JSON document next to it, with
 the digest pinned in the catalog:
 
-- `provides`, with module versions
-- prerequisites by phase and relationship, and the required Perl version
-- whether prerequisites are `complete`, `dynamic` or `unknown`; unknown is never
-  presented as an empty list
-- kind, upstream base, patches, source and publication date
+```json
+{
+  "metadata_version": 1,
+  "name": "Foo-Bar",
+  "version": "1.2401",
+  "path": "L/LO/LOCAL/Foo-Bar-1.2401.tar.gz",
+  "sha256": "…",
+  "date": "2026-11-26",
+  "kind": "patched",
+  "upstream": {"path": "A/AU/AUTHOR/Foo-Bar-1.24.tar.gz", "version": "1.24"},
+  "patches": [{"summary": "Fix Perl 5.42 compatibility"}],
+  "source": {"repository": "https://github.com/example/foo", "revision": "abc123"},
+  "provides": {"Foo::Bar": "1.2401", "Foo::Bar::Util": null},
+  "prerequisites": {
+    "status": "complete",
+    "phases": {"runtime": {"requires": {"perl": "5.010", "Carp": "0"}}}
+  },
+  "about": {
+    "abstract": "A foo for bars",
+    "author": ["A. U. Thor <author@example.com>"],
+    "license": ["perl_5"],
+    "release_status": "stable"
+  }
+}
+```
+
+- `name`, `version`, `path` and `sha256` are those of the archive in the catalog.
+- `kind`, `upstream`, `patches`, `source` and `provides` are as in the manifest, which
+  is the only source of `provides`. Many META files don't have it, and finding package
+  versions in Perl code is guesswork.
+- `date` is the `mtime` of the release, and left out if that isn't known.
+- `prerequisites` has version ranges by module, relationship and phase, as in
+  `CPAN::Meta::Spec`. The required Perl version is the module `perl`. The `status` is
+  - `complete`: these are all of them, so a missing phase has none
+  - `dynamic`: these are declared, but `Makefile.PL` or `Build.PL` may change them.
+    META files that don't say so are dynamic too, as specified.
+  - `unknown`: there is no usable META file. There are no `phases` then, not even empty
+    ones. A META file is not usable if a prerequisite or its version range can't be
+    understood, if it has a key twice, or if its old and new prerequisite fields differ.
+    `META.yml` is used if there is no `META.json`, or if that isn't JSON at all.
+- `optional_features`, next to `phases`, has more prerequisites by feature.
+- `about` is from the META file, and left out without one.
+- Unknown fields are errors, as in the catalog.
+
+A document can't be corrected after its digest is in a published catalog. It is stored next
+to the archive, with `.json` instead of the archive's extension.
+
+The `release-metadata` example program makes the documents from manifests and archives,
+without running Perl code.
 
 A release may be in the catalog without ever having been in a manifest. That
-gives #18 its historical-only `LOCAL` releases, and doesn't affect the index.
+gives #18 its historical-only `LOCAL` releases, and doesn't affect the index. Such a
+release is described in the format of a manifest that is never published.
 
 Enumerating candidates needs `name` and `version`, which are in the catalog.
 Finding historical providers of a *module* would need every document, so #18
