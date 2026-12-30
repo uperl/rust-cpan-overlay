@@ -189,7 +189,8 @@ and the client's range and conditional headers, but never `Authorization` or
 An allowed host uses a Fastly dynamic backend (TLS to `host:443`, with SNI,
 `Host` and certificate checks for that host) unless the entry names a static
 backend: `{"host": "…", "backend": "assets"}`. Name a static backend when the
-service doesn't have dynamic backends enabled.
+service doesn't have dynamic backends enabled. A Fastly backend has one
+origin, so using one name for different hosts is an error.
 
 ### KV Store backends
 

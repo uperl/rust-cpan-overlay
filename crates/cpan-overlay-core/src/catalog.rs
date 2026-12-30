@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{self, Archive, Backend, Backends, Manifest};
+use crate::manifest::{self, Archive, Backend, Backends, Manifest, Origins};
 use crate::{Error, origin_url, sha256_hex};
 
 /// The only catalog version this build understands.
@@ -46,8 +46,16 @@ pub struct Catalog {
     /// The author ID that owns every path. Fixed after the first publication.
     pub namespace: String,
     /// Independent of the manifest's backends.
-    #[serde(default, deserialize_with = "manifest::unique_backends")]
+    #[serde(default, deserialize_with = "manifest::unique_names")]
     pub backends: Backends,
+    /// Fastly backends that earlier generations used and this one doesn't,
+    /// with their origins, so that a name never gets another one.
+    #[serde(
+        default,
+        deserialize_with = "manifest::unique_names",
+        skip_serializing_if = "Origins::is_empty"
+    )]
+    pub retired_backends: Origins,
     pub artifacts: Vec<Artifact>,
 }
 
@@ -156,6 +164,16 @@ impl Catalog {
         self.artifacts.iter().find(|a| a.path == path)
     }
 
+    /// The origin of every Fastly backend this catalog uses, or an earlier
+    /// generation used.
+    fn origins(&self, p: &mut Vec<String>) -> Origins {
+        let mut all = manifest::origins(&self.backends, p);
+        for (name, origin) in &self.retired_backends {
+            manifest::add_origin(&mut all, name, origin.clone(), p);
+        }
+        all
+    }
+
     /// Check every rule that needs only this catalog. All problems are
     /// reported together.
     pub fn validate(&self) -> Result<(), Error> {
@@ -173,6 +191,8 @@ impl Catalog {
             ));
         }
         manifest::check_backends(&self.backends, &mut p);
+        manifest::check_origins(&self.retired_backends, &mut p);
+        self.origins(&mut p);
 
         let ns_dir = manifest::author_dir(&self.namespace);
         let mut paths = BTreeSet::new();
@@ -278,6 +298,8 @@ impl Catalog {
     ///
     /// A backend can't move to another host, because its name is also the name
     /// of the Fastly backend that requests go to. New storage needs a new name.
+    /// The same goes for static redirect backends. One that is no longer used
+    /// goes to `retired_backends`, so comparing with `old` covers all history.
     ///
     /// Locations may change, and so may what only describes the bytes (`size`,
     /// `md5` and so on) or a withdrawal, so that mistakes can be corrected.
@@ -289,13 +311,16 @@ impl Catalog {
                 old.namespace, self.namespace
             ));
         }
-        for (name, was) in &old.backends {
-            if let Some(now) = self.backends.get(name)
-                && let Some((was, now)) = different_origins(was, now)
-            {
-                p.push(format!(
+        let origins = self.origins(&mut p);
+        for (name, was) in old.origins(&mut p) {
+            match origins.get(&name) {
+                Some(now) if *now == was => {}
+                Some(now) => p.push(format!(
                     "backend {name} can't change from {was} to {now}; give new storage a new name"
-                ));
+                )),
+                None => p.push(format!(
+                    "backend {name} is no longer used, so retired_backends must list it as {was}"
+                )),
             }
         }
         let new: BTreeMap<_, _> = self.artifacts.iter().map(|a| (&a.path, a)).collect();
@@ -340,15 +365,18 @@ impl Catalog {
                 manifest.namespace, self.namespace
             ));
         }
-        // The only backend of the manifest that is used along with a catalog.
-        let upstream = &manifest.upstream.backend;
-        if let (Some(theirs), Some(ours)) =
-            (manifest.backends.get(upstream), self.backends.get(upstream))
-            && let Some((theirs, ours)) = different_origins(theirs, ours)
-        {
-            p.push(format!(
-                "backend {upstream} is {theirs} in the manifest, but {ours} in the catalog"
-            ));
+        // The only backend of the manifest that is used along with a catalog,
+        // and where that may redirect to.
+        let upstream = manifest.backends.get_key_value(&manifest.upstream.backend);
+        let ours = self.origins(&mut p);
+        for (name, theirs) in manifest::origins(upstream, &mut p) {
+            if let Some(ours) = ours.get(&name)
+                && *ours != theirs
+            {
+                p.push(format!(
+                    "backend {name} is {theirs} in the manifest, but {ours} in the catalog"
+                ));
+            }
         }
         for d in manifest.releases() {
             let who = format!("distribution {}", d.name);
@@ -559,20 +587,6 @@ pub fn parse_number(text: &str) -> Result<u32, Error> {
         .ok()
         .filter(|&n: &u32| n > 0 && n.to_string() == s)
         .ok_or_else(|| error(format!("invalid catalog number {text:?}")))
-}
-
-/// The origins (scheme, host and port) of two HTTP backends, if they differ.
-/// A KV backend names its store explicitly, so its own name doesn't matter.
-fn different_origins(a: &Backend, b: &Backend) -> Option<(String, String)> {
-    let origin = |backend: &Backend| match backend {
-        Backend::Http { base_url, .. } => {
-            let url = url::Url::parse(base_url).ok()?;
-            Some(url.origin().ascii_serialization())
-        }
-        Backend::Kv { .. } => None,
-    };
-    let (a, b) = (origin(a)?, origin(b)?);
-    (a != b).then_some((a, b))
 }
 
 fn parse<T: DeserializeOwned>(what: &str, text: &str) -> Result<T, Error> {
@@ -958,11 +972,130 @@ mod tests {
         v["backends"]["github"]["base_url"] = "https://GitHub.com:443/example".into();
         v["backends"]["github"]["delivery"] = "proxy".into();
         catalog(&v).check_successor(&old).unwrap();
-        // Nothing is said about a backend that is gone.
+    }
+
+    /// Make the sample's `github` backend follow redirects to `host` with the
+    /// static backend `assets`.
+    fn redirect(v: &mut Value, host: &str) {
+        v["backends"]["github"]["redirects"] =
+            json!({"allow": [{"host": host, "backend": "assets"}]});
+    }
+
+    #[test]
+    fn a_static_redirect_backend_stays_at_its_origin() {
         let mut v = sample();
-        withdraw(&mut v, 0);
+        redirect(&mut v, "a.example");
+        let old = catalog(&v);
+        let want = "backend assets can't change from https://a.example to https://b.example";
+
+        redirect(&mut v, "b.example");
+        fails(catalog(&v).check_successor(&old), want);
+
+        // As a backend of its own, whichever it was before.
+        let mut top = sample();
+        top["backends"]["assets"] = json!({"type": "http", "base_url": "https://b.example"});
+        fails(catalog(&top).check_successor(&old), want);
+        fails(
+            old.check_successor(&catalog(&top)),
+            "backend assets can't change from https://b.example to https://a.example",
+        );
+        top["backends"]["assets"]["base_url"] = "https://a.example/files".into();
+        catalog(&top).check_successor(&old).unwrap();
+        old.check_successor(&catalog(&top)).unwrap();
+
+        // Both at once, in one catalog.
+        top["backends"]["assets"]["base_url"] = "https://b.example".into();
+        redirect(&mut top, "a.example");
+        fails(
+            Catalog::from_json(&top.to_string()),
+            "backend assets can't be both",
+        );
+
+        // No longer allowed, or with a dynamic backend.
+        for allow in [json!([]), json!([{"host": "a.example"}])] {
+            v["backends"]["github"]["redirects"]["allow"] = allow;
+            v.as_object_mut().unwrap().remove("retired_backends");
+            fails(
+                catalog(&v).check_successor(&old),
+                "retired_backends must list it as https://a.example",
+            );
+            v["retired_backends"] = json!({"assets": "https://a.example"});
+            catalog(&v).check_successor(&old).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_retired_backend_name_keeps_its_origin() {
+        let first = catalog(&sample());
+
+        // Everything moves away from `github`.
+        let mut v = sample();
+        v["artifacts"][0]["backend"] = "local-kv".into();
         v["backends"].as_object_mut().unwrap().remove("github");
-        catalog(&v).check_successor(&old).unwrap();
+        let want = "retired_backends must list it as https://github.com";
+        fails(catalog(&v).check_successor(&first), want);
+        // A KV backend of that name doesn't use the Fastly backend.
+        let mut kv = v.clone();
+        kv["backends"]["github"] = json!({"type": "kv", "store": "x"});
+        fails(catalog(&kv).check_successor(&first), want);
+        v["retired_backends"] = json!({"github": "https://example.org"});
+        fails(
+            catalog(&v).check_successor(&first),
+            "backend github can't change from https://github.com",
+        );
+        v["retired_backends"] = json!({"github": "https://github.com"});
+        let second = catalog(&v);
+        second.check_successor(&first).unwrap();
+
+        // The name comes back with another origin, also if the list is cut.
+        let mut v = sample();
+        v["backends"]["github"]["base_url"] = "https://example.org".into();
+        fails(
+            catalog(&v).check_successor(&second),
+            "backend github can't change from https://github.com to https://example.org",
+        );
+        v["retired_backends"] = json!({"github": "https://github.com"});
+        fails(
+            Catalog::from_json(&v.to_string()),
+            "backend github can't be both https://example.org and https://github.com",
+        );
+
+        // With the same origin it can come back, listed or not.
+        let mut v = sample();
+        catalog(&v).check_successor(&second).unwrap();
+        v["retired_backends"] = json!({"github": "https://github.com"});
+        catalog(&v).check_successor(&second).unwrap();
+
+        // It stays listed while it isn't used.
+        let mut v = serde_json::to_value(&second).unwrap();
+        v.as_object_mut().unwrap().remove("retired_backends");
+        fails(catalog(&v).check_successor(&second), want);
+    }
+
+    #[test]
+    fn invalid_retired_backends() {
+        for origin in [
+            "github.com",
+            "ftp://github.com",
+            "https://github.com/",
+            "https://github.com/x",
+            "https://GitHub.com",
+            "https://github.com:443",
+        ] {
+            let mut v = sample();
+            v["retired_backends"] = json!({"old": origin});
+            fails(Catalog::from_json(&v.to_string()), "must be an origin");
+        }
+        let mut v = sample();
+        v["retired_backends"] = json!({"no good": "https://github.com"});
+        fails(Catalog::from_json(&v.to_string()), "\"no good\" is invalid");
+
+        let text = SAMPLE.replacen(
+            '{',
+            r#"{"retired_backends": {"a": "https://a.example", "a": "https://b.example"},"#,
+            1,
+        );
+        fails(Catalog::from_json(&text), "duplicate backend \"a\"");
     }
 
     #[test]
@@ -976,6 +1109,26 @@ mod tests {
             catalog(&v).check_manifest(&m),
             "backend cpan is https://cpan.metacpan.org in the manifest, but https://www.cpan.org",
         );
+        // Nor may it be reused for the upstream after it was retired.
+        let mut v = sample();
+        v["retired_backends"] = json!({"cpan": "https://www.cpan.org"});
+        fails(catalog(&v).check_manifest(&m), "backend cpan is");
+
+        // The static backends that upstream redirects use.
+        let mut m = manifest();
+        m["backends"]["cpan"]["redirects"] =
+            json!({"allow": [{"host": "a.example", "backend": "assets"}]});
+        let m = Manifest::from_json(&m.to_string()).unwrap();
+        let mut v = sample();
+        redirect(&mut v, "a.example");
+        catalog(&v).check_manifest(&m).unwrap();
+        redirect(&mut v, "b.example");
+        let want = "backend assets is https://a.example in the manifest, but https://b.example";
+        fails(catalog(&v).check_manifest(&m), want);
+        let mut v = sample();
+        v["backends"]["assets"] = json!({"type": "http", "base_url": "https://b.example"});
+        fails(catalog(&v).check_manifest(&m), want);
+
         // An old location of artifacts doesn't matter.
         let mut v = sample();
         v["backends"]["github"]["base_url"] = "https://new.example".into();

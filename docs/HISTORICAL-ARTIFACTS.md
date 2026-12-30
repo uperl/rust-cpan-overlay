@@ -117,6 +117,9 @@ download a historical public release doesn't mean that clients can verify it
 - `md5`, `md5_ungz` and `sha256_ungz` are optional, as in the manifest.
 - The catalog has its own `backends`, so removing a backend from the manifest
   doesn't break old artifacts. The Fastly backend must stay linked.
+- `retired_backends` is optional, and lists the Fastly backends that are no
+  longer used, with their origins: `{"old-host": "https://old.example"}`. See
+  rule 6.
 - `backend` and `object` say where the bytes are now, and may change when
   storage moves. `path`, `sha256`, `name` and `version` never change.
 - `withdrawn` has a date, a `category` (`security`, `legal` or `other`) and an
@@ -146,12 +149,20 @@ download a historical public release doesn't mean that clients can verify it
 5. **The namespace never changes** (section 4.2).
 6. **An HTTP backend never changes its scheme, host or port.** On Fastly, the name
    also selects the Fastly backend that requests go to, which has one host. New
-   storage gets a new name. For the same reason, the manifest's upstream backend
-   can't have another origin in the catalog.
+   storage gets a new name. This also holds for:
+   - static backends named in `redirects`, whose origin is `https://` and the
+     allowed host
+   - names that are no longer used: they move to `retired_backends` and stay there,
+     unless they are used again with the same origin
+   - the manifest's upstream backend, and the static backends it redirects to: they
+     can't have another origin in the catalog
+
+   Within one manifest or catalog, a name can't have two origins either.
 
 A validator compares the old catalog, the new catalog and the manifest, and
 rejects a violation before publication. The server can't enforce history, since
-it sees only the current catalog.
+it sees only the current catalog. Manifests are not compared with earlier ones, so
+nothing notices when an upstream backend that no catalog uses gets another origin.
 
 ### 4.2 Namespace
 
@@ -394,7 +405,7 @@ bad, publish a corrected N+1 that keeps every record and tombstone.
 
 **Moving storage:** copy the bytes, verify them at the new location, link a new
 Fastly backend, publish a catalog with the new backend and locators, wait for propagation, and only then retire the old
-storage. Old manifests need no change.
+storage. If the old backend is no longer used, list it in `retired_backends`. Old manifests need no change.
 
 ### 9.1 One publisher at a time
 

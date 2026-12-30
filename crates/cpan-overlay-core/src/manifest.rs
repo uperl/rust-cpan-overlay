@@ -18,6 +18,9 @@ pub const DEFAULT_NAMESPACE: &str = "LOCAL";
 /// the same name can mean different places in them.
 pub type Backends = BTreeMap<String, Backend>;
 
+/// Origins (scheme, host and port) by Fastly backend name.
+pub type Origins = BTreeMap<String, String>;
+
 /// A parsed and validated overlay manifest.
 ///
 /// Construct one with [`Manifest::from_json`], which rejects anything that
@@ -34,7 +37,7 @@ pub struct Manifest {
     #[serde(default = "default_namespace")]
     pub namespace: String,
     pub upstream: Upstream,
-    #[serde(deserialize_with = "unique_backends")]
+    #[serde(deserialize_with = "unique_names")]
     pub backends: Backends,
     #[serde(default)]
     pub distributions: Vec<Entry>,
@@ -351,6 +354,7 @@ impl Manifest {
         }
 
         check_backends(&self.backends, &mut p);
+        origins(&self.backends, &mut p);
 
         match self.backends.get(&self.upstream.backend) {
             Some(Backend::Http { .. }) => {}
@@ -481,17 +485,19 @@ impl Manifest {
     }
 }
 
-/// Deserialize `backends`, rejecting a repeated name. A plain map would keep
-/// the last one, and so could move every artifact that uses it.
-pub(crate) fn unique_backends<'de, D: serde::Deserializer<'de>>(
-    de: D,
-) -> Result<Backends, D::Error> {
-    struct Unique;
-    impl<'de> serde::de::Visitor<'de> for Unique {
-        type Value = Backends;
+/// Deserialize a map by backend name, rejecting a repeated name. A plain map
+/// would keep the last one, and so could move every artifact that uses it.
+pub(crate) fn unique_names<'de, D, V>(de: D) -> Result<BTreeMap<String, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    struct Unique<V>(std::marker::PhantomData<V>);
+    impl<'de, V: Deserialize<'de>> serde::de::Visitor<'de> for Unique<V> {
+        type Value = BTreeMap<String, V>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a map of backends")
+            f.write_str("a map by backend name")
         }
 
         fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -499,18 +505,87 @@ pub(crate) fn unique_backends<'de, D: serde::Deserializer<'de>>(
             mut map: A,
         ) -> Result<Self::Value, A::Error> {
             use serde::de::Error as _;
-            let mut backends = BTreeMap::new();
+            let mut all = BTreeMap::new();
             while let Some(name) = map.next_key::<String>()? {
-                if backends.contains_key(&name) {
+                if all.contains_key(&name) {
                     return Err(A::Error::custom(format!("duplicate backend {name:?}")));
                 }
-                let backend = map.next_value()?;
-                backends.insert(name, backend);
+                let value = map.next_value()?;
+                all.insert(name, value);
             }
-            Ok(backends)
+            Ok(all)
         }
     }
-    de.deserialize_map(Unique)
+    de.deserialize_map(Unique(std::marker::PhantomData))
+}
+
+/// The origin of every Fastly backend that `backends` can send a request to:
+/// HTTP backends, and the static backends named in their redirect policies. A
+/// Fastly backend has one origin, so it is a problem if a name has two.
+///
+/// Not included are KV backends, which name their store explicitly, and
+/// dynamic backends, whose names contain their host. That has a dot, so they
+/// can't be mistaken for a static one.
+pub(crate) fn origins<'a>(
+    backends: impl IntoIterator<Item = (&'a String, &'a Backend)>,
+    p: &mut Vec<String>,
+) -> Origins {
+    let mut all = Origins::new();
+    for (name, backend) in backends {
+        let Backend::Http {
+            base_url,
+            redirects,
+            ..
+        } = backend
+        else {
+            continue;
+        };
+        if let Some(origin) = origin(base_url) {
+            add_origin(&mut all, name, origin, p);
+        }
+        for a in redirects.iter().flat_map(|policy| &policy.allow) {
+            // Redirects to other hosts are only followed to this origin.
+            if let Some(name) = &a.backend
+                && let Some(origin) = origin(&format!("https://{}", a.host))
+            {
+                add_origin(&mut all, name, origin, p);
+            }
+        }
+    }
+    all
+}
+
+/// Add a backend to `all`, unless it is there with another origin.
+pub(crate) fn add_origin(all: &mut Origins, name: &str, origin: String, p: &mut Vec<String>) {
+    match all.get(name) {
+        Some(other) if *other != origin => p.push(format!(
+            "backend {name} can't be both {other} and {origin}; use another name for one of them"
+        )),
+        Some(_) => {}
+        None => {
+            all.insert(name.to_string(), origin);
+        }
+    }
+}
+
+/// The scheme, host and port of an HTTP URL. `None` if it is invalid.
+fn origin(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    Some(url.origin().ascii_serialization())
+}
+
+/// Rules for a list of origins that is not derived from backends.
+pub(crate) fn check_origins(origins: &Origins, p: &mut Vec<String>) {
+    for (name, url) in origins {
+        if !valid_identifier(name) {
+            p.push(format!("backend name {name:?} is invalid"));
+        }
+        if !valid_http_url(url) || origin(url).as_ref() != Some(url) {
+            p.push(format!(
+                "backend {name}: {url:?} must be an origin, such as \"https://example.com\""
+            ));
+        }
+    }
 }
 
 /// Rules for the `backends` of a manifest or a catalog.
@@ -939,6 +1014,46 @@ mod tests {
 
         v["backends"]["cpan"]["redirects"] = serde_json::json!({"follow": true});
         assert!(Manifest::from_json(&v.to_string()).is_err());
+    }
+
+    #[test]
+    fn a_backend_name_has_one_origin() {
+        let with = |cpan: &str, other: serde_json::Value| {
+            let mut v: serde_json::Value = serde_json::from_str(sample()).unwrap();
+            v["backends"]["cpan"]["redirects"] =
+                serde_json::json!({"allow": [{"host": cpan, "backend": "assets"}]});
+            v["backends"]["other"] = serde_json::json!({
+                "type": "http", "base_url": "https://other.example",
+                "redirects": {"allow": [other]}
+            });
+            v
+        };
+        let load = |v: &serde_json::Value| Manifest::from_json(&v.to_string());
+
+        // Two policies may share a static backend, for the same host only.
+        let same = serde_json::json!({"host": "a.example", "backend": "assets"});
+        load(&with("a.example", same.clone())).unwrap();
+        let err = load(&with("b.example", same)).unwrap_err().to_string();
+        assert!(
+            err.contains("backend assets can't be both https://b.example and https://a.example"),
+            "{err}"
+        );
+
+        // A redirect target and a top-level backend.
+        let dynamic = serde_json::json!({"host": "a.example"});
+        let mut v = with("a.example", dynamic);
+        for (url, ok) in [
+            ("https://a.example:443/files", true),
+            ("https://b.example", false),
+            ("http://a.example", false),
+            ("https://a.example:8443", false),
+        ] {
+            v["backends"]["assets"] = serde_json::json!({"type": "http", "base_url": url});
+            assert_eq!(load(&v).is_ok(), ok, "{url}");
+        }
+        // The name of a KV backend selects nothing on Fastly.
+        v["backends"]["assets"] = serde_json::json!({"type": "kv", "store": "x"});
+        load(&v).unwrap();
     }
 
     #[test]
