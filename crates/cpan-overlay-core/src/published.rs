@@ -1,7 +1,7 @@
 //! What a path in the overlay namespace means: from the catalog when it is
 //! required, or from the manifest alone in legacy mode.
 
-use crate::catalog::{Availability, Catalog, Withdrawn};
+use crate::catalog::{self, Availability, Catalog, Header, Withdrawn};
 use crate::manifest::{Backends, Manifest};
 
 /// The `catalog_mode` setting.
@@ -25,6 +25,48 @@ impl CatalogMode {
     }
 }
 
+/// Load the catalog from a store of settings, given how to read a key. `None`
+/// means legacy mode. An error says why the catalog, though required, can't be
+/// used.
+pub fn load_catalog<E: std::fmt::Display>(
+    get: impl Fn(&str) -> Result<Option<String>, E>,
+) -> Result<Option<Catalog>, String> {
+    let setting = get(catalog::MODE_KEY);
+    let mode = CatalogMode::from_setting(setting.as_ref().ok().and_then(|s| s.as_deref()));
+    if mode == CatalogMode::Legacy {
+        return Ok(None);
+    }
+    load_required(get).map(Some).map_err(|why| {
+        // An overlay that was upgraded without setting it first ends up here.
+        let hint = match setting {
+            Ok(Some(_)) => return why,
+            Ok(None) => "is not set".to_string(),
+            Err(e) => format!("can't be read: {e}"),
+        };
+        format!(
+            "{why} ({} {hint}, so the catalog is required)",
+            catalog::MODE_KEY
+        )
+    })
+}
+
+fn load_required<E: std::fmt::Display>(
+    get: impl Fn(&str) -> Result<Option<String>, E>,
+) -> Result<Catalog, String> {
+    let need = |key: &str| match get(key) {
+        Ok(Some(value)) => Ok(value),
+        Ok(None) => Err(format!("{key} is missing")),
+        Err(e) => Err(format!("can't read {key}: {e}")),
+    };
+    let number = catalog::parse_number(&need(catalog::POINTER_KEY)?).map_err(|e| e.to_string())?;
+    let key = catalog::header_key(number);
+    let header = Header::from_json(number, &need(&key)?).map_err(|e| format!("{key}: {e}"))?;
+    let parts = (0..header.parts)
+        .map(|i| need(&catalog::part_key(number, i)))
+        .collect::<Result<Vec<_>, _>>()?;
+    Catalog::unpack(&header, &parts).map_err(|e| format!("{key}: {e}"))
+}
+
 /// Where to look up published artifacts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source<'a> {
@@ -35,6 +77,17 @@ pub enum Source<'a> {
     /// The catalog is required, but missing, unreadable or invalid. Says why,
     /// for the log.
     Unavailable(String),
+}
+
+impl<'a> Source<'a> {
+    /// The source for what [`load_catalog`] returned.
+    pub fn new(loaded: &'a Result<Option<Catalog>, String>) -> Self {
+        match loaded {
+            Ok(None) => Source::Legacy,
+            Ok(Some(catalog)) => Source::Catalog(catalog),
+            Err(why) => Source::Unavailable(why.clone()),
+        }
+    }
 }
 
 /// An archive that can be served.
@@ -212,6 +265,7 @@ mod tests {
     use super::*;
     use crate::{Route, route};
     use serde_json::{Value, json};
+    use std::collections::BTreeMap;
 
     const ACTIVE: &str = "L/LO/LOCAL/Personal-Tools-0.01.tar.gz";
     const HISTORICAL: &str = "L/LO/LOCAL/Personal-Tools-0.001.tar.gz";
@@ -266,6 +320,94 @@ mod tests {
                 "{other:?}"
             );
         }
+    }
+
+    /// A store with the sample catalog as generation 1.
+    fn settings() -> BTreeMap<String, String> {
+        let packed = catalog(&catalog_json()).pack(1, None).unwrap();
+        BTreeMap::from([
+            ("catalog_mode".into(), "required".into()),
+            ("catalog".into(), "1".into()),
+            (
+                "catalog_1".into(),
+                serde_json::to_string(&packed.header).unwrap(),
+            ),
+            ("catalog_1_0".into(), packed.parts[0].clone()),
+        ])
+    }
+
+    fn load(settings: &BTreeMap<String, String>) -> Result<Option<Catalog>, String> {
+        load_catalog(|key| Ok::<_, String>(settings.get(key).cloned()))
+    }
+
+    #[test]
+    fn loads_the_catalog() {
+        let want = catalog(&catalog_json());
+        let mut s = settings();
+        assert_eq!(load(&s).unwrap().as_ref(), Some(&want));
+        // Losing the mode, or getting it wrong, changes nothing.
+        s.insert("catalog_mode".into(), "Legacy".into());
+        assert_eq!(load(&s).unwrap().as_ref(), Some(&want));
+        s.remove("catalog_mode");
+        assert_eq!(load(&s).unwrap().as_ref(), Some(&want));
+        // Even if there is one, legacy mode doesn't look.
+        let only_mode = |key: &str| match key {
+            "catalog_mode" => Ok(Some("legacy".to_string())),
+            _ => Err(format!("{key} was read")),
+        };
+        assert_eq!(load_catalog(only_mode).unwrap(), None);
+    }
+
+    #[test]
+    fn a_catalog_that_cannot_be_loaded_is_unavailable() {
+        for (key, value, want) in [
+            ("catalog", None, "catalog is missing"),
+            ("catalog", Some("x"), "invalid catalog number"),
+            ("catalog", Some("2"), "catalog_2 is missing"),
+            ("catalog_1", None, "catalog_1 is missing"),
+            ("catalog_1", Some("{}"), "missing field"),
+            ("catalog_1_0", None, "catalog_1_0 is missing"),
+            ("catalog_1_0", Some("{}"), "the header says"),
+        ] {
+            let mut s = settings();
+            match value {
+                Some(v) => s.insert(key.into(), v.into()),
+                None => s.remove(key),
+            };
+            let loaded = load(&s);
+            let Source::Unavailable(why) = Source::new(&loaded) else {
+                panic!("{key} {value:?}: available");
+            };
+            assert!(why.contains(want), "{why}");
+            assert!(!why.contains("catalog_mode"), "{why}");
+            // Without the mode it is just as unavailable, and that is said.
+            s.remove("catalog_mode");
+            let why = load(&s).unwrap_err();
+            assert!(why.contains(want), "{why}");
+            assert!(why.contains("catalog_mode is not set"), "{why}");
+        }
+    }
+
+    #[test]
+    fn unreadable_settings_are_not_legacy() {
+        let s = settings();
+        let failing = |bad: &'static str| {
+            let s = &s;
+            move |key: &str| {
+                if key == bad {
+                    Err("broken")
+                } else {
+                    Ok(s.get(key).cloned())
+                }
+            }
+        };
+        assert!(load_catalog(failing("catalog_mode")).unwrap().is_some());
+        for key in ["catalog", "catalog_1", "catalog_1_0"] {
+            let why = load_catalog(failing(key)).unwrap_err();
+            assert!(why.contains(&format!("can't read {key}: broken")), "{why}");
+        }
+        let why = load_catalog(|_| Err::<Option<String>, _>("broken")).unwrap_err();
+        assert!(why.contains("catalog_mode can't be read: broken"), "{why}");
     }
 
     #[test]

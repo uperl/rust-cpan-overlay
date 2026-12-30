@@ -4,18 +4,20 @@
 use std::io::{Read, Write};
 use std::time::Duration;
 
+use cpan_overlay_core::catalog::Catalog;
 use cpan_overlay_core::index::SuppressedPackages;
 use cpan_overlay_core::manifest::{Backend, Backends, Delivery, Manifest};
 use cpan_overlay_core::redirect::{self, FollowError, Followed, Hop, Reply, Target, Url};
 use cpan_overlay_core::{
-    Lookup, Route, Source, Stored, checksums, home, index, lookup, origin_url, sha256_hex,
+    Lookup, Route, Source, Stored, checksums, home, index, load_catalog, lookup, origin_url,
+    sha256_hex,
 };
 use fastly::backend::{Backend as FastlyBackend, BackendCreationError};
 use fastly::cache::{core as cache_core, simple as cache};
 use fastly::http::{Method, StatusCode, header};
 use fastly::{Body, ConfigStore, KVStore, Request, Response};
 
-/// Config Store holding the manifest generations.
+/// Config Store holding the manifest and catalog generations.
 const CONFIG_STORE: &str = "cpan_overlay";
 /// Bump when the cached index representation changes.
 const CACHE_FORMAT: &str = "v1";
@@ -64,22 +66,23 @@ pub fn handle(req: Request) -> Response {
     };
     let head = req.get_method() == Method::HEAD;
     let path = req.get_path().to_string();
-    // The catalog isn't read yet.
-    let source = Source::Legacy;
     let mut resp = match cpan_overlay_core::route(&config.manifest, req.get_method_str(), &path) {
         Route::Home => html(home::render(
             &config.manifest,
             suppressed_packages(&config).as_ref(),
         )),
         Route::Index { compressed } => serve_index(&config, &req, compressed),
-        Route::Checksums => match checksums::render(&config.manifest, &source) {
-            Ok(body) => text(StatusCode::OK, &body),
-            Err(why) => catalog_unavailable(&why),
-        },
-        Route::Archive(path) => serve_published(&config.manifest, &source, &path, |d| {
-            serve_artifact(d, &req)
-        }),
-        Route::Sha256(path) => serve_published(&config.manifest, &source, &path, |d| {
+        // Only these need the catalog, so nothing else depends on it.
+        Route::Checksums => {
+            match checksums::render(&config.manifest, &Source::new(&read_catalog())) {
+                Ok(body) => text(StatusCode::OK, &body),
+                Err(why) => catalog_unavailable(&why),
+            }
+        }
+        Route::Archive(path) => {
+            serve_published(&config.manifest, &path, |d| serve_artifact(d, &req))
+        }
+        Route::Sha256(path) => serve_published(&config.manifest, &path, |d| {
             text(StatusCode::OK, &d.sha256_line())
         }),
         Route::Upstream(p) => serve_upstream(&config.manifest, p, &req),
@@ -142,6 +145,14 @@ fn load_config() -> Result<Config, String> {
         digest: sha256_hex(json.as_bytes())[..16].to_string(),
         manifest,
     })
+}
+
+/// `catalog_mode`, and unless that is `legacy`, `catalog` (a number N),
+/// `catalog_<N>` (the header) and `catalog_<N>_0` .. from the Config Store.
+fn read_catalog() -> Result<Option<Catalog>, String> {
+    let store =
+        ConfigStore::try_open(CONFIG_STORE).map_err(|e| format!("open {CONFIG_STORE}: {e:?}"))?;
+    load_catalog(|key| store.try_get(key).map_err(|e| format!("{e:?}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -323,24 +334,29 @@ fn http_backend<'a>(manifest: &'a Manifest, name: &'a str) -> Option<(&'a str, &
 /// Answer for a path in the overlay namespace, with `found` if it is there.
 fn serve_published(
     manifest: &Manifest,
-    source: &Source,
     path: &str,
     found: impl FnOnce(&Stored) -> Response,
 ) -> Response {
-    match lookup(manifest, source, path) {
+    match lookup(manifest, &Source::new(&read_catalog()), path) {
         Lookup::Found(d) => found(&d),
-        Lookup::Withdrawn(w) => text(StatusCode::GONE, &format!("{w}\n")),
-        Lookup::NotFound => text(StatusCode::NOT_FOUND, "not found\n"),
+        Lookup::Withdrawn(w) => no_store(text(StatusCode::GONE, &format!("{w}\n"))),
+        Lookup::NotFound => no_store(text(StatusCode::NOT_FOUND, "not found\n")),
         Lookup::Unavailable(why) => catalog_unavailable(&why),
     }
 }
 
 fn catalog_unavailable(why: &str) -> Response {
     eprintln!("catalog unavailable: {why}");
-    text(
+    no_store(text(
         StatusCode::SERVICE_UNAVAILABLE,
         "the overlay catalog is unavailable\n",
-    )
+    ))
+    .with_header(header::RETRY_AFTER, "60")
+}
+
+/// The answer can be different as soon as another generation arrives.
+fn no_store(resp: Response) -> Response {
+    resp.with_header(header::CACHE_CONTROL, "no-store")
 }
 
 /// Without the manifest, whose backends may not be the ones `d` refers to.

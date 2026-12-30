@@ -32,7 +32,8 @@ cpanm --from http://127.0.0.1:7676 Personal::Tools File::Which
 ```
 
 The example overlay adds `Personal::Tools` 0.01 and replaces upstream
-`File-Which` 1.27 with 1.2701. Note that if `PERL_CPANM_OPT` sets `--from`,
+`File-Which` 1.27 with 1.2701. Its catalog also has an older `Personal-Tools`
+0.001, which the index doesn't list, and a withdrawn 0.002. Note that if `PERL_CPANM_OPT` sets `--from`,
 it overrides `--mirror`; use `--from` on the command line.
 
 ## Configuration
@@ -48,8 +49,33 @@ the Config Store `cpan_overlay`:
 Switching `active` changes the overlay without a new build; an older
 generation can be reselected to roll back.
 
+The overlay also needs to know whether there is a catalog of published
+artifacts:
+
+* `catalog_mode`: `legacy` if there is none. With `required`, or anything else, the
+  overlay's own archives are served only from the catalog.
+* `catalog`, `catalog_<N>`, `catalog_<N>_0` …: the catalog. See
+  [Historical artifacts](#historical-artifacts).
+
+> **Upgrading from 0.2.1 or older:** set `catalog_mode` to `legacy` *before*
+> deploying a newer build. Without it, the overlay's own archives, their
+> `.sha256` and `CHECKSUMS` are 503s. Older builds ignore the setting.
+
 Logical backend names in the manifest are Fastly backend names (HTTP) or
 KV store names (`kv` backends name their store explicitly).
+
+### Historical artifacts
+
+In `legacy` mode, an archive is gone as soon as the active manifest no longer
+lists it, which breaks lockfiles. The catalog keeps every published archive
+available after updates, removals and rollbacks, unless it is deliberately
+withdrawn. [docs/HISTORICAL-ARTIFACTS.md](docs/HISTORICAL-ARTIFACTS.md) describes
+the format, and what to do in which order.
+
+There are no tools yet to migrate an existing overlay or to publish a catalog, so
+keep existing overlays in `legacy` mode for now. After the first withdrawal or
+storage move, never go back to `legacy` or to a build that doesn't know the
+catalog: both ignore withdrawals.
 
 ### Suppressing an upstream distribution
 
@@ -163,7 +189,8 @@ and the client's range and conditional headers, but never `Authorization` or
 An allowed host uses a Fastly dynamic backend (TLS to `host:443`, with SNI,
 `Host` and certificate checks for that host) unless the entry names a static
 backend: `{"host": "…", "backend": "assets"}`. Name a static backend when the
-service doesn't have dynamic backends enabled.
+service doesn't have dynamic backends enabled. A Fastly backend has one
+origin, so using one name for different hosts is an error.
 
 ### KV Store backends
 
@@ -183,6 +210,10 @@ cargo clippy --target wasm32-wasip1 -p cpan-overlay-compute -- -D warnings
 # (needs cpanm and Module::Signature; run "fastly compute serve" once first,
 # which downloads Viceroy)
 examples/viceroy/prepare.sh && examples/viceroy/verify.sh
+
+# End to end: the historical catalog (offline; needs Python 3 and Viceroy)
+cargo build --release --target wasm32-wasip1 -p cpan-overlay-compute
+examples/viceroy/test-catalog.py
 
 # Merge benchmark against a real index
 curl -O https://cpan.metacpan.org/modules/02packages.details.txt.gz

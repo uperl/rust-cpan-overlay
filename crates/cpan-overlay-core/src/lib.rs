@@ -20,7 +20,7 @@ pub mod version;
 pub use catalog::Catalog;
 pub use index::{Change, DistributionStatus, Index, Merged, decode_index, merge};
 pub use manifest::Manifest;
-pub use published::{CatalogMode, Lookup, Source, Stored, lookup};
+pub use published::{CatalogMode, Lookup, Source, Stored, load_catalog, lookup};
 pub use route::{Route, origin_url, route};
 
 /// Crate version, used in generated headers.
