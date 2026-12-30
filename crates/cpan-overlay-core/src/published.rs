@@ -1,10 +1,8 @@
 //! What a path in the overlay namespace means: from the catalog when it is
 //! required, or from the manifest alone in legacy mode.
 
-use std::collections::BTreeMap;
-
 use crate::catalog::{Availability, Catalog, Withdrawn};
-use crate::manifest::{Backend, Manifest};
+use crate::manifest::{Backends, Manifest};
 
 /// The `catalog_mode` setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,8 +45,8 @@ pub struct Stored<'a> {
     pub sha256: &'a str,
     pub size: Option<u64>,
     /// What `backend` is a name in: the catalog's backends, or in legacy mode
-    /// the manifest's. They can differ.
-    pub backends: &'a BTreeMap<String, Backend>,
+    /// the manifest's. Never look it up anywhere else.
+    pub backends: &'a Backends,
     pub backend: &'a str,
     pub object: &'a str,
 }
@@ -353,6 +351,31 @@ mod tests {
         assert_eq!((s.backend, s.object), ("new", "moved.tar.gz"));
         // `new` means nothing to the manifest.
         assert!(s.backends.contains_key("new") && !m.backends.contains_key("new"));
+    }
+
+    #[test]
+    fn a_backend_name_means_what_the_catalog_says() {
+        // The manifest has a `local-kv` too, but another one.
+        let new = json!({"type": "http", "base_url": "https://new.example/files",
+                         "delivery": "redirect",
+                         "redirects": {"allow": [{"host": "cdn.example"}]}});
+        let mut c = catalog_json();
+        c["backends"]["local-kv"] = new.clone();
+        let (m, c) = (manifest(&manifest_json()), catalog(&c));
+        let backend = |source: &Source, path| {
+            let Lookup::Found(s) = lookup(&m, source, path) else {
+                panic!("{path} not found");
+            };
+            assert_eq!(s.backend, "local-kv");
+            serde_json::to_value(&s.backends[s.backend]).unwrap()
+        };
+        for path in [ACTIVE, HISTORICAL] {
+            let found = backend(&Source::Catalog(&c), path);
+            assert_eq!(found["base_url"], new["base_url"]);
+            assert_eq!(found["delivery"], "redirect");
+            assert_eq!(found["redirects"]["allow"][0]["host"], "cdn.example");
+        }
+        assert_eq!(backend(&Source::Legacy, ACTIVE)["type"], "kv");
     }
 
     #[test]

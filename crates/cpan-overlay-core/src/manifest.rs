@@ -14,6 +14,10 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// The default overlay author namespace (`L/LO/LOCAL`), reserved for local use.
 pub const DEFAULT_NAMESPACE: &str = "LOCAL";
 
+/// Backends by logical name. A manifest and a catalog each have their own, and
+/// the same name can mean different places in them.
+pub type Backends = BTreeMap<String, Backend>;
+
 /// A parsed and validated overlay manifest.
 ///
 /// Construct one with [`Manifest::from_json`], which rejects anything that
@@ -31,7 +35,7 @@ pub struct Manifest {
     pub namespace: String,
     pub upstream: Upstream,
     #[serde(deserialize_with = "unique_backends")]
-    pub backends: BTreeMap<String, Backend>,
+    pub backends: Backends,
     #[serde(default)]
     pub distributions: Vec<Entry>,
 }
@@ -481,10 +485,10 @@ impl Manifest {
 /// the last one, and so could move every artifact that uses it.
 pub(crate) fn unique_backends<'de, D: serde::Deserializer<'de>>(
     de: D,
-) -> Result<BTreeMap<String, Backend>, D::Error> {
+) -> Result<Backends, D::Error> {
     struct Unique;
     impl<'de> serde::de::Visitor<'de> for Unique {
-        type Value = BTreeMap<String, Backend>;
+        type Value = Backends;
 
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             f.write_str("a map of backends")
@@ -510,7 +514,7 @@ pub(crate) fn unique_backends<'de, D: serde::Deserializer<'de>>(
 }
 
 /// Rules for the `backends` of a manifest or a catalog.
-pub(crate) fn check_backends(backends: &BTreeMap<String, Backend>, p: &mut Vec<String>) {
+pub(crate) fn check_backends(backends: &Backends, p: &mut Vec<String>) {
     for (name, backend) in backends {
         if !valid_identifier(name) {
             p.push(format!("backend name {name:?} is invalid"));
@@ -554,7 +558,7 @@ pub(crate) fn check_backends(backends: &BTreeMap<String, Backend>, p: &mut Vec<S
 /// Rules for where an artifact is stored.
 pub(crate) fn check_locator(
     who: &str,
-    backends: &BTreeMap<String, Backend>,
+    backends: &Backends,
     backend: &str,
     object: &str,
     p: &mut Vec<String>,

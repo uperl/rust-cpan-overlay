@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::time::Duration;
 
 use cpan_overlay_core::index::SuppressedPackages;
-use cpan_overlay_core::manifest::{Backend, Delivery, Manifest};
+use cpan_overlay_core::manifest::{Backend, Backends, Delivery, Manifest};
 use cpan_overlay_core::redirect::{self, FollowError, Followed, Hop, Reply, Target, Url};
 use cpan_overlay_core::{
     Lookup, Route, Source, Stored, checksums, home, index, lookup, origin_url, sha256_hex,
@@ -77,7 +77,7 @@ pub fn handle(req: Request) -> Response {
             Err(why) => catalog_unavailable(&why),
         },
         Route::Archive(path) => serve_published(&config.manifest, &source, &path, |d| {
-            serve_artifact(&config.manifest, d, &req)
+            serve_artifact(d, &req)
         }),
         Route::Sha256(path) => serve_published(&config.manifest, &source, &path, |d| {
             text(StatusCode::OK, &d.sha256_line())
@@ -267,7 +267,7 @@ fn build_index(manifest: &Manifest) -> Result<Built, fastly::Error> {
     let (_, base_url) = http_backend(manifest, name)
         .ok_or_else(|| fastly::Error::msg("upstream backend is not http"))?;
     let url = format!("{base_url}/modules/02packages.details.txt.gz");
-    let resp = fetch(manifest, name, &Method::GET, &url, None)
+    let resp = fetch(&manifest.backends, name, &Method::GET, &url, None)
         .map_err(|e| fastly::Error::msg(format!("upstream index: {e}")))?;
     if resp.status != 200 {
         return Err(fastly::Error::msg(format!(
@@ -343,15 +343,16 @@ fn catalog_unavailable(why: &str) -> Response {
     )
 }
 
-fn serve_artifact(manifest: &Manifest, d: &Stored, req: &Request) -> Response {
-    match manifest.backends.get(d.backend) {
+/// Without the manifest, whose backends may not be the ones `d` refers to.
+fn serve_artifact(d: &Stored, req: &Request) -> Response {
+    match d.backends.get(d.backend) {
         Some(Backend::Http {
             base_url, delivery, ..
         }) => {
             let url = origin_url(base_url, d.object, None);
             match delivery {
                 Delivery::Redirect => redirect(&url),
-                Delivery::Proxy => proxy(manifest, d.backend, &url, req, true),
+                Delivery::Proxy => proxy(d.backends, d.backend, &url, req, true),
             }
         }
         Some(Backend::Kv { store }) => serve_kv(store, d),
@@ -410,15 +411,15 @@ fn serve_upstream(manifest: &Manifest, path: &str, req: &Request) -> Response {
     let url = origin_url(base_url, path, req.get_query_str());
     match delivery {
         Delivery::Redirect => redirect(&url),
-        Delivery::Proxy => proxy(manifest, name, &url, req, false),
+        Delivery::Proxy => proxy(&manifest.backends, name, &url, req, false),
     }
 }
 
 /// Fetch `url` from `backend` and stream it back. For overlay artifacts
 /// (`custom`), any failure is a 502: an indexed custom artifact that cannot
 /// be fetched is a fault, not a "not found".
-fn proxy(manifest: &Manifest, backend: &str, url: &str, req: &Request, custom: bool) -> Response {
-    let fetched = match fetch(manifest, backend, req.get_method(), url, Some(req)) {
+fn proxy(backends: &Backends, backend: &str, url: &str, req: &Request, custom: bool) -> Response {
+    let fetched = match fetch(backends, backend, req.get_method(), url, Some(req)) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("backend {backend}: {e}");
@@ -466,13 +467,13 @@ fn proxy(manifest: &Manifest, backend: &str, url: &str, req: &Request, custom: b
 /// `Authorization` or `Cookie`). The final response is returned whatever its
 /// status; redirect responses that are not followed are errors.
 fn fetch(
-    manifest: &Manifest,
+    backends: &Backends,
     name: &str,
     method: &Method,
     url: &str,
     client: Option<&Request>,
 ) -> Result<Followed<Response>, FollowError<fastly::Error>> {
-    let (base_url, policy) = match manifest.backends.get(name) {
+    let (base_url, policy) = match backends.get(name) {
         Some(Backend::Http {
             base_url,
             redirects,

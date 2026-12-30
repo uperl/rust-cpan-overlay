@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{self, Archive, Backend, Manifest};
+use crate::manifest::{self, Archive, Backend, Backends, Manifest};
 use crate::{Error, origin_url, sha256_hex};
 
 /// The only catalog version this build understands.
@@ -41,7 +41,7 @@ pub struct Catalog {
     pub namespace: String,
     /// Independent of the manifest's backends.
     #[serde(default, deserialize_with = "manifest::unique_backends")]
-    pub backends: BTreeMap<String, Backend>,
+    pub backends: Backends,
     pub artifacts: Vec<Artifact>,
 }
 
