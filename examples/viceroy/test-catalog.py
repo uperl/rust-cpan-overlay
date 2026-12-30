@@ -575,7 +575,8 @@ def the_life_of_an_overlay_with_the_tool(w):
         assert text in live.tool("withdraw", *why, fails="repeat exactly that")
         selected = ["--path", two["path"], *why[2:], "--public-text", text]
         live.tool("withdraw", *selected, fails="active generation t-1")
-        live.tool("withdraw", *why, "--public-text", text)
+        said = live.tool("withdraw", *why, "--public-text", text)
+        assert f"next: delete this, unless something else than this overlay uses it: {w.old.url}/Foo-1.0.tar.gz" in said, said
         live.now().refuses(410, one)
         live.now().serves(two)
         live.now().lists(two)
@@ -594,6 +595,20 @@ def the_life_of_an_overlay_with_the_tool(w):
         assert catalog["retired_backends"] == {"old": w.old.url}, catalog
         live.tool("move", *move, fails="is like this already")
         live.tool("move", *move, "--resume")
+
+    # The same object at two paths, the second by another backend name.
+    w.backends["alias"] = dict(w.backends["old"])
+    one = w.put("Foo", "1.0", data=zipped[0])
+    two = {**w.put("Foo", "1.1", data=zipped[0]), "backend": "alias", "object": one["object"]}
+    c = w.catalog(one, two, backends=("old", "alias"))
+    with Live(w, settings(w.manifest(), c)) as live:
+        confirmed = [*why, "--public-text", text]
+        live.tool("withdraw", *confirmed, fails="name exactly those with --still-available")
+        live.tool("withdraw", *confirmed, "--still-available", "x", fails="name exactly")
+        said = live.tool("withdraw", *confirmed, "--still-available", two["path"])
+        assert "KEEP this, which is still used by " + two["path"] in said, said
+        live.now().refuses(410, one)
+        live.now().serves(two)
 
     manifest = w.manifest(w.put("Foo", "1.0", data=zipped[0]), backends=("cpan", "old"))
     with Live(w, {}) as live:

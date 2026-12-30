@@ -175,6 +175,10 @@ pub fn undo(env: &impl Environment, ignore: &[String], confirmed: bool) -> Resul
             a.path
         ));
     }
+    if catalog.moved {
+        // Whether or not a manifest is left that has an old location.
+        p.push("archives were moved to other storage, which only the catalog knows".into());
+    }
     for (generation, m) in &state.manifests {
         for d in m.releases() {
             let Some(a) = catalog.artifact_by_path(&d.path) else {
@@ -549,6 +553,7 @@ mod tests {
         let withdrawn = edit::withdraw(catalog, &path("0.01"), &reason).unwrap();
         let mut moved = catalog.clone();
         moved.artifacts[1].object = Some("elsewhere".into());
+        moved.moved = true;
         for (new, want) in [
             (withdrawn, "is withdrawn, and would"),
             (moved, "was moved, but"),
@@ -561,6 +566,95 @@ mod tests {
             fails(undo(&env, &[], true), want);
             assert_eq!(env.writes.get(), 0);
         }
+    }
+
+    #[test]
+    fn a_move_is_remembered_without_a_manifest_that_shows_it() {
+        let env = Fake::new(old());
+        for _ in 0..3 {
+            step(&env);
+        }
+        let migrated = env.settings.into_inner();
+        let catalog = state(&migrated).catalog.unwrap();
+        let relocate = |path: String| {
+            let a = catalog.artifact_by_path(&path).unwrap();
+            let object = a.object.clone().unwrap();
+            edit::relocate(
+                &catalog,
+                &edit::Move {
+                    which: edit::Selection::Paths(&[path]),
+                    to: "new",
+                    define: Some(
+                        &serde_json::from_value(serde_json::json!({
+                            "type": "http", "base_url": "https://new.example"
+                        }))
+                        .unwrap(),
+                    ),
+                    objects: &[(object, "x".to_string())].into(),
+                },
+            )
+            .unwrap()
+        };
+        // One that only the catalog has, and one from a generation that is
+        // deleted afterwards.
+        let mut only = migrated.clone();
+        only.0.remove("manifest_1");
+        for (settings, path) in [(only, path("0.01")), (migrated.clone(), path("0.01"))] {
+            let env = Fake::new(settings);
+            let new = relocate(path);
+            assert!(new.moved);
+            super::super::publish(&env, &publication(Some(&new), None)).unwrap();
+            env.settings.borrow_mut().0.remove("manifest_1");
+            // Nor do later catalogs lose it, or need the earlier ones.
+            let later = extended(&new, &tools("0.03"), 0);
+            env.writes.set(0);
+            super::super::publish(&env, &publication(Some(&later), None)).unwrap();
+            let is_old = |k: &str| matches!(numbered(k), Some(1 | 2));
+            env.settings.borrow_mut().0.retain(|k, _| !is_old(k));
+            env.writes.set(0);
+            fails(undo(&env, &[], true), "were moved to other storage");
+            let mut forgets = later.clone();
+            forgets.moved = false;
+            let publication = publication(Some(&forgets), None);
+            fails(
+                super::super::publish(&env, &publication),
+                "moved must stay true",
+            );
+            assert_eq!(env.writes.get(), 0);
+        }
+    }
+
+    #[test]
+    fn nothing_moves_in_legacy_mode_however_it_is_published() {
+        let env = Fake::new(old());
+        step(&env);
+        step(&env);
+        let catalog = state(&env.settings.borrow()).catalog.unwrap();
+        env.writes.set(0);
+        let refused = |new: &Catalog, want: &str| {
+            let publication = publication(Some(new), None);
+            fails(super::super::publish(&env, &publication), want);
+            assert_eq!(env.writes.get(), 0);
+        };
+        // Another object, another place for its metadata, and another place for
+        // everything in a backend, with the same names.
+        let mut object = catalog.clone();
+        object.artifacts[0].object = Some("elsewhere".into());
+        let mut base = catalog.clone();
+        for b in base.backends.values_mut() {
+            match b {
+                manifest::Backend::Http { base_url, .. } => base_url.push_str("/elsewhere"),
+                manifest::Backend::Kv { store } => store.push_str("-elsewhere"),
+            }
+        }
+        for mut new in [object, base] {
+            refused(&new, "so moved must be true");
+            new.moved = true;
+            refused(&new, "still use the old locations");
+        }
+        // More artifacts are fine.
+        let new = extended(&catalog, &tools("0.03"), 0);
+        super::super::publish(&env, &publication(Some(&new), None)).unwrap();
     }
 
     #[test]

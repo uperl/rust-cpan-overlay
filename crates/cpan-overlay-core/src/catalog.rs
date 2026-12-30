@@ -59,6 +59,11 @@ pub struct Catalog {
         skip_serializing_if = "Origins::is_empty"
     )]
     pub retired_backends: Origins,
+    /// Whether an artifact or its metadata was ever moved after it was
+    /// published. Then manifests can't be relied on for locations any more, also
+    /// if none that is left has an old one. Never unset.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moved: bool,
     pub artifacts: Vec<Artifact>,
 }
 
@@ -165,6 +170,36 @@ impl Catalog {
 
     pub fn artifact_by_path(&self, path: &str) -> Option<&Artifact> {
         self.artifacts.iter().find(|a| a.path == path)
+    }
+
+    /// Where the archive and the metadata of an artifact are, if it has them.
+    /// Different names of the same place are equal.
+    pub(crate) fn places(&self, a: &Artifact) -> [Option<String>; 2] {
+        let place = |object: Option<&String>| {
+            manifest::place(&self.backends, a.backend.as_deref()?, object?)
+        };
+        [
+            place(a.object.as_ref()),
+            place(a.metadata.as_ref().map(|m| &m.object)),
+        ]
+    }
+
+    /// The paths of artifacts that are somewhere else than in `old`. Neither a
+    /// withdrawal nor new metadata is a move.
+    pub(crate) fn moved_since(&self, old: &Catalog) -> Vec<&str> {
+        let old: BTreeMap<_, _> = old
+            .artifacts
+            .iter()
+            .map(|a| (&a.path, old.places(a)))
+            .collect();
+        let moved = |a: &&Artifact| {
+            old.get(&a.path).is_some_and(|was| {
+                let mut both = was.iter().zip(self.places(a));
+                both.any(|(was, now)| was.is_some() && now.is_some() && *was != now)
+            })
+        };
+        let moved = self.artifacts.iter().filter(moved);
+        moved.map(|a| a.path.as_str()).collect()
     }
 
     /// The origin of every Fastly backend this catalog uses, or an earlier
@@ -298,7 +333,7 @@ impl Catalog {
     /// The same goes for static redirect backends. One that is no longer used
     /// goes to `retired_backends`, so comparing with `old` covers all history.
     ///
-    /// Locations may change, and so may what only describes the bytes (`size`,
+    /// Locations may change if `moved` is set from then on. So may what only describes the bytes (`size`,
     /// `md5` and so on) or a withdrawal, so that mistakes can be corrected.
     pub fn check_successor(&self, old: &Catalog) -> Result<(), Error> {
         let mut p = Vec::new();
@@ -318,6 +353,16 @@ impl Catalog {
                 None => p.push(format!(
                     "backend {name} is no longer used, so retired_backends must list it as {was}"
                 )),
+            }
+        }
+        if !self.moved {
+            if old.moved {
+                p.push("moved must stay true".into());
+            }
+            for path in self.moved_since(old) {
+                p.push(format!(
+                    "artifact {path}: it is at another location, so moved must be true"
+                ));
             }
         }
         let new: BTreeMap<_, _> = self.artifacts.iter().map(|a| (&a.path, a)).collect();
@@ -887,7 +932,18 @@ mod tests {
         v["artifacts"][0]["object"] = "elsewhere".into();
         v["artifacts"][0]["metadata"]["object"] = "elsewhere.json".into();
         v["artifacts"][1]["metadata"] = json!({"object": "x", "sha256": "0".repeat(64)});
-        catalog(&v).check_successor(&old).unwrap();
+        let want = "Foo-Bar-1.24.1.tar.gz: it is at another location, so moved must be true";
+        fails(catalog(&v).check_successor(&old), want);
+        v["moved"] = true.into();
+        let moved = catalog(&v);
+        moved.check_successor(&old).unwrap();
+        // That can't be forgotten, also if everything is back where it was.
+        moved.check_successor(&moved).unwrap();
+        fails(old.check_successor(&moved), "moved must stay true");
+        // Only the metadata.
+        let mut v = sample();
+        v["artifacts"][0]["metadata"]["object"] = "elsewhere.json".into();
+        fails(catalog(&v).check_successor(&old), want);
 
         // Withdraw one, with its metadata, and reword an earlier withdrawal.
         let mut v = sample();
@@ -962,12 +1018,14 @@ mod tests {
             let mut v = sample();
             v["backends"]["new"] = json!({"type": "http", "base_url": url});
             v["artifacts"][0]["backend"] = "new".into();
+            v["moved"] = true.into();
             catalog(&v).check_successor(&old).unwrap();
         }
         // The same origin, but another path and other options.
         let mut v = sample();
         v["backends"]["github"]["base_url"] = "https://GitHub.com:443/example".into();
         v["backends"]["github"]["delivery"] = "proxy".into();
+        v["moved"] = true.into();
         catalog(&v).check_successor(&old).unwrap();
     }
 
@@ -1027,6 +1085,7 @@ mod tests {
 
         // Everything moves away from `github`.
         let mut v = sample();
+        v["moved"] = true.into();
         v["artifacts"][0]["backend"] = "local-kv".into();
         v["backends"].as_object_mut().unwrap().remove("github");
         let want = "retired_backends must list it as https://github.com";
@@ -1059,6 +1118,7 @@ mod tests {
 
         // With the same origin it can come back, listed or not.
         let mut v = sample();
+        v["moved"] = true.into();
         catalog(&v).check_successor(&second).unwrap();
         v["retired_backends"] = json!({"github": "https://github.com"});
         catalog(&v).check_successor(&second).unwrap();

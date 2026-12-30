@@ -155,8 +155,12 @@ catalog withdraw --path L/LO/LOCAL/Foo-1.24.tar.gz --category security \
     --url https://cpan.example.com --backup backups --yes <store-id>
 ```
 
-Then delete the archive from its backend, purge caches, and replace any secret that
-was in it: there may be copies.
+If other paths have the same bytes, withdraw those too. Until then, `--still-available`
+must name each of them.
+
+Then delete what the command says is no longer used, but nothing that it says to keep:
+other archives can share it. Purge caches, and replace any secret that was in the
+archive: there may be copies.
 
 #### Moving archives to other storage
 
@@ -169,7 +173,9 @@ catalog move --from github --to files --define new.json \
 ```
 
 `--path` moves single archives instead, and `--objects names.json` maps old to new
-object names if they differ. Keep the old files until the command is done.
+object names if they differ. Keep the old files until the command is done and says which
+ones can be deleted. If you write a catalog with new locations yourself, it needs
+`"moved": true`.
 
 ### Suppressing an upstream distribution
 

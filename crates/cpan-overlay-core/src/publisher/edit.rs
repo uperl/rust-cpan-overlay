@@ -3,10 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::one;
+use super::{one, stored};
 use crate::catalog::{Catalog, Withdrawn};
 use crate::manifest::{self, Backend};
-use crate::publish::{State, problems};
+use crate::publish::{Settings, State, problems};
 use crate::published::CatalogMode;
 
 /// The catalog to change. In legacy mode a withdrawal or a move would have no
@@ -136,7 +136,76 @@ pub fn relocate(catalog: &Catalog, change: &Move) -> Result<Catalog, Vec<String>
     settle(catalog, new)
 }
 
-/// Remove the backends that `new` no longer needs, but remember their origins.
+/// The catalog before the current one, if it is still there.
+pub fn previous(settings: &Settings, state: &State) -> Option<Catalog> {
+    stored(settings, state.number.checked_sub(1)?).ok()
+}
+
+/// Like [`relocate`], to continue after an interruption. If the current catalog
+/// is the result already, a KV backend that was moved may be gone from it, so
+/// that is found out by moving the same in the previous one.
+pub fn resume_relocate(
+    settings: &Settings,
+    state: &State,
+    change: &Move,
+) -> Result<Catalog, Vec<String>> {
+    let current = current(state)?;
+    relocate(current, change).or_else(|e| {
+        let before = previous(settings, state).ok_or_else(|| e.clone())?;
+        match relocate(&before, change) {
+            Ok(new) if new == *current => Ok(new),
+            _ => Err(e),
+        }
+    })
+}
+
+/// A place in storage that an artifact no longer has its archive or metadata in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Leftover {
+    /// A URL, or a KV store and key.
+    pub place: String,
+    /// The paths of other artifacts that need it.
+    pub used_by: Vec<String>,
+}
+
+/// What `new` has withdrawn or moved away from since `old`. Only delete what no
+/// other artifact uses, by whatever backend name.
+pub fn leftovers(old: &Catalog, new: &Catalog) -> Vec<Leftover> {
+    let mut users: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for a in &new.artifacts {
+        for place in new.places(a).into_iter().flatten() {
+            users.entry(place).or_default().insert(a.path.clone());
+        }
+    }
+    let mut left = BTreeSet::new();
+    for a in &old.artifacts {
+        let now = new.artifact_by_path(&a.path).map(|a| new.places(a));
+        for place in old.places(a).into_iter().flatten() {
+            if !now.iter().flatten().flatten().any(|p| *p == place) {
+                left.insert(place);
+            }
+        }
+    }
+    left.into_iter()
+        .map(|place| Leftover {
+            used_by: users.remove(&place).into_iter().flatten().collect(),
+            place,
+        })
+        .collect()
+}
+
+/// Other paths that serve the same bytes as this one, wherever they are stored.
+pub fn same_bytes<'a>(catalog: &'a Catalog, path: &str) -> BTreeSet<&'a str> {
+    let sha256 = catalog.artifact_by_path(path).map(|a| &a.sha256);
+    let same = catalog
+        .artifacts
+        .iter()
+        .filter(|a| a.path != path && a.withdrawn.is_none() && Some(&a.sha256) == sha256);
+    same.map(|a| a.path.as_str()).collect()
+}
+
+/// Remove the backends that `new` no longer needs, but remember their origins, and
+/// that something was moved.
 fn settle(old: &Catalog, mut new: Catalog) -> Result<Catalog, Vec<String>> {
     let used = |c: &Catalog| -> BTreeSet<String> {
         c.artifacts
@@ -154,6 +223,7 @@ fn settle(old: &Catalog, mut new: Catalog) -> Result<Catalog, Vec<String>> {
             new.retired_backends.insert(name, origin);
         }
     }
+    new.moved |= !new.moved_since(old).is_empty();
     new.validate().map_err(problems)?;
     new.check_successor(old).map_err(problems)?;
     Ok(new)
@@ -233,6 +303,7 @@ mod tests {
         let a = new.artifact_by_path(FOO).unwrap();
         assert_eq!(a.backend.as_deref(), Some("new"));
         assert_eq!(a.object.as_deref(), Some("Foo.tar.gz"));
+        assert!(new.moved);
         // Metadata moves along, here under its old name.
         assert_eq!(a.metadata, sample().artifacts[0].metadata);
         assert_eq!(new.retired_backends["github"], "https://github.com");
@@ -292,6 +363,144 @@ mod tests {
         change.which = Selection::Paths(&paths);
         fails(relocate(&sample(), &change), "1.24.0.tar.gz is withdrawn");
         fails(relocate(&sample(), &change), "x is not in the catalog");
+    }
+
+    /// All in the KV store move; the catalog then has nothing about it.
+    #[test]
+    fn a_finished_move_from_kv_can_be_resumed() {
+        use super::super::tests::{Fake, publication, required};
+        use super::super::{Publication, publish};
+
+        let (settings, _) = required();
+        let env = Fake::new(settings);
+        let now = || {
+            let settings = env.settings.borrow().clone();
+            let state = State::load(&settings, &[]).unwrap();
+            (settings, state)
+        };
+        // Get everything into a KV store first.
+        let none = BTreeMap::new();
+        let kv = serde_json::from_value(json!({"type": "kv", "store": "s"})).unwrap();
+        let paths: Vec<String> = {
+            let (_, state) = now();
+            let all = state.catalog.unwrap().artifacts;
+            all.iter().map(|a| a.path.clone()).collect()
+        };
+        let into = Move {
+            which: Selection::Paths(&paths),
+            to: "old-kv",
+            define: Some(&kv),
+            objects: &none,
+        };
+        let new = relocate(current(&now().1).unwrap(), &into).unwrap();
+        publish(&env, &publication(Some(&new), None)).unwrap();
+
+        let define = backend("https://new.example/files");
+        let change = Move {
+            which: Selection::Backend("old-kv"),
+            to: "new",
+            define: Some(&define),
+            objects: &none,
+        };
+        let new = relocate(&new, &change).unwrap();
+        env.writes.set(0);
+        env.slow.set(true);
+        // The pointer was switched, but that isn't seen yet.
+        publish(&env, &publication(Some(&new), None)).unwrap_err();
+        env.slow.set(false);
+        let (settings, state) = now();
+        assert_eq!(state.catalog.as_ref(), Some(&new));
+        fails(relocate(&new, &change), "has no backend old-kv");
+        let again = resume_relocate(&settings, &state, &change).unwrap();
+        assert_eq!(again, new);
+        env.log.borrow_mut().clear();
+        env.writes.set(0);
+        let resumed = Publication {
+            resume: true,
+            ..publication(Some(&again), None)
+        };
+        publish(&env, &resumed).unwrap();
+        assert!(env.logged(&format!("propagate {} true", paths.len())));
+        assert_eq!(env.writes.get(), 0);
+
+        // Not for another source, target or definition.
+        let other = backend("https://other.example");
+        for wrong in [
+            Move {
+                which: Selection::Backend("typo"),
+                ..change
+            },
+            Move {
+                to: "newer",
+                ..change
+            },
+            Move {
+                define: Some(&other),
+                ..change
+            },
+        ] {
+            resume_relocate(&settings, &state, &wrong).unwrap_err();
+        }
+        // Nor once the previous catalog is gone.
+        let mut pruned = settings.clone();
+        pruned.0.retain(|k, _| !k.starts_with("catalog_2"));
+        fails(
+            resume_relocate(&pruned, &state, &change),
+            "has no backend old-kv",
+        );
+    }
+
+    #[test]
+    fn shared_storage_is_not_left_over() {
+        // A copy of Foo-Bar at another path, through another name for the same
+        // place, and with the same metadata.
+        let mut both = sample();
+        let place = "https://github.com/example/foo/releases/download/v1.24.1/";
+        both.backends
+            .insert("alias".into(), backend(&place.replace("/v1.24.1/", "")));
+        let mut copy = both.artifacts[0].clone();
+        const COPY: &str = "L/LO/LOCAL/Copy-1.0.tar.gz";
+        (copy.name, copy.version, copy.path) = ("Copy".into(), "1.0".into(), COPY.into());
+        copy.backend = Some("alias".into());
+        copy.object = Some("v1.24.1/Foo-Bar-1.24.1.tar.gz".into());
+        copy.metadata.as_mut().unwrap().object = "v1.24.1/Foo-Bar-1.24.1.json".into();
+        both.artifacts.push(copy);
+        both.validate().unwrap();
+
+        let left = |used_by: &[&str]| {
+            ["json", "tar.gz"].map(|ext| Leftover {
+                place: format!("{place}Foo-Bar-1.24.1.{ext}"),
+                used_by: used_by.iter().map(|p| p.to_string()).collect(),
+            })
+        };
+        assert_eq!(same_bytes(&both, FOO), BTreeSet::from([COPY]));
+        let one = withdraw(&both, FOO, &reason("x")).unwrap();
+        assert_eq!(leftovers(&both, &one), left(&[COPY]));
+        // The last one, whose bytes nothing has any more.
+        assert!(same_bytes(&one, COPY).is_empty());
+        let none = withdraw(&one, COPY, &reason("x")).unwrap();
+        assert_eq!(leftovers(&one, &none), left(&[]));
+        assert!(leftovers(&none, &none).is_empty());
+
+        // The same if only one of them is moved.
+        let paths = [FOO.to_string()];
+        let define = backend("https://new.example");
+        let mut change = Move {
+            which: Selection::Paths(&paths),
+            to: "new",
+            define: Some(&define),
+            objects: &BTreeMap::new(),
+        };
+        let new = relocate(&both, &change).unwrap();
+        assert_eq!(leftovers(&both, &new), left(&[COPY]));
+        // The bytes are the same wherever they are.
+        assert_eq!(same_bytes(&new, FOO), BTreeSet::from([COPY]));
+        // Another name for the same place is no move.
+        let same = backend("https://github.com:443/");
+        (change.to, change.define) = ("same", Some(&same));
+        let new = relocate(&both, &change).unwrap();
+        assert!(!new.moved);
+        assert!(leftovers(&both, &new).is_empty());
     }
 
     #[test]

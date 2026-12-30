@@ -18,7 +18,8 @@
 //!     catalog init --manifest new.json --generation NEW [--kv STORE=DIR]..
 //!         [--resume] [--backup DIR --yes] STORE-ID
 //!     catalog withdraw --path PATH --category security|legal|other --date DATE
-//!         [--note TEXT] [--public-text TEXT] [PUBLISHING].. STORE-ID
+//!         [--note TEXT] [--public-text TEXT] [--still-available PATH]..
+//!         [PUBLISHING].. STORE-ID
 //!     catalog move --from BACKEND | --path PATH.. --to BACKEND
 //!         [--define backend.json] [--objects names.json] [PUBLISHING].. STORE-ID
 //!
@@ -51,8 +52,9 @@
 //! `init` sets up a new overlay in an empty Config Store.
 //!
 //! `withdraw` stops serving an archive, for good. It shows what will be public, and
-//! only does it if `--public-text` repeats that. Afterwards, delete the bytes from
-//! where they are stored. `move` is for bytes that have been copied to another
+//! only does it if `--public-text` repeats that, and `--still-available` names every
+//! other path that has the same bytes. Afterwards it says what can be deleted from
+//! storage, and what other archives still need. `move` is for bytes that have been copied to another
 //! backend, which must be linked to the service. `--define` has the backend as in
 //! a catalog, unless that has it already, and `--objects` maps old to new object
 //! names, if they differ. Keep the old bytes until it is done.
@@ -64,7 +66,7 @@
 //!
 //! What to know is written to stderr. The exit status is 1 if anything is wrong.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -75,7 +77,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use cpan_overlay_core::catalog::{Artifact, Availability, Catalog, MAX_ENTRIES, Withdrawn};
 use cpan_overlay_core::manifest::{Backend, Delivery, Manifest};
 use cpan_overlay_core::publish::{self, Change, Settings, State};
-use cpan_overlay_core::publisher::edit::{self, Move, Selection};
+use cpan_overlay_core::publisher::edit::{self, Leftover, Move, Selection};
 use cpan_overlay_core::publisher::migrate::{self, Migration};
 use cpan_overlay_core::publisher::{self, Environment, Publication, Select};
 use cpan_overlay_core::redirect::{self, Hop, Reply, Url};
@@ -95,7 +97,8 @@ const USAGE: &str = "usage:
   catalog init --manifest new.json --generation NEW [--kv STORE=DIR]..
       [--resume] [--backup DIR --yes] <store-id>
   catalog withdraw --path PATH --category security|legal|other --date YYYY-MM-DD
-      [--note TEXT] [--public-text TEXT] [PUBLISHING].. <store-id>
+      [--note TEXT] [--public-text TEXT] [--still-available PATH]..
+      [PUBLISHING].. <store-id>
   catalog move --from BACKEND | --path PATH.. --to BACKEND
       [--define backend.json] [--objects names.json] [PUBLISHING].. <store-id>
 PUBLISHING is any of [--ignore GENERATION].. [--kv STORE=DIR].. [--url OVERLAY]
@@ -157,7 +160,14 @@ fn run(args: &[String]) -> Result<String, Problems> {
             &[],
         ),
         "withdraw" => (
-            &["--path", "--category", "--date", "--note", "--public-text"],
+            &[
+                "--path",
+                "--category",
+                "--date",
+                "--note",
+                "--public-text",
+                "--still-available",
+            ],
             PUBLISHING,
         ),
         "move" => (
@@ -299,9 +309,24 @@ fn run(args: &[String]) -> Result<String, Problems> {
                     note: single(option("--note"))?,
                 };
                 let repeated = single(option("--public-text"))?;
-                let state = fastly.state(&ignore)?;
+                let (settings, state) = fastly.state(&ignore)?;
                 let old = edit::current(&state)?;
                 let new = edit::withdraw(old, &path, &withdrawn)?;
+                let same = edit::same_bytes(&new, &path);
+                for other in &same {
+                    fastly.say(&format!("warning: {other} has the same bytes, and stays"));
+                }
+                let known = option("--still-available");
+                let known: BTreeSet<&str> = known.iter().map(String::as_str).collect();
+                if (confirmed || !known.is_empty()) && known != same {
+                    return Err(vec![if same.is_empty() {
+                        "no other path has the same bytes, so omit --still-available".into()
+                    } else {
+                        "withdraw the others with the same bytes too; until then, name exactly \
+                         those with --still-available"
+                            .into()
+                    }]);
+                }
                 let text = withdrawn.to_string();
                 fastly.say(&format!(
                     "everyone will be able to read this about {path}, and it can't be undone:\n\n  \
@@ -314,10 +339,8 @@ fn run(args: &[String]) -> Result<String, Problems> {
                 }
                 changed(old, &new)?;
                 if confirmed {
-                    fastly.say(
-                        "next: delete the archive where it is stored. If it had a secret in it, \
-                         replace that: there may be copies",
-                    );
+                    fastly.say_leftovers(&settings, &state, &new);
+                    fastly.say("if it had a secret in it, replace that: there may be copies");
                 }
             }
             "move" => {
@@ -331,17 +354,19 @@ fn run(args: &[String]) -> Result<String, Problems> {
                     None if !paths.is_empty() => Selection::Paths(&paths),
                     _ => return Err(usage()),
                 };
-                let state = fastly.state(&ignore)?;
+                let (settings, state) = fastly.state(&ignore)?;
                 let old = edit::current(&state)?;
-                let new = edit::relocate(
-                    old,
-                    &Move {
-                        which,
-                        to: &to,
-                        define: define.as_ref(),
-                        objects: &objects,
-                    },
-                )?;
+                let change = Move {
+                    which,
+                    to: &to,
+                    define: define.as_ref(),
+                    objects: &objects,
+                };
+                let new = if resume {
+                    edit::resume_relocate(&settings, &state, &change)?
+                } else {
+                    edit::relocate(old, &change)?
+                };
                 if matches!(new.backends.get(&to), Some(Backend::Http { .. })) {
                     fastly.say(&format!(
                         "note: the service needs a Fastly backend {to} before this"
@@ -349,7 +374,7 @@ fn run(args: &[String]) -> Result<String, Problems> {
                 }
                 changed(old, &new)?;
                 if confirmed {
-                    fastly.say("next: the old storage isn't used for these any more");
+                    fastly.say_leftovers(&settings, &state, &new);
                 }
             }
             _ => return Err(usage()),
@@ -456,8 +481,32 @@ impl Fastly {
         std::thread::sleep(Duration::from_secs(self.wait));
     }
 
-    fn state(&self, ignore: &[String]) -> Result<State, Problems> {
-        State::load(&self.list().map_err(|e| vec![e])?, ignore)
+    fn state(&self, ignore: &[String]) -> Result<(Settings, State), Problems> {
+        let settings = self.list().map_err(|e| vec![e])?;
+        let state = State::load(&settings, ignore)?;
+        Ok((settings, state))
+    }
+
+    /// Say what can be deleted now that `new` replaced the catalog in `state`, or
+    /// if it was that already, the one before.
+    fn say_leftovers(&self, settings: &Settings, state: &State, new: &Catalog) {
+        let current = state.catalog.clone().filter(|c| c != new);
+        let Some(old) = current.or_else(|| edit::previous(settings, state)) else {
+            self.say("the previous catalog is gone, so see a backup for what was stored where");
+            return;
+        };
+        for Leftover { place, used_by } in edit::leftovers(&old, new) {
+            self.say(&if used_by.is_empty() {
+                format!(
+                    "next: delete this, unless something else than this overlay uses it: {place}"
+                )
+            } else {
+                format!(
+                    "KEEP this, which is still used by {}: {place}",
+                    used_by.join(", ")
+                )
+            });
+        }
     }
 
     /// Run a `config-store-entry` command. A value is passed on stdin, so it isn't
@@ -623,6 +672,34 @@ impl Environment for Fastly {
     }
 }
 
+/// The SHA-256 of a file in `CHECKSUMS`, as this overlay writes it. It is Perl code,
+/// which isn't evaluated; anything unexpected is an error.
+fn listed_sha256<'a>(list: &'a str, file: &str) -> Result<Option<&'a str>, String> {
+    let start = format!("  '{file}' => {{");
+    let mut lines = list.lines();
+    if !lines.any(|l| l == start) {
+        return Ok(None);
+    }
+    let mut found = Vec::new();
+    let mut ended = false;
+    for l in lines.by_ref() {
+        if l == "  }" || l == "  }," {
+            ended = true;
+            break;
+        }
+        if let Some(value) = l.strip_prefix("    'sha256' => '") {
+            found.push(value.trim_end_matches(',').trim_end_matches('\''));
+        }
+    }
+    if lines.any(|l| l == start) {
+        return Err(format!("{file} is there more than once"));
+    }
+    match found[..] {
+        [sha256] if ended => Ok(Some(sha256)),
+        _ => Err(format!("the entry of {file} is not as expected")),
+    }
+}
+
 /// Check that the overlay serves these artifacts with the right bytes, or if they
 /// are withdrawn doesn't, and that `.sha256` and `CHECKSUMS` agree.
 fn served_as(url: &str, artifacts: &Catalog) -> Problems {
@@ -632,8 +709,8 @@ fn served_as(url: &str, artifacts: &Catalog) -> Problems {
         let url = origin_url(url, &format!("authors/id/{}", a.path), None);
         let get = |url: &str| curl(url, true);
         let mut problem = |e: String| problems.push(format!("{url}: {e}"));
-        let (dir, file) = url.rsplit_once('/').unwrap_or_default();
-        let file = file.replace("%2B", "+");
+        let (dir, _) = url.rsplit_once('/').unwrap_or_default();
+        let (_, file) = a.path.rsplit_once('/').unwrap_or_default();
         let list = lists.entry(dir.to_string()).or_insert_with(|| {
             let r = get(&format!("{dir}/CHECKSUMS"))?;
             match r.status {
@@ -642,10 +719,15 @@ fn served_as(url: &str, artifacts: &Catalog) -> Problems {
             }
         });
         match list {
-            Ok(list) if list.contains(&format!("'{file}' => ")) == a.withdrawn.is_some() => {
-                problem("CHECKSUMS is not as expected".into());
-            }
-            Ok(_) => {}
+            Ok(list) => match (listed_sha256(list, file), &a.withdrawn) {
+                (Err(e), _) => problem(format!("CHECKSUMS: {e}")),
+                (Ok(None), None) => problem("it is not in CHECKSUMS".into()),
+                (Ok(Some(_)), Some(_)) => problem("CHECKSUMS still has it".into()),
+                (Ok(Some(sha256)), None) if sha256 != a.sha256 => {
+                    problem(format!("CHECKSUMS has another SHA-256, {sha256}"));
+                }
+                _ => {}
+            },
             Err(e) => problem(e.clone()),
         }
         let sha256 = get(&format!("{url}.sha256"));
@@ -672,7 +754,9 @@ fn served_as(url: &str, artifacts: &Catalog) -> Problems {
             Err(e) => problem(e),
         }
         match sha256 {
-            Ok(r) if r.status == 200 && r.response.starts_with(a.sha256.as_bytes()) => {}
+            Ok(r)
+                if r.status == 200
+                    && r.response == format!("{}  {file}\n", a.sha256).as_bytes() => {}
             Ok(r) => problem(format!(".sha256 is not as expected, status {}", r.status)),
             Err(e) => problem(e),
         }
@@ -910,11 +994,26 @@ mod tests {
             ("bytes", "0.0.tar.gz: the 5 bytes have"),
             ("digest", "0.0.tar.gz: .sha256 is not as expected"),
             ("withdrawn", "0.1.tar.gz: status 200, not 410"),
-            ("list", "0.1.tar.gz: CHECKSUMS is not as expected"),
+            ("sidecar name", "0.0.tar.gz: .sha256 is not as expected"),
+            ("list", "0.1.tar.gz: CHECKSUMS still has it"),
+            ("not listed", "0.0.tar.gz: it is not in CHECKSUMS"),
+            (
+                "other listed",
+                "0.0.tar.gz: CHECKSUMS has another SHA-256, 000",
+            ),
+            ("twice", "0.0.tar.gz is there more than once"),
+            (
+                "no digest",
+                "the entry of Personal-Tools-0.0.tar.gz is not as",
+            ),
             ("no list", "0.0.tar.gz: CHECKSUMS: status 404"),
         ] {
             let url = serve_with(move |path| {
-                let line = format!("{}  x\n", sha256_hex(ARCHIVE)).into_bytes();
+                let file = match wrong {
+                    "sidecar name" => "x",
+                    _ => "Personal-Tools-0.0.tar.gz",
+                };
+                let line = format!("{}  {file}\n", sha256_hex(ARCHIVE)).into_bytes();
                 let (file, ok, not) = (path.strip_prefix(FILE), 200, (404, "", Vec::new()));
                 match (file, wrong) {
                     (Some("0.tar.gz"), "gone") => not,
@@ -926,10 +1025,25 @@ mod tests {
                     (Some("1.tar.gz" | "1.tar.gz.sha256"), _) => (410, "", Vec::new()),
                     (None, "no list") => not,
                     (None, _) if path.ends_with("/LOCAL/CHECKSUMS") => {
-                        let mut list = "'Personal-Tools-0.0.tar.gz' => {".to_string();
-                        if wrong == "list" {
-                            list += "'Personal-Tools-0.1.tar.gz' => {";
-                        }
+                        let entry = |version: &str, sha256: &str| {
+                            format!(
+                                "  'Personal-Tools-{version}.tar.gz' => {{\n    \
+                                 'md5' => '1',\n    'sha256' => '{sha256}',\n    \
+                                 'sha256-ungz' => '2',\n    'size' => 3\n  }},\n"
+                            )
+                        };
+                        let right = entry("0.0", &sha256_hex(ARCHIVE));
+                        // One whose name ends in the same is another file.
+                        let other = right.replace("'Personal", "'Not-Personal");
+                        let list = other
+                            + &match wrong {
+                                "list" => right + &entry("0.1", "0"),
+                                "not listed" => String::new(),
+                                "other listed" => entry("0.0", &"0".repeat(64)),
+                                "twice" => right.repeat(2),
+                                "no digest" => right.replace("'sha256'", "'sha1'"),
+                                _ => right,
+                            };
                         (ok, "", list.into_bytes())
                     }
                     _ => not,

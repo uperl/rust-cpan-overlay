@@ -440,6 +440,7 @@ fn located(m: &Manifest, which: impl Fn(&Artifact) -> bool) -> Catalog {
         namespace: m.namespace.clone(),
         backends: m.backends.clone(),
         retired_backends: Default::default(),
+        moved: false,
         artifacts: m.releases().map(publish::artifact).filter(which).collect(),
     }
 }
@@ -1295,12 +1296,14 @@ mod tests {
     fn verifies_what_moves() {
         let (settings, first) = required();
         let mut second = first.clone();
+        second.moved = true;
         second.artifacts[1].object = Some("elsewhere".into());
         let env = Fake::new(settings.clone());
         run(&env, Some(&second), None).unwrap();
         assert!(env.logged(&format!("verify {}", path("0.01"))));
         // All of a backend, if that changes.
         let mut second = first.clone();
+        second.moved = true;
         let Some(manifest::Backend::Http { base_url, .. }) = second.backends.get_mut("github")
         else {
             panic!("no backend");
