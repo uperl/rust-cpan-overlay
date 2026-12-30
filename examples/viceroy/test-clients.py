@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""What cpanm and Carton do with historical archives, end to end.
+
+    cargo build --release --target wasm32-wasip1 -p cpan-overlay-compute
+    examples/viceroy/test-clients.py [test...]
+
+Needs Python 3, Viceroy, make, cpanm, Carton and Module::Signature. The last two can
+be in a directory of their own:
+
+    cpanm -L /some/dir Carton Module::Signature
+    PATH=/some/dir/bin:$PATH PERL5LIB=/some/dir/lib/perl5 examples/viceroy/test-clients.py
+
+This is offline: CPAN is a small fake one, and the public mirrors that Carton falls
+back to are answered by a proxy, which also shows what was asked of them.
+"""
+
+import gzip
+import importlib.util
+import io
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+HERE = pathlib.Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("test_catalog", HERE / "test-catalog.py")
+catalog = importlib.util.module_from_spec(spec)
+sys.dont_write_bytecode = True
+spec.loader.exec_module(catalog)
+Origin, Overlay = catalog.Origin, catalog.Overlay
+settings, sha256, withdrawn = catalog.settings, catalog.sha256, catalog.withdrawn
+
+AUTHOR = "/authors/id/A/AU/AUTHOR"
+# What Carton asks after the mirror it was given.
+FALLBACK = ["http://cpan.metacpan.org", "http://backpan.perl.org"]
+
+
+def archive(name, version, note=""):
+    """A distribution that can be installed, with one module."""
+    files = {
+        "Makefile.PL": "use ExtUtils::MakeMaker;\n"
+                       f"WriteMakefile(NAME => '{name}', VERSION_FROM => 'lib/{name}.pm');\n",
+        f"lib/{name}.pm": f"package {name};\nour $VERSION = '{version}';\n# {note}\n1;\n",
+        "MANIFEST": f"MANIFEST\nMakefile.PL\nlib/{name}.pm\n",
+    }
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w") as tar:
+        for file, text in files.items():
+            info = tarfile.TarInfo(f"{name}-{version}/{file}")
+            info.size, info.mtime = len(text), 1767000000
+            tar.addfile(info, io.BytesIO(text.encode()))
+    return gzip.compress(out.getvalue(), mtime=0)
+
+
+def put(w, name, version, *where):
+    return w.put(name, version, *where, data=archive(name, version))
+
+
+def publish_upstream(w, indexed, listed, stored):
+    """Make the fake CPAN have these versions of Other, which are in the index, in
+    CHECKSUMS, and can be downloaded. Returns CHECKSUMS."""
+    w.cpan.files.clear()
+    row = f"Other  {indexed}  A/AU/AUTHOR/Other-{indexed}.tar.gz\n"
+    head = gzip.decompress(catalog.index()).decode().split("\n\n")[0]
+    index = gzip.compress(f"{head}\n\n{row}".encode())
+    w.cpan.files["/modules/02packages.details.txt.gz"] = index
+    # As PAUSE signs it, but nothing here checks the signature.
+    sums = "0&&<<''; # this PGP-signed message is also valid perl\n" \
+           "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n$cksum = {\n"
+    for v in listed:
+        sums += f"  'Other-{v}.tar.gz' => {{\n    'cpan_path' => 'A/AU/AUTHOR',\n" \
+                f"    'sha256' => '{sha256(archive('Other', v))}'\n  }},\n"
+    sums += "};\n__END__\n-----BEGIN PGP SIGNATURE-----\nfake\n-----END PGP SIGNATURE-----\n"
+    w.cpan.files[AUTHOR + "/CHECKSUMS"] = sums.encode()
+    for v in stored:
+        w.cpan.files[f"{AUTHOR}/Other-{v}.tar.gz"] = archive("Other", v)
+    return sums.encode()
+
+
+class Client:
+    """A user's home and project directories."""
+
+    def __init__(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = pathlib.Path(self.dir.name)
+        self.project = self.path / "project"
+        for d in ("home", "gnupg", "project"):
+            (self.path / d).mkdir(mode=0o700)
+        self.public = Origin({})
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.public.close()
+        self.dir.cleanup()
+
+    def run(self, *command, **more):
+        self.public.seen.clear()
+        # Not the user's options, such as --from.
+        env = {k: v for k, v in os.environ.items()
+               if k == "PERL5LIB" or not k.startswith("PERL") and not k.lower().endswith("_proxy")}
+        proxy = {k: self.public.url for k in ("http_proxy", "https_proxy", "all_proxy")}
+        env.update(proxy, no_proxy="127.0.0.1", HOME=str(self.path / "home"),
+                   GNUPGHOME=str(self.path / "gnupg"),
+                   PERL_CPANM_HOME=str(self.path / "cpanm"), **more)
+        r = subprocess.run(command, cwd=self.project, env=env, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=100)
+        return r.returncode == 0, r.stdout
+
+    def installed(self, name):
+        """The text of a module in the project's library."""
+        file = self.project / "local/lib/perl5" / f"{name}.pm"
+        return file.read_text() if file.exists() else None
+
+    def has(self, name, version):
+        text = self.installed(name)
+        return text is not None and f"'{version}'" in text
+
+    def clean(self):
+        for d in (self.project / "local", self.path / "cpanm"):
+            shutil.rmtree(d, ignore_errors=True)
+
+    # cpanm
+
+    def cpanm(self, url, *options):
+        """Install from this URL alone, into an empty library."""
+        self.clean()
+        ok, out = self.run("cpanm", "--verbose", "--notest", "-L", "local", *options, url)
+        assert self.public.seen == [], self.public.seen
+        return ok, out
+
+    def verifies(self, o, path, name, version):
+        ok, out = self.cpanm(f"{o_url(o)}/authors/id/{path}", "--verify")
+        assert ok and self.has(name, version), out
+        assert f"Checksum for {path.rsplit('/', 1)[1]}: Verified!" in out, out
+
+    # Carton
+
+    def lock(self, o, name, version):
+        """Install what the index has now, and keep only the snapshot of that."""
+        (self.project / "cpanfile").write_text(f"requires '{name}';\n")
+        (self.project / "cpanfile.snapshot").unlink(missing_ok=True)
+        self.clean()
+        ok, out = self.run("carton", "install", PERL_CARTON_MIRROR=o_url(o))
+        assert ok and self.has(name, version), out
+        self.snapshot = (self.project / "cpanfile.snapshot").read_text()
+        assert f"/{name}-{version}.tar.gz" in self.snapshot, self.snapshot
+        self.clean()
+
+    def carton(self, o, *options):
+        """Install from the snapshot, on another machine."""
+        self.clean()
+        ok, out = self.run("carton", "install", *options, PERL_CARTON_MIRROR=o_url(o))
+        if ok:
+            assert (self.project / "cpanfile.snapshot").read_text() == self.snapshot, out
+        return ok, out
+
+    def reproduces(self, o, name, version):
+        for options in (["--deployment"], []):
+            ok, out = self.carton(o, *options)
+            assert ok and self.has(name, version), (options, out)
+            # The overlay had it, so nobody else was asked.
+            assert self.public.seen == [], self.public.seen
+
+
+def o_url(o):
+    return f"http://127.0.0.1:{o.port}"
+
+
+def overlay(w, manifest, *catalogs):
+    return Overlay(w, settings(manifest, *catalogs))
+
+
+TESTS = []
+
+
+def test(f):
+    TESTS.append(f)
+    return f
+
+
+@test
+def cpanm_verifies_historical_archives(w):
+    """Superseded and removed releases, and also after a rollback."""
+    one, two, gone = put(w, "Foo", "1.0"), put(w, "Foo", "1.1"), put(w, "Bar", "1.0")
+    c = w.catalog(one, two, gone)
+    with Client() as client:
+        for selected in ([two], [one]):
+            with overlay(w, w.manifest(*selected), c) as o:
+                for r in (one, two, gone):
+                    client.verifies(o, r["path"], r["name"], r["version"])
+
+
+@test
+def cpanm_refuses_withdrawn_and_changed_archives(w):
+    one, two = put(w, "Foo", "1.0"), put(w, "Foo", "1.1")
+    with Client() as client:
+        # Also if a manifest still selects it.
+        for selected in (two, one):
+            with overlay(w, w.manifest(selected), w.catalog(withdrawn(one), two)) as o:
+                for options in (["--verify"], []):
+                    ok, out = client.cpanm(f"{o_url(o)}/authors/id/{one['path']}", *options)
+                    assert not ok and client.installed("Foo") is None, out
+        # Other bytes in storage than in the catalog.
+        w.old.files["/Foo-1.1.tar.gz"] = archive("Foo", "1.1", "changed")
+        with overlay(w, w.manifest(two), w.catalog(one, two)) as o:
+            ok, out = client.cpanm(f"{o_url(o)}/authors/id/{two['path']}", "--verify")
+            assert not ok and client.installed("Foo") is None, out
+            assert "Checksum mismatch for Foo-1.1.tar.gz" in out, out
+
+
+@test
+def cpanm_and_public_releases(w):
+    """One that was deleted from CPAN can be installed, but not verified."""
+    foo = put(w, "Foo", "1.0")
+    sums = publish_upstream(w, "2.0", listed=["2.0"], stored=["1.0", "2.0"])
+    with Client() as client, overlay(w, w.manifest(foo), w.catalog(foo)) as o:
+        status, data, _ = o.request(AUTHOR + "/CHECKSUMS")
+        assert (status, data) == (200, sums), "CHECKSUMS isn't passed through unchanged"
+        client.verifies(o, "A/AU/AUTHOR/Other-2.0.tar.gz", "Other", "2.0")
+        url = f"{o_url(o)}{AUTHOR}/Other-1.0.tar.gz"
+        ok, out = client.cpanm(url, "--verify")
+        assert not ok and client.installed("Other") is None, out
+        assert "Checksum for Other-1.0.tar.gz not found in CHECKSUMS" in out, out
+        ok, out = client.cpanm(url)
+        assert ok and client.has("Other", "1.0"), out
+
+
+@test
+def carton_reproduces_superseded_and_removed_releases(w):
+    """What a snapshot pins stays, whatever the manifest selects by now."""
+    one, two = put(w, "Foo", "1.0"), put(w, "Foo", "1.1")
+    with Client() as client:
+        with overlay(w, w.manifest(one), w.catalog(one)) as o:
+            client.lock(o, "Foo", "1.0")
+        c = w.catalog(one, two)
+        for selected in ([two], []):
+            with overlay(w, w.manifest(*selected), c) as o:
+                client.reproduces(o, "Foo", "1.0")
+        # A snapshot of the new one, after a rollback to the old one.
+        with overlay(w, w.manifest(two), c) as o:
+            client.lock(o, "Foo", "1.1")
+        with overlay(w, w.manifest(one), c) as o:
+            client.reproduces(o, "Foo", "1.1")
+
+
+@test
+def carton_fails_on_a_withdrawn_release(w):
+    """It isn't replaced by another version, also after a rollback."""
+    one, two = put(w, "Foo", "1.0"), put(w, "Foo", "1.1")
+    with Client() as client:
+        with overlay(w, w.manifest(one), w.catalog(one)) as o:
+            client.lock(o, "Foo", "1.0")
+        c = w.catalog(withdrawn(one), two)
+        path = "/authors/id/" + one["path"]
+        for selected in (two, one):
+            with overlay(w, w.manifest(selected), c) as o:
+                for options in (["--deployment"], []):
+                    ok, out = client.carton(o, *options)
+                    assert not ok and client.installed("Foo") is None, (options, out)
+                    # Then it asks public mirrors for the same path.
+                    asked = [u.replace("//authors", "/authors") for u in client.public.seen]
+                    for mirror in FALLBACK:
+                        assert mirror + path in asked, asked
+        # Which is why the namespace must not be a real author's: whatever they
+        # have there is installed.
+        for mirror in FALLBACK:
+            for slash in ("", "/"):
+                other = archive("Foo", "1.0", "from someone else")
+                client.public.files[mirror + slash + path] = other
+        with overlay(w, w.manifest(two), c) as o:
+            ok, out = client.carton(o, "--deployment")
+            assert ok and "from someone else" in client.installed("Foo"), out
+
+
+@test
+def carton_and_public_releases_deleted_from_cpan(w):
+    """They are reproduced if upstream still has them, or else a public mirror."""
+    foo = put(w, "Foo", "1.0")
+    m, c = w.manifest(foo), w.catalog(foo)
+    publish_upstream(w, "1.0", listed=["1.0"], stored=["1.0"])
+    with Client() as client:
+        with overlay(w, m, c) as o:
+            client.lock(o, "Other", "1.0")
+        publish_upstream(w, "2.0", listed=["2.0"], stored=["1.0", "2.0"])
+        with overlay(w, m, c) as o:
+            client.reproduces(o, "Other", "1.0")
+        # An upstream like www.cpan.org, that really deletes them.
+        publish_upstream(w, "2.0", listed=["2.0"], stored=["2.0"])
+        with overlay(w, m, c) as o:
+            ok, out = client.carton(o, "--deployment")
+            assert not ok and client.installed("Other") is None, out
+            for slash in ("", "/"):
+                url = f"{FALLBACK[1]}{slash}{AUTHOR}/Other-1.0.tar.gz"
+                client.public.files[url] = archive("Other", "1.0")
+            ok, out = client.carton(o, "--deployment")
+            assert ok and client.has("Other", "1.0"), out
+
+
+def check_tools():
+    missing = [t for t in ("make", "cpanm", "carton", "cpansign") if not shutil.which(t)]
+    # Without it cpanm only warns, and verifies nothing.
+    if subprocess.run(["perl", "-MModule::Signature", "-e1"], capture_output=True).returncode:
+        missing.append("Module::Signature")
+    if missing:
+        sys.exit(f"missing: {', '.join(missing)}; see the description in this script")
+
+
+if __name__ == "__main__":
+    check_tools()
+    catalog.main(TESTS, [catalog.WASM])

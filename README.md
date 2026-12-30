@@ -222,9 +222,9 @@ and answer 503, so deploy the new build before activating one.
 ### `CHECKSUMS` and `cpanm --verify`
 
 The overlay generates `authors/id/L/LO/LOCAL/CHECKSUMS` for its own archives,
-in the format CPAN::Checksums writes. It is rendered from the active manifest
-on each request, so adding, replacing or removing a distribution updates it
-together with the index. Other authors' `CHECKSUMS` come from upstream
+in the format CPAN::Checksums writes. With a catalog, it lists every published
+archive that isn't withdrawn, so older ones can be verified too. In `legacy` mode it
+only has those in the active manifest. Other authors' `CHECKSUMS` come from upstream
 unchanged, signatures included.
 
 Record the archive metadata from the archives themselves rather than by hand:
@@ -254,6 +254,26 @@ cpanm --mirror https://your-overlay.example --mirror-only --verify Some::Module
   signature on `CHECKSUMS` may reject it.
 * `cpanm --verify` needs Module::Signature. Without it, cpanm prints a warning
   and installs **without verifying anything**.
+
+#### Older releases
+
+Lockfiles, and commands with the URL of an archive, can ask for releases that the
+index no longer has:
+
+| Older release | Download | `cpanm --verify` |
+|---|---|---|
+| The overlay's own, with a catalog | Yes | Yes |
+| The overlay's own, withdrawn | No, a 410 | No |
+| Public, still on CPAN | Yes | Yes |
+| Public, deleted from CPAN | If upstream keeps it, as `cpan.metacpan.org` does | **No**: the author's `CHECKSUMS` no longer lists it |
+
+`carton install` reproduces a `cpanfile.snapshot` with any of those that can be
+downloaded. A snapshot has no digests, and Carton doesn't verify archives.
+
+If the overlay doesn't have an archive, Carton asks `cpan.metacpan.org` and
+`backpan.perl.org` for the same path, and installs what they have. For a withdrawn one
+they have nothing, because `LOCAL` is reserved for local use, so it fails. **Never use
+a real PAUSE ID as the namespace:** then that author's archive could be installed instead.
 
 ### HTTP backends: delivery and redirects
 
@@ -315,6 +335,10 @@ examples/viceroy/prepare.sh && examples/viceroy/verify.sh
 cargo build --release --target wasm32-wasip1 -p cpan-overlay-compute
 cargo build -p cpan-overlay-core --example catalog
 examples/viceroy/test-catalog.py
+
+# End to end: cpanm and Carton with older releases (offline; needs Carton and
+# Module::Signature, see the script for how to have them in their own directory)
+examples/viceroy/test-clients.py
 
 # Merge benchmark against a real index
 curl -O https://cpan.metacpan.org/modules/02packages.details.txt.gz
