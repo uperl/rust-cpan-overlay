@@ -193,24 +193,47 @@ impl Document {
 }
 
 /// Whether this is a version range as in `CPAN::Meta::Spec`: a version, or clauses
-/// with an operator and a version each, separated by commas.
+/// with an operator and a version each, separated by commas. Whatever this accepts,
+/// `CPAN::Meta::Requirements` does too.
 pub fn valid_range(range: &str) -> bool {
-    range.split(',').all(|clause| {
+    // Perl allows white space everywhere but there.
+    let end = !range.ends_with(char::is_whitespace);
+    end && range.split(',').all(|clause| {
         let clause = clause.trim();
         let version = ["<=", ">=", "==", "!=", "<", ">"]
             .iter()
             .find_map(|op| clause.strip_prefix(op))
             .unwrap_or(clause)
             .trim_start();
-        // An underscore is only between digits.
-        let digit = |b: Option<&u8>| b.is_some_and(u8::is_ascii_digit);
-        let b = version.as_bytes();
-        let underscores = (0..b.len()).filter(|&i| b[i] == b'_');
-        crate::version::parse(version).is_some()
-            && underscores
-                .into_iter()
-                .all(|i| i > 0 && digit(b.get(i - 1)) && digit(b.get(i + 1)))
+        valid_version(version)
     })
+}
+
+/// Whether Perl accepts this version, as the "lax" rules of `version.pm` say.
+/// [`crate::version::parse`] is for comparing, and accepts more.
+fn valid_version(version: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    // One underscore, after a digit of the last part of several.
+    if let Some((number, alpha)) = version.split_once('_')
+        && (!digits(alpha) || !number.contains('.') || number.ends_with('.'))
+    {
+        return false;
+    }
+    // It doesn't separate anything: `1.2.3_4` has the parts 1, 2 and 34.
+    let number = version.replacen('_', "", 1);
+    // Perl can't hold more, and counts leading zeros.
+    let part = |s: &str| digits(s) && s.len() <= 10 && s.parse::<i32>().is_ok();
+    if let Some(dotted) = number.strip_prefix('v') {
+        return dotted.split('.').all(part);
+    }
+    match number.split('.').collect::<Vec<_>>()[..] {
+        [whole] => part(whole),
+        // `1.` and `.5`, but not only a dot. A fraction can be of any length.
+        [whole, ""] => part(whole),
+        [whole, fraction] => (whole.is_empty() || part(whole)) && digits(fraction),
+        [first, ref rest @ ..] => (first.is_empty() || part(first)) && rest.iter().all(|r| part(r)),
+        [] => false,
+    }
 }
 
 /// Any value, but it is an error if a map in it has a key twice.
@@ -422,25 +445,38 @@ mod tests {
 
     #[test]
     fn version_ranges() {
+        // Compared with CPAN::Meta::Requirements 2.145.
         for good in [
             "0",
+            "1",
+            "1.",
             "1.5",
+            ".5",
             "5.008001",
             "5.008_001",
+            "1.2_3",
+            "v1",
             "v5.10.0",
             "5.10.1",
-            ".5",
-            " 1 ",
+            ".1.2",
+            "v1.2.3_4",
+            "1.2.3_4",
+            " 1",
             ">= 1.2, != 1.5, < 2.0",
+            "1 , < 2",
+            "2147483647",
+            "1.2147483648",
             "==1.2",
             ">1,<=v2.3",
             "!= 0",
+            ">= 1.2_3, < v1.2.3_4",
         ] {
             assert!(valid_range(good), "{good:?}");
         }
         for bad in [
             "",
             " ",
+            "1 ",
             ">=",
             ">= ",
             "1.2,",
@@ -458,12 +494,29 @@ mod tests {
             "1.2-TRIAL",
             "v",
             ".",
+            "v.1",
             "1..2",
+            "1.2.",
             "-1",
             "1e5",
+            // Too large for Perl.
+            "2147483648",
+            "1.2.2147483648",
+            "1.2.2_147483648",
+            "00000000001",
+            // Underscores without a decimal point, repeated, and before one.
+            "1_2",
+            "v1_2",
+            "1.2_3_4",
+            "1.2__3",
+            "1.2_3.4",
+            "1_2.3",
             "_1",
             "1_",
-            "1__2",
+            "1._2",
+            "1.2_",
+            ">= 1_2",
+            ">= 1, < 1.2_3_4",
         ] {
             assert!(!valid_range(bad), "{bad:?}");
         }

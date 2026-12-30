@@ -568,6 +568,7 @@ mod tests {
             json!({"prereqs": {"runtime": {"requires": {"Carp": ">= "}}}}),
             json!({"prereqs": {"runtime": {"requires": {"Carp": "1, "}}}}),
             json!({"prereqs": {"runtime": {"requires": {"Carp": -1}}}}),
+            json!({"prereqs": {"runtime": {"requires": {"Carp": "1.2_3_4"}}}}),
             json!({"requires": {"Carp": "about 1"}}),
             // The old and the new way, and not the same.
             json!({"requires": {"Carp": 1}, "prereqs": {}}),
