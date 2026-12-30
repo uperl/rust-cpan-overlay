@@ -9,6 +9,9 @@
 //! that exists, also if two try at once. Manifests have no such protection, so
 //! an overlay still needs a single publisher.
 
+pub mod edit;
+pub mod migrate;
+
 use crate::catalog::{self, Artifact, Catalog, Header};
 use crate::manifest::{self, ACTIVE_KEY, Backends, Manifest};
 use crate::publish::{self, Change, Settings, State, done, problems};
@@ -28,14 +31,22 @@ pub trait Environment {
     fn update(&self, key: &str, value: &str) -> Result<(), String>;
     fn delete(&self, key: &str) -> Result<(), String>;
 
-    /// Check that the bytes of all these artifacts are in place.
+    /// Check that the bytes of all these artifacts are in place, if they aren't
+    /// withdrawn.
     fn verify(&self, artifacts: &Catalog) -> Result<(), Vec<String>>;
     /// Keep a copy of the settings before the first change.
     fn back_up(&self, settings: &Settings) -> Result<(), String>;
     /// Wait until the current catalog is seen everywhere, and check that these
-    /// artifacts are served if `served`. This is repeated if it fails or is
-    /// interrupted, and then publication is resumed.
+    /// artifacts are served if `served`, or refused if withdrawn. This is
+    /// repeated if it fails or is interrupted, and then publication is resumed.
     fn propagate(&self, artifacts: &Catalog, served: bool) -> Result<(), Vec<String>>;
+    /// Wait until it is seen everywhere that the catalog is no longer used, and
+    /// check that these artifacts are served, and that the `gone` paths, which
+    /// only the catalog has, are not.
+    fn propagate_undo(&self, artifacts: &Catalog, gone: &[&str]) -> Result<(), Vec<String>>;
+    /// Check that the build that is deployed knows the catalog. `path` was never
+    /// published: it is a 404 either way, but only such a build says `no-store`.
+    fn knows_catalog(&self, path: &str) -> Result<(), Vec<String>>;
     /// Wait a moment before trying again.
     fn pause(&self);
     fn say(&self, message: &str);
@@ -140,7 +151,7 @@ pub fn publish(env: &impl Environment, new: &Publication) -> Result<(), Vec<Stri
         new.catalog,
         manifest.as_ref().filter(|_| generation.is_some()),
     );
-    let all = [&targets.catalog, &targets.manifest];
+    let all = [&available(&targets.catalog), &targets.manifest];
     env.say(&format!(
         "verifying {} artifacts",
         all.iter().map(|c| c.artifacts.len()).sum::<usize>()
@@ -346,7 +357,7 @@ fn unfinished(
 struct Targets {
     /// Artifacts in the new or current catalog, at the locations there: new and
     /// moved ones, and if the catalog is what is served, those that are newly
-    /// selected.
+    /// selected or withdrawn.
     catalog: Catalog,
     /// In legacy mode, artifacts that the new manifest has at other locations
     /// than the active one, or that this doesn't have. Without those that are the
@@ -386,7 +397,7 @@ impl Targets {
         ours.artifacts.retain(|a| {
             let selects = |m: &Manifest| m.distribution_by_path(&a.path).is_some();
             let selected = required && manifest.is_some_and(selects) && !selects(active);
-            a.withdrawn.is_none() && (selected || (catalog.is_some() && is_new(a)))
+            selected || (catalog.is_some() && is_new(a))
         });
         let propagate = catalog.is_some() || (!certain && ours.artifacts.iter().any(is_new));
 
@@ -403,6 +414,13 @@ impl Targets {
             propagate,
         }
     }
+}
+
+/// The part of a catalog that isn't withdrawn.
+fn available(catalog: &Catalog) -> Catalog {
+    let mut available = catalog.clone();
+    available.artifacts.retain(|a| a.withdrawn.is_none());
+    available
 }
 
 /// Whether a catalog has the same record, for the same place.
@@ -422,6 +440,7 @@ fn located(m: &Manifest, which: impl Fn(&Artifact) -> bool) -> Catalog {
         namespace: m.namespace.clone(),
         backends: m.backends.clone(),
         retired_backends: Default::default(),
+        moved: false,
         artifacts: m.releases().map(publish::artifact).filter(which).collect(),
     }
 }
@@ -550,23 +569,24 @@ mod tests {
 
     /// A Config Store that behaves like Fastly's, and can fail.
     #[derive(Default)]
-    struct Fake {
-        settings: RefCell<Settings>,
+    pub(super) struct Fake {
+        pub(super) settings: RefCell<Settings>,
         /// Fail for good after this many writes.
-        dies_after: Cell<Option<usize>>,
+        pub(super) dies_after: Cell<Option<usize>>,
         /// Report an error for the next writes, although they are done.
         lies: Cell<usize>,
         /// Do this to the settings after so many writes, as someone else.
         meddle: Cell<Option<(usize, &'static str, &'static str)>>,
-        writes: Cell<usize>,
-        missing: RefCell<Vec<String>>,
+        pub(super) writes: Cell<usize>,
+        pub(super) missing: RefCell<Vec<String>>,
         /// The new catalog isn't seen yet.
-        slow: Cell<bool>,
-        log: RefCell<Vec<String>>,
+        pub(super) slow: Cell<bool>,
+        pub(super) old_build: Cell<bool>,
+        pub(super) log: RefCell<Vec<String>>,
     }
 
     impl Fake {
-        fn new(settings: Settings) -> Self {
+        pub(super) fn new(settings: Settings) -> Self {
             Fake {
                 settings: settings.into(),
                 ..Fake::default()
@@ -598,16 +618,16 @@ mod tests {
             self.log.borrow_mut().push(what);
         }
 
-        fn logged(&self, what: &str) -> bool {
+        pub(super) fn logged(&self, what: &str) -> bool {
             self.log.borrow().iter().any(|l| l.contains(what))
         }
 
-        fn get(&self, key: &str) -> Option<String> {
+        pub(super) fn get(&self, key: &str) -> Option<String> {
             self.settings.borrow().0.get(key).cloned()
         }
 
         /// What the server would do with these settings.
-        fn server(&self) -> (String, Manifest, Option<Catalog>) {
+        pub(super) fn server(&self) -> (String, Manifest, Option<Catalog>) {
             let settings = self.settings.borrow();
             let get = |key: &str| settings.get(key);
             let active = self.get(ACTIVE_KEY).unwrap();
@@ -674,6 +694,20 @@ mod tests {
             }
             Ok(())
         }
+        fn propagate_undo(&self, artifacts: &Catalog, gone: &[&str]) -> Result<(), Vec<String>> {
+            let served = artifacts.artifacts.len();
+            self.note(format!("propagate undo {served} {gone:?}"));
+            if self.slow.get() {
+                return Err(one("not seen yet"));
+            }
+            Ok(())
+        }
+        fn knows_catalog(&self, _: &str) -> Result<(), Vec<String>> {
+            if self.old_build.get() {
+                return Err(one("an old build"));
+            }
+            Ok(())
+        }
         fn pause(&self) {}
         fn say(&self, message: &str) {
             self.note(message.into());
@@ -682,7 +716,7 @@ mod tests {
 
     /// The sample manifest with Personal-Tools at another version, and a
     /// description that needs escaping.
-    fn tools(version: &str) -> String {
+    pub(super) fn tools(version: &str) -> String {
         let text = include_str!("../tests/fixtures/manifest.json");
         let mut v: Value = serde_json::from_str(text).unwrap();
         v["site"]["description"] = "é 🐪".into();
@@ -695,19 +729,19 @@ mod tests {
         publish::compact_manifest(&v.to_string()).unwrap()
     }
 
-    fn path(version: &str) -> String {
+    pub(super) fn path(version: &str) -> String {
         format!("L/LO/LOCAL/Personal-Tools-{version}.tar.gz")
     }
 
     /// A manifest that needs several entries.
-    fn long(version: &str) -> String {
+    pub(super) fn long(version: &str) -> String {
         let mut v: Value = serde_json::from_str(&tools(version)).unwrap();
         v["site"]["description"] = "é".repeat(3000).into();
         publish::compact_manifest(&v.to_string()).unwrap()
     }
 
     /// An overlay with generation 1 in legacy mode, without a catalog.
-    fn legacy() -> Settings {
+    pub(super) fn legacy() -> Settings {
         Settings::from_json(
             &json!({"active": "1", "catalog_mode": "legacy", "manifest_1": tools("0.01")})
                 .to_string(),
@@ -715,12 +749,12 @@ mod tests {
         .unwrap()
     }
 
-    fn state(s: &Settings) -> State {
+    pub(super) fn state(s: &Settings) -> State {
         State::load(s, &[]).unwrap()
     }
 
     /// An overlay with generation 1 and catalog 1.
-    fn required() -> (Settings, Catalog) {
+    pub(super) fn required() -> (Settings, Catalog) {
         let first = publish::backfill(&state(&legacy())).unwrap().catalog;
         let env = Fake::new(legacy());
         run(&env, Some(&first), None).unwrap();
@@ -730,7 +764,7 @@ mod tests {
     }
 
     /// `catalog` with the releases of a manifest, and padding for more parts.
-    fn extended(catalog: &Catalog, json: &str, padding: usize) -> Catalog {
+    pub(super) fn extended(catalog: &Catalog, json: &str, padding: usize) -> Catalog {
         let mut new = catalog.clone();
         for d in Manifest::from_json(json).unwrap().releases() {
             if new.artifact_by_path(&d.path).is_none() {
@@ -746,7 +780,10 @@ mod tests {
         new
     }
 
-    fn publication<'a>(catalog: Option<&'a Catalog>, json: Option<&'a str>) -> Publication<'a> {
+    pub(super) fn publication<'a>(
+        catalog: Option<&'a Catalog>,
+        json: Option<&'a str>,
+    ) -> Publication<'a> {
         Publication {
             catalog,
             manifest: json.map(|json| Select::New {
@@ -778,7 +815,7 @@ mod tests {
     }
 
     #[track_caller]
-    fn fails(result: Result<(), Vec<String>>, want: &str) {
+    pub(super) fn fails(result: Result<(), Vec<String>>, want: &str) {
         let err = result.unwrap_err().join("\n");
         assert!(err.contains(want), "missing {want:?} in: {err}");
     }
@@ -1259,12 +1296,14 @@ mod tests {
     fn verifies_what_moves() {
         let (settings, first) = required();
         let mut second = first.clone();
+        second.moved = true;
         second.artifacts[1].object = Some("elsewhere".into());
         let env = Fake::new(settings.clone());
         run(&env, Some(&second), None).unwrap();
         assert!(env.logged(&format!("verify {}", path("0.01"))));
         // All of a backend, if that changes.
         let mut second = first.clone();
+        second.moved = true;
         let Some(manifest::Backend::Http { base_url, .. }) = second.backends.get_mut("github")
         else {
             panic!("no backend");

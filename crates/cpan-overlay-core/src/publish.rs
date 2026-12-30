@@ -350,6 +350,7 @@ pub fn backfill(state: &State) -> Result<Backfill, Vec<String>> {
         namespace: active.namespace.clone(),
         backends,
         retired_backends: Origins::new(),
+        moved: false,
         artifacts: found.into_values().map(|(_, _, a)| a).collect(),
     };
     catalog.validate().map_err(problems)?;
@@ -500,6 +501,10 @@ fn check_rules(state: &State, change: &Change) -> Checked {
                 "{} is legacy, which would still serve withdrawn artifacts",
                 catalog::MODE_KEY
             )),
+        (CatalogMode::Legacy, Some(c)) if c.moved => p.push(format!(
+            "{} is legacy, which would still use the old locations of artifacts that were moved",
+            catalog::MODE_KEY
+        )),
         _ => {}
     }
 
@@ -541,7 +546,7 @@ fn check_rules(state: &State, change: &Change) -> Checked {
 
 /// Whether the first catalog has every release there is a record of. Later
 /// ones can't lose any.
-fn against_releases(catalog: &Catalog, state: &State) -> Vec<String> {
+pub(crate) fn against_releases(catalog: &Catalog, state: &State) -> Vec<String> {
     let mut p = Vec::new();
     // The active generation is checked anyway.
     for (generation, manifest) in state.by_preference() {

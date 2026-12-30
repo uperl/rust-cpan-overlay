@@ -1,7 +1,7 @@
 # Historical artifacts — Design Proposal
 
 **Issue:** [#3](https://github.com/uperl/rust-cpan-overlay/issues/3)  
-**Status:** Accepted; the server side, backfill, validation and publishing are implemented, but the tools to migrate, withdraw and move are not  
+**Status:** Accepted; the server side and the tool to migrate, publish, withdraw and move are implemented; the client tests and release metadata documents are not  
 **Date:** 2026-12-29
 
 ## 1. Problem
@@ -123,6 +123,8 @@ download a historical public release doesn't mean that clients can verify it
 - `retired_backends` is optional, and lists the Fastly backends that are no
   longer used, with their origins: `{"old-host": "https://old.example"}`. See
   rule 6.
+- `moved` is optional, and `true` once any artifact or metadata document is at another
+  location than in an earlier catalog. See rule 7.
 - `backend` and `object` say where the bytes are now, and may change when
   storage moves. `path`, `sha256`, `name` and `version` never change.
 - `withdrawn` has a date, a `category` (`security`, `legal` or `other`) and an
@@ -161,6 +163,11 @@ download a historical public release doesn't mean that clients can verify it
      can't have another origin in the catalog
 
    Within one manifest or catalog, a name can't have two origins either.
+7. **A storage move is never forgotten.** A catalog with a location that differs from
+   the previous one has `moved: true`, and so has every later one. What counts is the
+   actual place, so changing a `base_url` is a move, and another name for the same
+   place isn't. This is known even when no manifest or catalog with the old location
+   is left. In `legacy` mode, a catalog can't have `moved` or withdrawals.
 
 A validator compares the old catalog, the new catalog and the manifest, and
 rejects a violation before publication. The server can't enforce history, since
@@ -248,9 +255,10 @@ Otherwise its `LOCAL` archives are 503s until it does. The log message names the
 missing key, and the release notes must say this prominently.
 
 The change from `legacy` to `required` is one-way once an artifact has been
-withdrawn or moved. The tool refuses to go back if the catalog has a tombstone, or
-a locator that differs from one in a retained manifest, and it never deletes
-either key. Someone who sets `legacy` by hand can still bypass this, which is a
+withdrawn or moved. The tool refuses to go back if the catalog has a tombstone,
+`moved`, or a locator that differs from one in a retained manifest, and it never deletes
+either key. It also refuses to withdraw or move anything in `legacy` mode, where that
+would have no effect. Someone who sets `legacy` by hand can still bypass this, which is a
 deliberate act rather than an accident.
 
 If the `catalog` key is lost, restore it to the latest number, taken from the
@@ -378,7 +386,8 @@ should define a generated module-to-release index for that.
 note is optional. The note must not say what was leaked, describe how to exploit
 something, or name people, customers or internal systems. "Use 1.2401 or later"
 is fine; "contained the deploy key for host X" is not. The tool shows the exact
-public text and asks for confirmation. Details belong in the owner's private
+public text, and only goes on if that is repeated as an argument. A withdrawal can be
+reworded later, but not undone. Details belong in the owner's private
 records, never in the catalog, since old catalogs can be copied too.
 
 Withdrawal stops the overlay serving the bytes, but it isn't a recall:
@@ -387,7 +396,12 @@ Withdrawal stops the overlay serving the bytes, but it isn't a recall:
 - Copies can remain in caches and with clients.
 - With redirect delivery, the origin URL still works.
 
-So after withdrawing, delete the bytes from the backend and purge caches. Treat a
+- Another path can have the same bytes. The tool lists those, and only goes on if
+  the operator names each of them.
+
+So after withdrawing, delete the bytes from the backend and purge caches. An object can
+also belong to another artifact, maybe by another backend name, so only delete what the
+tool says is no longer used. Treat a
 leaked secret as compromised and replace it, whatever happens to the archive.
 
 The catalog has the same access policy as the rest of the overlay. If
@@ -423,7 +437,7 @@ bad, publish a corrected N+1 that keeps every record and tombstone.
 
 **Moving storage:** copy the bytes, verify them at the new location, link a new
 Fastly backend, publish a catalog with the new backend and locators, wait for propagation, and only then retire the old
-storage. If the old backend is no longer used, list it in `retired_backends`. Old manifests need no change.
+storage, except objects that other artifacts still use, which the tool lists. If the old backend is no longer used, list it in `retired_backends`. Old manifests need no change.
 
 ### 9.1 One publisher at a time
 
@@ -499,14 +513,20 @@ For an existing overlay:
    listed, and every artifact can be fetched and has the right digest.
 4. Update `catalog_mode` to `required`, and wait for propagation. Locations that
    haven't seen it yet still serve the same bytes from the manifest.
-5. Check active and historical archives, `.sha256` and `CHECKSUMS`.
+5. Check active and historical archives, `.sha256` and `CHECKSUMS`, which must have the
+   same digest.
 6. Only now allow withdrawals and storage moves.
+
+The tool does steps 1, 3 and 4 with 5, one each time it is run. Before step 4 it
+fetches every artifact again, waits, and checks that step 2 was done: only a build that knows the
+catalog answers an unknown `LOCAL` path with `no-store`.
 
 Until step 6, setting `legacy` again undoes the migration safely. After the first
 withdrawal or storage move, problems are fixed by publishing a corrected catalog.
 
-A new overlay starts with `required` and an empty catalog 1, and never uses
-`legacy`. The Viceroy example does the same.
+A new overlay starts with `required` and a catalog 1 with the releases of its first
+manifest, if any, and never uses `legacy`. The tool writes `active` last, so nothing is
+served before the rest is there. The Viceroy example uses `required` too.
 
 The first catalog is the union of the releases in all manifest generations
 still in the Config Store. Check each against its backend. If two generations have

@@ -59,7 +59,8 @@ artifacts:
 
 > **Upgrading from 0.2.1 or older:** set `catalog_mode` to `legacy` *before*
 > deploying a newer build. Without it, the overlay's own archives, their
-> `.sha256` and `CHECKSUMS` are 503s. Older builds ignore the setting.
+> `.sha256` and `CHECKSUMS` are 503s. Older builds ignore the setting. This is the
+> first step of [starting to use the catalog](#starting-to-use-the-catalog).
 
 Logical backend names in the manifest are Fastly backend names (HTTP) or
 KV store names (`kv` backends name their store explicitly).
@@ -109,13 +110,72 @@ concurrency:
   cancel-in-progress: false
 ```
 
-If it is interrupted, or the check of `--url` fails, nothing is broken: repeat the same command with `--resume`, or
-give up an unfinished catalog with `catalog discard`.
+If it is interrupted, or the check of `--url` fails, nothing is broken: repeat the same
+command with `--resume`, or give up an unfinished catalog with `catalog discard`. This
+also goes for the commands below, which take the same options.
 
-There are no tools yet for the migration to `required`, for withdrawals and for moving
-storage, so keep existing overlays in `legacy` mode for now. After the first withdrawal or
-storage move, never go back to `legacy` or to a build that doesn't know the
-catalog: both ignore withdrawals.
+#### Starting to use the catalog
+
+For an existing overlay, `migrate` does one step each time it is run, and says what
+is next:
+
+```sh
+catalog migrate --backup backups --yes <store-id>   # 1. catalog_mode = legacy
+# Now deploy a build that knows the catalog, and check that it works.
+catalog migrate --backup backups --yes <store-id>   # 2. publish the first catalog
+catalog migrate --url https://cpan.example.com \
+    --backup backups --yes <store-id>               # 3. catalog_mode = required
+```
+
+Step 3 fetches every archive from its backend, checks that the overlay runs a new
+enough build, and afterwards checks what it serves. If something is wrong then,
+`catalog migrate --undo` goes back; it takes the same options, and also waits and
+checks. That is refused after the first withdrawal or
+storage move. From then on, never set `legacy` by hand or deploy a build that doesn't
+know the catalog: both ignore withdrawals.
+
+A new overlay uses the catalog from the start:
+
+```sh
+catalog init --manifest manifest.json --generation 2026-12-01.0 \
+    --backup backups --yes <store-id>
+```
+
+#### Withdrawing an archive
+
+This is for leaked secrets, legal problems and malicious code, not for ordinary bugs.
+Activate a manifest without the release first. **It can't be undone, and the category,
+date and note are public**, so don't say what was leaked. Without `--yes`, the
+command shows the exact text, which then has to be repeated:
+
+```sh
+catalog withdraw --path L/LO/LOCAL/Foo-1.24.tar.gz --category security \
+    --date 2026-12-01 --note 'Use 1.2401 or later' \
+    --public-text 'withdrawn on 2026-12-01 (security): Use 1.2401 or later' \
+    --url https://cpan.example.com --backup backups --yes <store-id>
+```
+
+If other paths have the same bytes, withdraw those too. Until then, `--still-available`
+must name each of them.
+
+Then delete what the command says is no longer used, but nothing that it says to keep:
+other archives can share it. Purge caches, and replace any secret that was in the
+archive: there may be copies.
+
+#### Moving archives to other storage
+
+Copy the files, link the new backend to the Fastly service under a new name, and then:
+
+```sh
+echo '{"type": "http", "base_url": "https://files.example.com/dists"}' > new.json
+catalog move --from github --to files --define new.json \
+    --url https://cpan.example.com --backup backups --yes <store-id>
+```
+
+`--path` moves single archives instead, and `--objects names.json` maps old to new
+object names if they differ. Keep the old files until the command is done and says which
+ones can be deleted. If you write a catalog with new locations yourself, it needs
+`"moved": true`.
 
 ### Suppressing an upstream distribution
 
@@ -253,6 +313,7 @@ examples/viceroy/prepare.sh && examples/viceroy/verify.sh
 
 # End to end: the historical catalog (offline; needs Python 3 and Viceroy)
 cargo build --release --target wasm32-wasip1 -p cpan-overlay-compute
+cargo build -p cpan-overlay-core --example catalog
 examples/viceroy/test-catalog.py
 
 # Merge benchmark against a real index
