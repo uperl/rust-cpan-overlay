@@ -321,14 +321,10 @@ impl Manifest {
         get: impl Fn(&str) -> Result<Option<String>, E>,
     ) -> Result<(Self, String), String> {
         let get = |key: &str| get(key).map_err(|e| e.to_string());
-        if generation.is_empty()
-            || !generation
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
-        {
+        if !valid_generation(generation) {
             return Err(format!("invalid generation name {generation:?}"));
         }
-        let key = format!("manifest_{}", generation.replace('.', "_"));
+        let key = generation_key(generation);
         let json = match get(&format!("{key}_parts"))? {
             Some(n) => {
                 let n: usize = n
@@ -625,6 +621,18 @@ pub(crate) fn add_origin(all: &mut Origins, name: &str, origin: String, p: &mut 
 fn origin(url: &str) -> Option<String> {
     let url = url::Url::parse(url).ok()?;
     Some(url.origin().ascii_serialization())
+}
+
+pub(crate) fn valid_generation(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+}
+
+/// The key of a generation, or what its keys start with; see [`Manifest::load`].
+pub(crate) fn generation_key(name: &str) -> String {
+    format!("manifest_{}", name.replace('.', "_"))
 }
 
 /// What an object name in a backend refers to, to compare locations: two names
