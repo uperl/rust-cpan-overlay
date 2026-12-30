@@ -12,6 +12,7 @@ pub mod distname;
 pub mod home;
 pub mod index;
 pub mod manifest;
+pub mod published;
 pub mod redirect;
 pub mod route;
 pub mod version;
@@ -19,6 +20,7 @@ pub mod version;
 pub use catalog::Catalog;
 pub use index::{Change, DistributionStatus, Index, Merged, decode_index, merge};
 pub use manifest::Manifest;
+pub use published::{CatalogMode, Lookup, Source, Stored, lookup};
 pub use route::{Route, origin_url, route};
 
 /// Crate version, used in generated headers.

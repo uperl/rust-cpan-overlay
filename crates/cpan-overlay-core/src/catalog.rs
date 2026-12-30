@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{self, Archive, Backend, Manifest};
+use crate::manifest::{self, Archive, Backend, Backends, Manifest};
 use crate::{Error, origin_url, sha256_hex};
 
 /// The only catalog version this build understands.
@@ -41,7 +41,7 @@ pub struct Catalog {
     pub namespace: String,
     /// Independent of the manifest's backends.
     #[serde(default, deserialize_with = "manifest::unique_backends")]
-    pub backends: BTreeMap<String, Backend>,
+    pub backends: Backends,
     pub artifacts: Vec<Artifact>,
 }
 
@@ -404,6 +404,22 @@ impl Catalog {
             )));
         }
         Self::from_json(&json)
+    }
+}
+
+/// What clients are told: `withdrawn on 2026-12-01 (security): <note>`.
+impl std::fmt::Display for Withdrawn {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let category = match self.category {
+            Category::Security => "security",
+            Category::Legal => "legal",
+            Category::Other => "other",
+        };
+        write!(f, "withdrawn on {} ({category})", self.date)?;
+        match &self.note {
+            Some(note) => write!(f, ": {note}"),
+            None => Ok(()),
+        }
     }
 }
 

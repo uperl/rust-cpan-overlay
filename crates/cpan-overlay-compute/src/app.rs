@@ -5,9 +5,11 @@ use std::io::{Read, Write};
 use std::time::Duration;
 
 use cpan_overlay_core::index::SuppressedPackages;
-use cpan_overlay_core::manifest::{Backend, Delivery, Distribution, Manifest};
+use cpan_overlay_core::manifest::{Backend, Backends, Delivery, Manifest};
 use cpan_overlay_core::redirect::{self, FollowError, Followed, Hop, Reply, Target, Url};
-use cpan_overlay_core::{Route, checksums, home, index, origin_url, sha256_hex};
+use cpan_overlay_core::{
+    Lookup, Route, Source, Stored, checksums, home, index, lookup, origin_url, sha256_hex,
+};
 use fastly::backend::{Backend as FastlyBackend, BackendCreationError};
 use fastly::cache::{core as cache_core, simple as cache};
 use fastly::http::{Method, StatusCode, header};
@@ -62,15 +64,24 @@ pub fn handle(req: Request) -> Response {
     };
     let head = req.get_method() == Method::HEAD;
     let path = req.get_path().to_string();
+    // The catalog isn't read yet.
+    let source = Source::Legacy;
     let mut resp = match cpan_overlay_core::route(&config.manifest, req.get_method_str(), &path) {
         Route::Home => html(home::render(
             &config.manifest,
             suppressed_packages(&config).as_ref(),
         )),
         Route::Index { compressed } => serve_index(&config, &req, compressed),
-        Route::Checksums => text(StatusCode::OK, &checksums::render(&config.manifest)),
-        Route::Artifact(d) => serve_artifact(&config.manifest, d, &req),
-        Route::Sha256(d) => text(StatusCode::OK, &d.sha256_line()),
+        Route::Checksums => match checksums::render(&config.manifest, &source) {
+            Ok(body) => text(StatusCode::OK, &body),
+            Err(why) => catalog_unavailable(&why),
+        },
+        Route::Archive(path) => serve_published(&config.manifest, &source, &path, |d| {
+            serve_artifact(d, &req)
+        }),
+        Route::Sha256(path) => serve_published(&config.manifest, &source, &path, |d| {
+            text(StatusCode::OK, &d.sha256_line())
+        }),
         Route::Upstream(p) => serve_upstream(&config.manifest, p, &req),
         Route::NotFound => text(StatusCode::NOT_FOUND, "not found\n"),
         Route::MethodNotAllowed => text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n")
@@ -256,7 +267,7 @@ fn build_index(manifest: &Manifest) -> Result<Built, fastly::Error> {
     let (_, base_url) = http_backend(manifest, name)
         .ok_or_else(|| fastly::Error::msg("upstream backend is not http"))?;
     let url = format!("{base_url}/modules/02packages.details.txt.gz");
-    let resp = fetch(manifest, name, &Method::GET, &url, None)
+    let resp = fetch(&manifest.backends, name, &Method::GET, &url, None)
         .map_err(|e| fastly::Error::msg(format!("upstream index: {e}")))?;
     if resp.status != 200 {
         return Err(fastly::Error::msg(format!(
@@ -309,15 +320,39 @@ fn http_backend<'a>(manifest: &'a Manifest, name: &'a str) -> Option<(&'a str, &
     }
 }
 
-fn serve_artifact(manifest: &Manifest, d: &Distribution, req: &Request) -> Response {
-    match manifest.backends.get(&d.backend) {
+/// Answer for a path in the overlay namespace, with `found` if it is there.
+fn serve_published(
+    manifest: &Manifest,
+    source: &Source,
+    path: &str,
+    found: impl FnOnce(&Stored) -> Response,
+) -> Response {
+    match lookup(manifest, source, path) {
+        Lookup::Found(d) => found(&d),
+        Lookup::Withdrawn(w) => text(StatusCode::GONE, &format!("{w}\n")),
+        Lookup::NotFound => text(StatusCode::NOT_FOUND, "not found\n"),
+        Lookup::Unavailable(why) => catalog_unavailable(&why),
+    }
+}
+
+fn catalog_unavailable(why: &str) -> Response {
+    eprintln!("catalog unavailable: {why}");
+    text(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the overlay catalog is unavailable\n",
+    )
+}
+
+/// Without the manifest, whose backends may not be the ones `d` refers to.
+fn serve_artifact(d: &Stored, req: &Request) -> Response {
+    match d.backends.get(d.backend) {
         Some(Backend::Http {
             base_url, delivery, ..
         }) => {
-            let url = origin_url(base_url, &d.object, None);
+            let url = origin_url(base_url, d.object, None);
             match delivery {
                 Delivery::Redirect => redirect(&url),
-                Delivery::Proxy => proxy(manifest, &d.backend, &url, req, true),
+                Delivery::Proxy => proxy(d.backends, d.backend, &url, req, true),
             }
         }
         Some(Backend::Kv { store }) => serve_kv(store, d),
@@ -325,7 +360,7 @@ fn serve_artifact(manifest: &Manifest, d: &Distribution, req: &Request) -> Respo
     }
 }
 
-fn serve_kv(store: &str, d: &Distribution) -> Response {
+fn serve_kv(store: &str, d: &Stored) -> Response {
     let store_handle = match KVStore::open(store) {
         Ok(Some(s)) => s,
         Ok(None) => {
@@ -337,11 +372,11 @@ fn serve_kv(store: &str, d: &Distribution) -> Response {
             return text(StatusCode::BAD_GATEWAY, "artifact store unavailable\n");
         }
     };
-    match store_handle.lookup(&d.object) {
+    match store_handle.lookup(d.object) {
         Ok(mut found) => {
             let body = found.take_body();
             let mut resp = Response::from_status(StatusCode::OK)
-                .with_header(header::CONTENT_TYPE, content_type(&d.path))
+                .with_header(header::CONTENT_TYPE, content_type(d.path))
                 .with_header(header::ETAG, format!("\"{}\"", &d.sha256[..32]))
                 .with_header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
                 .with_body(body);
@@ -376,15 +411,15 @@ fn serve_upstream(manifest: &Manifest, path: &str, req: &Request) -> Response {
     let url = origin_url(base_url, path, req.get_query_str());
     match delivery {
         Delivery::Redirect => redirect(&url),
-        Delivery::Proxy => proxy(manifest, name, &url, req, false),
+        Delivery::Proxy => proxy(&manifest.backends, name, &url, req, false),
     }
 }
 
 /// Fetch `url` from `backend` and stream it back. For overlay artifacts
 /// (`custom`), any failure is a 502: an indexed custom artifact that cannot
 /// be fetched is a fault, not a "not found".
-fn proxy(manifest: &Manifest, backend: &str, url: &str, req: &Request, custom: bool) -> Response {
-    let fetched = match fetch(manifest, backend, req.get_method(), url, Some(req)) {
+fn proxy(backends: &Backends, backend: &str, url: &str, req: &Request, custom: bool) -> Response {
+    let fetched = match fetch(backends, backend, req.get_method(), url, Some(req)) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("backend {backend}: {e}");
@@ -432,13 +467,13 @@ fn proxy(manifest: &Manifest, backend: &str, url: &str, req: &Request, custom: b
 /// `Authorization` or `Cookie`). The final response is returned whatever its
 /// status; redirect responses that are not followed are errors.
 fn fetch(
-    manifest: &Manifest,
+    backends: &Backends,
     name: &str,
     method: &Method,
     url: &str,
     client: Option<&Request>,
 ) -> Result<Followed<Response>, FollowError<fastly::Error>> {
-    let (base_url, policy) = match manifest.backends.get(name) {
+    let (base_url, policy) = match backends.get(name) {
         Some(Backend::Http {
             base_url,
             redirects,
