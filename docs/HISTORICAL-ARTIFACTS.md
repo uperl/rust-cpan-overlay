@@ -1,7 +1,7 @@
 # Historical artifacts — Design Proposal
 
 **Issue:** [#3](https://github.com/uperl/rust-cpan-overlay/issues/3)  
-**Status:** Accepted; the server side and the tool to migrate, publish, withdraw and move are implemented; the client tests and release metadata documents are not  
+**Status:** Accepted; the server side and the tool to migrate, publish, withdraw and move are implemented; the release metadata documents are not  
 **Date:** 2026-12-29
 
 ## 1. Problem
@@ -59,7 +59,8 @@ None of the four is listed in its author's current `CHECKSUMS`, so being able to
 download a historical public release doesn't mean that clients can verify it
 (section 5.3).
 
-**Clients** (from their source, not from test runs):
+**Clients** (from their source, and confirmed by `examples/viceroy/test-clients.py` with
+cpanm 1.7049 and Carton 1.0.35):
 
 - `cpanm --verify` fails if the archive isn't listed in `CHECKSUMS`. A
   historical `LOCAL` archive must therefore be listed, unlike on PAUSE.
@@ -67,7 +68,11 @@ download a historical public release doesn't mean that clients can verify it
   mirror, then `backpan.perl.org`. After an overlay failure it asks public
   mirrors for the same path. The reserved `LOCAL` namespace is what stops that
   finding other bytes. An overlay with a *real* PAUSE ID as its namespace
-  doesn't have this protection.
+  doesn't have this protection: Carton installs what a public mirror has there. A
+  snapshot has no digests to notice that. The same goes for an ID that isn't
+  registered yet. With any namespace, `LOCAL` included, the mirrors learn the path, and so the
+  name and version of a private distribution, over plain HTTP. This happens after
+  every failed download, such as in an outage, and not only after a withdrawal.
 
 **Platform.**
 

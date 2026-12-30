@@ -654,13 +654,14 @@ def run(f):
         world.close()
 
 
-if __name__ == "__main__":
-    if not WASM.exists():
-        sys.exit(f"{WASM} not found: build it first, as described in this script")
-    if not TOOL.exists():
-        sys.exit(f"{TOOL} not found: build it first, as described in this script")
+def main(tests, needs):
+    """Run these tests, or those named on the command line. `needs` are files."""
+    global VICEROY
+    for file in needs:
+        if not file.exists():
+            sys.exit(f"{file} not found: build it first, as described in this script")
     VICEROY = find_viceroy()
-    chosen = [t for t in TESTS if not sys.argv[1:] or t.__name__ in sys.argv[1:]]
+    chosen = [t for t in tests if not sys.argv[1:] or t.__name__ in sys.argv[1:]]
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
         for name, error, note, seconds in pool.map(run, chosen):
@@ -670,3 +671,7 @@ if __name__ == "__main__":
                 print(error)
     print(f"{len(chosen) - failed} passed, {failed} failed")
     sys.exit(1 if failed or not chosen else 0)
+
+
+if __name__ == "__main__":
+    main(TESTS, [WASM, TOOL])
