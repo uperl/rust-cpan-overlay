@@ -163,10 +163,12 @@ A validator compares the old catalog, the new catalog and the manifest, and
 rejects a violation before publication. The server can't enforce history, since
 it sees only the current catalog.
 
-The validator also compares a manifest with the generations in the Config Store. A
+The validator also compares a manifest or a catalog with the generations in the
+Config Store. The first catalog has every release in any of them, with the same
+identity. A
 Fastly backend that the active generation uses keeps its origin, and so does one that
-only older generations use. In `legacy` mode this covers all backends of the
-manifests, and otherwise the upstream backend and those it redirects to. Generations
+only older generations use. In `legacy` mode or without a catalog this covers all
+backends of the manifests, and otherwise the upstream backend and those it redirects to. Generations
 that have been deleted can't be compared, so choose a new name when in doubt.
 
 ### 4.2 Namespace
@@ -440,6 +442,11 @@ These checks catch mistakes, but don't replace serialization:
 | 4 | `catalog_<N+1>` exists, not in use | Once no publisher is running: finish if it is complete and still valid, otherwise delete it and start again |
 | 5 or 6 | Artifact available, not indexed | Continue from step 6 |
 | 7, before the switch | Unused manifest generation | Switch to it if still valid, or delete it |
+
+During a publication, both catalogs, all manifest generations and any new one must fit in
+the Config Store together, so the validator counts the entries that this takes, out of 500. If they
+don't fit before the first catalog, make the backfill first: old generations can then be
+deleted once there is a copy of them.
 
 Delete catalog N only after N+1 has propagated. Keep a private backup of every
 catalog, as Fastly keeps no history of a Config Store.

@@ -27,7 +27,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use cpan_overlay_core::catalog::{Artifact, Availability, Catalog};
+use cpan_overlay_core::catalog::{Artifact, Availability, Catalog, MAX_ENTRIES};
 use cpan_overlay_core::manifest::{Backend, Delivery, Manifest};
 use cpan_overlay_core::publish::{self, Change, Settings, State};
 use cpan_overlay_core::redirect::{self, Hop, Reply, Url};
@@ -125,10 +125,12 @@ fn run(args: &[String]) -> Result<String, Problems> {
     let catalog = single(option("--catalog"))?
         .map(|f| read_catalog(&f))
         .transpose()?;
+    let mut manifest_json = None;
     let manifest = match (single(option("--manifest"))?, single(option("--activate"))?) {
         (Some(_), Some(_)) => return Err(usage()),
         (Some(f), None) => {
-            Some(Manifest::from_json(&read(&f)?).map_err(|e| vec![format!("{f}: {e}")])?)
+            let json = manifest_json.insert(read(&f)?);
+            Some(Manifest::from_json(json).map_err(|e| vec![format!("{f}: {e}")])?)
         }
         (None, Some(g)) => Some(
             state
@@ -142,13 +144,17 @@ fn run(args: &[String]) -> Result<String, Problems> {
     let change = Change {
         catalog: catalog.as_ref(),
         manifest: manifest.as_ref(),
+        manifest_json: manifest_json.as_deref(),
     };
     let checked = publish::check(&state, &change);
     notes(&checked.notes);
     if !checked.problems.is_empty() {
         return Err(checked.problems);
     }
-    Ok("ok\n".into())
+    Ok(format!(
+        "ok: at most {} of {MAX_ENTRIES} Config Store entries\n",
+        checked.entries
+    ))
 }
 
 fn notes(notes: &[String]) {

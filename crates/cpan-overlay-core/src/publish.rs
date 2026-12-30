@@ -24,11 +24,7 @@ impl Settings {
     /// object with all keys and values, as Viceroy uses.
     pub fn from_json(text: &str) -> Result<Self, String> {
         #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Format {
-            List(Vec<Item>),
-            Object(BTreeMap<String, String>),
-        }
+        struct Object(#[serde(deserialize_with = "unique_settings")] BTreeMap<String, String>);
         #[derive(Deserialize)]
         struct Item {
             item_key: String,
@@ -36,20 +32,20 @@ impl Settings {
             #[serde(default)]
             deleted_at: Option<String>,
         }
-        let format = serde_json::from_str(text).map_err(|_| {
-            "the settings are neither a list of Config Store entries nor an object with string values"
-        })?;
+        if !text.trim_start().starts_with('[') {
+            return match serde_json::from_str(text) {
+                Ok(Object(all)) => Ok(Settings(all)),
+                Err(e) => Err(format!("not an object with settings: {e}")),
+            };
+        }
+        let items: Vec<Item> = serde_json::from_str(text)
+            .map_err(|e| format!("not a list of Config Store entries: {e}"))?;
         let mut all = BTreeMap::new();
-        match format {
-            Format::Object(o) => all = o,
-            Format::List(items) => {
-                for i in items.into_iter().filter(|i| i.deleted_at.is_none()) {
-                    if all.contains_key(&i.item_key) {
-                        return Err(format!("the settings have two values for {}", i.item_key));
-                    }
-                    all.insert(i.item_key, i.item_value);
-                }
+        for i in items.into_iter().filter(|i| i.deleted_at.is_none()) {
+            if all.contains_key(&i.item_key) {
+                return Err(format!("duplicate setting {:?}", i.item_key));
             }
+            all.insert(i.item_key, i.item_value);
         }
         Ok(Settings(all))
     }
@@ -78,6 +74,12 @@ impl Settings {
     }
 }
 
+fn unique_settings<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    manifest::unique(de, "setting")
+}
+
 /// What an overlay has now.
 #[derive(Debug, Clone)]
 pub struct State {
@@ -88,6 +90,10 @@ pub struct State {
     pub manifests: BTreeMap<String, Manifest>,
     /// The current catalog, also if the mode is `legacy`.
     pub catalog: Option<Catalog>,
+    /// The number of the catalog, or 0.
+    number: u32,
+    /// Every key in the Config Store, also of generations that are ignored.
+    keys: BTreeSet<String>,
 }
 
 impl State {
@@ -123,8 +129,9 @@ impl State {
             p.push(format!("the active generation {active} is missing"));
         }
 
-        let mut catalog = None;
-        if settings.0.contains_key(catalog::POINTER_KEY) {
+        let (mut catalog, mut number) = (None, 0);
+        if let Some(pointer) = settings.0.get(catalog::POINTER_KEY) {
+            number = catalog::parse_number(pointer).unwrap_or_default();
             match published::load_required(get) {
                 Ok(c) => catalog = Some(c),
                 Err(e) => p.push(e),
@@ -146,7 +153,67 @@ impl State {
             active,
             manifests,
             catalog,
+            number,
+            keys: settings.0.keys().cloned().collect(),
         })
+    }
+
+    /// The Fastly backends that requests go to because of `manifest`: those
+    /// for the upstream, and also those for artifacts unless the catalog has
+    /// taken over.
+    fn fastly_backends(&self, manifest: &Manifest) -> Origins {
+        let p = &mut Vec::new(); // A valid manifest has no conflicts.
+        if self.mode == CatalogMode::Legacy || self.catalog.is_none() {
+            manifest::origins(&manifest.backends, p)
+        } else {
+            let upstream = manifest.backends.get_key_value(&manifest.upstream.backend);
+            manifest::origins(upstream, p)
+        }
+    }
+
+    /// Whether the generations contradict that a Fastly backend has this
+    /// origin. If the active one uses it, that is right. Otherwise an older one
+    /// may still say.
+    fn check_origin(&self, name: &str, origin: &String) -> Result<(), String> {
+        let in_active = self
+            .manifests
+            .get(&self.active)
+            .and_then(|m| self.fastly_backends(m).remove(name));
+        let known: BTreeSet<String> = match in_active {
+            Some(origin) => [origin].into(),
+            None => self
+                .manifests
+                .values()
+                .filter_map(|m| self.fastly_backends(m).remove(name))
+                .collect(),
+        };
+        match known.first() {
+            Some(was) if !known.contains(origin) => Err(format!(
+                "backend {name} can't change from {was} to {origin}; use a new name"
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// How many entries the Config Store needs while `change` is published.
+    /// Until everything has propagated, nothing is deleted.
+    fn entries(&self, change: &Change) -> usize {
+        let mut keys = self.keys.clone();
+        if let Some(packed) = change.catalog.and_then(|c| c.pack(1, None).ok()) {
+            let number = self.number.saturating_add(1);
+            keys.insert(catalog::MODE_KEY.into());
+            keys.insert(catalog::POINTER_KEY.into());
+            keys.insert(catalog::header_key(number));
+            keys.extend((0..packed.parts.len()).map(|i| catalog::part_key(number, i)));
+        }
+        // Under a new name, and with a `_parts` entry if it is split.
+        let new = change.manifest_json.map_or(0, |json| {
+            match json.chars().count().div_ceil(catalog::MAX_PART_LEN) {
+                0 | 1 => 1,
+                parts => parts + 1,
+            }
+        });
+        keys.len() + new
     }
 
     /// All generations, the active one first and then the newest, as far as
@@ -287,11 +354,14 @@ pub fn backfill(state: &State) -> Result<Backfill, Vec<String>> {
     catalog.validate().map_err(problems)?;
     let change = Change {
         catalog: Some(&catalog),
-        manifest: None,
+        ..Change::default()
     };
-    let checked = check(state, &change);
+    let checked = check_rules(state, &change);
     done(checked.problems)?;
     notes.extend(checked.notes);
+    // Not an error here: the generations that make it too full may be deleted,
+    // but only now that their releases are known.
+    notes.extend(check_entries(checked.entries, state));
     Ok(Backfill { catalog, notes })
 }
 
@@ -319,6 +389,9 @@ pub struct Change<'a> {
     pub catalog: Option<&'a Catalog>,
     /// A new manifest, or an old one to go back to.
     pub manifest: Option<&'a Manifest>,
+    /// The text of a new manifest as it will be stored. `None` for one that is
+    /// in the Config Store already.
+    pub manifest_json: Option<&'a str>,
 }
 
 /// The outcome of [`check`].
@@ -328,6 +401,9 @@ pub struct Checked {
     pub problems: Vec<String>,
     /// What it would mean for the other generations.
     pub notes: Vec<String>,
+    /// How many entries the Config Store has while this is published, of
+    /// [`catalog::MAX_ENTRIES`].
+    pub entries: usize,
 }
 
 /// Check that an overlay may be changed like this. Without a change, check
@@ -336,17 +412,53 @@ pub struct Checked {
 /// The catalog is published before the manifest, so a new one also has to
 /// match the manifest that is active until then.
 pub fn check(state: &State, change: &Change) -> Checked {
+    let mut checked = check_rules(state, change);
+    checked
+        .problems
+        .extend(check_entries(checked.entries, state));
+    checked
+}
+
+fn check_entries(entries: usize, state: &State) -> Option<String> {
+    (entries > catalog::MAX_ENTRIES).then(|| {
+        format!(
+            "publishing this needs {entries} Config Store entries, {} more than now, but the \
+             limit is {}; first delete old generations (and keep a copy)",
+            entries - state.keys.len(),
+            catalog::MAX_ENTRIES
+        )
+    })
+}
+
+/// Everything but whether it fits.
+fn check_rules(state: &State, change: &Change) -> Checked {
     let mut p = Vec::new();
     if let Some(new) = change.catalog {
-        if let Some(old) = &state.catalog {
-            p.extend(
+        match &state.catalog {
+            Some(old) => p.extend(
                 new.check_successor(old)
                     .err()
                     .map(problems)
                     .unwrap_or_default(),
-            );
+            ),
+            None => p.extend(against_releases(new, state)),
         }
-        // Whether it fits. The number doesn't matter for that.
+        // Names in the current catalog are fixed already, and those in the
+        // active manifest are compared with it below.
+        let mut fixed = state
+            .catalog
+            .as_ref()
+            .map(|c| c.origins(&mut p))
+            .unwrap_or_default();
+        if let Some(active) = state.manifests.get(&state.active) {
+            fixed.extend(state.fastly_backends(active));
+        }
+        for (name, origin) in new.origins(&mut p) {
+            if !fixed.contains_key(&name) {
+                p.extend(state.check_origin(&name, &origin).err());
+            }
+        }
+        // Whether it can be stored at all. The number doesn't matter for that.
         p.extend(new.pack(1, None).err().map(problems).unwrap_or_default());
     }
     let catalog = change.catalog.or(state.catalog.as_ref());
@@ -368,13 +480,13 @@ pub fn check(state: &State, change: &Change) -> Checked {
         && (change.catalog.is_some() || change.manifest.is_none())
     {
         p.extend(
-            against_catalog(active, catalog)
+            against_catalog(active, state, catalog)
                 .into_iter()
                 .map(|e| format!("active generation {}: {e}", state.active)),
         );
     }
     if let Some(new) = change.manifest {
-        p.extend(against_catalog(new, catalog));
+        p.extend(against_catalog(new, state, catalog));
         p.extend(against_history(new, state, catalog));
     }
 
@@ -383,7 +495,7 @@ pub fn check(state: &State, change: &Change) -> Checked {
         if generation == state.active || Some(manifest) == change.manifest {
             continue;
         }
-        let mut why = against_catalog(manifest, catalog);
+        let mut why = against_catalog(manifest, state, catalog);
         why.extend(against_history(manifest, state, catalog));
         if !why.is_empty() {
             notes.push(format!(
@@ -392,14 +504,79 @@ pub fn check(state: &State, change: &Change) -> Checked {
             ));
         }
     }
-    Checked { problems: p, notes }
+    Checked {
+        problems: p,
+        notes,
+        entries: state.entries(change),
+    }
 }
 
-fn against_catalog(manifest: &Manifest, catalog: Option<&Catalog>) -> Vec<String> {
-    catalog
-        .and_then(|c| c.check_manifest(manifest).err())
+/// Whether the first catalog has every release there is a record of. Later
+/// ones can't lose any.
+fn against_releases(catalog: &Catalog, state: &State) -> Vec<String> {
+    let mut p = Vec::new();
+    // The active generation is checked anyway.
+    for (generation, manifest) in state.by_preference() {
+        if generation == state.active {
+            continue;
+        }
+        if manifest.namespace != catalog.namespace {
+            p.push(format!(
+                "the namespace is {}, but {} in generation {generation}",
+                catalog.namespace, manifest.namespace
+            ));
+            continue;
+        }
+        for d in manifest.releases() {
+            let Some(a) = catalog.artifact_by_path(&d.path) else {
+                p.push(format!(
+                    "{} from generation {generation} is not in the first catalog",
+                    d.path
+                ));
+                continue;
+            };
+            for (field, new, was) in [
+                ("sha256", &a.sha256, &d.sha256),
+                ("name", &a.name, &d.name),
+                ("version", &a.version, &d.version),
+            ] {
+                if new != was {
+                    p.push(format!(
+                        "{} has {field} {new} in the first catalog, but {was} in generation {generation}",
+                        d.path
+                    ));
+                }
+            }
+        }
+    }
+    p
+}
+
+fn against_catalog(manifest: &Manifest, state: &State, catalog: Option<&Catalog>) -> Vec<String> {
+    let Some(catalog) = catalog else {
+        return Vec::new();
+    };
+    let mut p = catalog
+        .check_manifest(manifest)
+        .err()
         .map(problems)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // That covers only the upstream, but artifacts may still be served from the
+    // manifest's own backends, and the Fastly backends are the same.
+    let upstream = manifest.backends.get_key_value(&manifest.upstream.backend);
+    let upstream = manifest::origins(upstream, &mut p);
+    let ours = catalog.origins(&mut p);
+    for (name, theirs) in state.fastly_backends(manifest) {
+        if let Some(ours) = ours.get(&name)
+            && *ours != theirs
+            && !upstream.contains_key(&name)
+        {
+            p.push(format!(
+                "backend {name} is {theirs} in the manifest, but {ours} in the catalog"
+            ));
+        }
+    }
+    p
 }
 
 /// What a manifest may not change compared with the generations there are.
@@ -415,29 +592,8 @@ fn against_history(manifest: &Manifest, state: &State, catalog: Option<&Catalog>
         ));
     }
 
-    // A Fastly backend has the origin that the active manifest gives it. For a
-    // name that it doesn't use, an older manifest may still say.
-    let new = fastly_backends(manifest, state.mode, &mut p);
-    let now = fastly_backends(active, state.mode, &mut Vec::new());
-    let old: Vec<Origins> = state
-        .manifests
-        .values()
-        .map(|m| fastly_backends(m, state.mode, &mut Vec::new()))
-        .collect();
-    for (name, origin) in &new {
-        let known: BTreeSet<&String> = match now.get(name) {
-            Some(origin) => [origin].into(),
-            None => old.iter().filter_map(|o| o.get(name)).collect(),
-        };
-        // `manifest` can be one of the old ones itself, and then this is
-        // about whether it agrees with the active one.
-        if let Some(was) = known.first()
-            && !known.contains(origin)
-        {
-            p.push(format!(
-                "backend {name} can't change from {was} to {origin}; use a new name"
-            ));
-        }
+    for (name, origin) in state.fastly_backends(manifest) {
+        p.extend(state.check_origin(&name, &origin).err());
     }
 
     // The catalog knows better, if there is one.
@@ -456,18 +612,6 @@ fn against_history(manifest: &Manifest, state: &State, catalog: Option<&Catalog>
         }
     }
     p
-}
-
-/// The Fastly backends that requests go to because of this manifest: all of
-/// them in legacy mode, and otherwise those for the upstream.
-fn fastly_backends(manifest: &Manifest, mode: CatalogMode, p: &mut Vec<String>) -> Origins {
-    match mode {
-        CatalogMode::Legacy => manifest::origins(&manifest.backends, p),
-        CatalogMode::Required => manifest::origins(
-            manifest.backends.get_key_value(&manifest.upstream.backend),
-            p,
-        ),
-    }
 }
 
 /// Compare a stored archive with everything the catalog says about it.
@@ -599,8 +743,14 @@ mod tests {
         for v in [json!({"active": "1"}), json!([item, deleted])] {
             assert_eq!(Settings::from_json(&v.to_string()).unwrap(), want);
         }
-        let err = Settings::from_json(&json!([item, item]).to_string()).unwrap_err();
-        assert!(err.contains("two values for active"), "{err}");
+        // As text: a `Value` would drop the first of the two.
+        for twice in [
+            json!([item, item]).to_string(),
+            r#"{"active": "1", "catalog": "1", "active": "2"}"#.to_string(),
+        ] {
+            let err = Settings::from_json(&twice).unwrap_err();
+            assert!(err.contains("duplicate setting \"active\""), "{err}");
+        }
         for bad in ["", "3", r#"{"active": 1}"#, r#"[{"Key": "active"}]"#] {
             Settings::from_json(bad).unwrap_err();
         }
@@ -794,6 +944,14 @@ mod tests {
         );
     }
 
+    #[track_caller]
+    fn fine(checked: &Checked) {
+        assert_eq!(
+            (&checked.problems[..], &checked.notes[..]),
+            (&[][..], &[][..])
+        );
+    }
+
     fn check_manifest(s: &State, m: &Value) -> Checked {
         let m = parsed(m);
         let manifest = Some(&m);
@@ -809,9 +967,9 @@ mod tests {
     #[test]
     fn a_manifest_without_a_catalog() {
         let s = state("2", &[("1", &tools("0.01")), ("2", &tools("0.02"))]);
-        assert_eq!(check(&s, &Change::default()), Checked::default());
-        assert_eq!(check_manifest(&s, &tools("0.03")), Checked::default());
-        assert_eq!(check_manifest(&s, &tools("0.01")), Checked::default());
+        fine(&check(&s, &Change::default()));
+        fine(&check_manifest(&s, &tools("0.03")));
+        fine(&check_manifest(&s, &tools("0.01")));
 
         // A path that only an older generation has.
         let mut m = tools("0.01");
@@ -841,11 +999,11 @@ mod tests {
         let want =
             "backend cpan can't change from https://cpan.metacpan.org to https://www.cpan.org";
         contains(&check_manifest(&s, &reused).problems, want);
-        assert_eq!(check_manifest(&s, &second), Checked::default());
+        fine(&check_manifest(&s, &second));
         // Also when the active generation doesn't use it.
         let s = state("2", &[("1", &first), ("2", &second)]);
         contains(&check_manifest(&s, &reused).problems, want);
-        assert_eq!(check_manifest(&s, &first), Checked::default());
+        fine(&check_manifest(&s, &first));
 
         // If it did change, the active generation is right.
         let s = state("3", &[("1", &first), ("3", &reused)]);
@@ -881,7 +1039,7 @@ mod tests {
         contains(&check_manifest(&legacy, &m).problems, "backend github");
         s.0.insert("catalog_mode".into(), "required".into());
         let required = State::load(&s, &[]).unwrap();
-        assert_eq!(check_manifest(&required, &m), Checked::default());
+        fine(&check_manifest(&required, &m));
     }
 
     #[test]
@@ -899,7 +1057,7 @@ mod tests {
         publish(&mut s, &first);
         s.0.insert("catalog_mode".into(), "required".into());
         let s = State::load(&s, &[]).unwrap();
-        assert_eq!(check(&s, &Change::default()), Checked::default());
+        fine(&check(&s, &Change::default()));
 
         // A new release needs a new catalog, but not the other way round.
         let new = tools("0.03");
@@ -910,15 +1068,37 @@ mod tests {
             .push(artifact(parsed(&new).releases().nth(1).unwrap()));
         let (catalog, m) = (Some(&second), parsed(&new));
         let manifest = None;
-        assert_eq!(check(&s, &Change { catalog, manifest }), Checked::default());
+        fine(&check(
+            &s,
+            &Change {
+                catalog,
+                manifest,
+                manifest_json: None,
+            },
+        ));
         let manifest = Some(&m);
-        assert_eq!(check(&s, &Change { catalog, manifest }), Checked::default());
+        fine(&check(
+            &s,
+            &Change {
+                catalog,
+                manifest,
+                manifest_json: None,
+            },
+        ));
 
         // A catalog without the old releases.
         let mut lost = second.clone();
         lost.artifacts.remove(1);
         let catalog = Some(&lost);
-        let problems = check(&s, &Change { catalog, manifest }).problems;
+        let problems = check(
+            &s,
+            &Change {
+                catalog,
+                manifest,
+                manifest_json: None,
+            },
+        )
+        .problems;
         contains(
             &problems,
             "0.01.tar.gz: a published artifact can't be removed",
@@ -938,13 +1118,28 @@ mod tests {
         };
         let old = withdraw(1);
         let catalog = Some(&old);
-        let checked = check(&s, &Change { catalog, manifest });
+        let checked = check(
+            &s,
+            &Change {
+                catalog,
+                manifest,
+                manifest_json: None,
+            },
+        );
         assert_eq!(checked.problems, [""; 0]);
         contains(&checked.notes, "generation 1 can't be activated again");
         let rollback = &s.manifests["1"];
         let manifest = Some(rollback);
         contains(
-            &check(&s, &Change { catalog, manifest }).problems,
+            &check(
+                &s,
+                &Change {
+                    catalog,
+                    manifest,
+                    manifest_json: None,
+                },
+            )
+            .problems,
             "0.01.tar.gz is withdrawn",
         );
         // The new manifest doesn't select it, but the active one still does.
@@ -952,7 +1147,15 @@ mod tests {
         let catalog = Some(&current);
         let manifest = Some(&m);
         contains(
-            &check(&s, &Change { catalog, manifest }).problems,
+            &check(
+                &s,
+                &Change {
+                    catalog,
+                    manifest,
+                    manifest_json: None,
+                },
+            )
+            .problems,
             "active generation 2: distribution Personal-Tools",
         );
 
@@ -960,9 +1163,207 @@ mod tests {
         legacy.mode = CatalogMode::Legacy;
         let catalog = Some(&old);
         contains(
-            &check(&legacy, &Change { catalog, manifest }).problems,
+            &check(
+                &legacy,
+                &Change {
+                    catalog,
+                    manifest,
+                    manifest_json: None,
+                },
+            )
+            .problems,
             "still serve withdrawn artifacts",
         );
+    }
+
+    fn check_catalog(s: &State, c: &Catalog) -> Checked {
+        let catalog = Some(c);
+        check(
+            s,
+            &Change {
+                catalog,
+                ..Change::default()
+            },
+        )
+    }
+
+    #[test]
+    fn the_first_catalog_has_every_release() {
+        let s = state("2", &[("1", &tools("0.01")), ("2", &tools("0.02"))]);
+        let full = backfill(&s).unwrap().catalog;
+        fine(&check_catalog(&s, &full));
+
+        let mut c = full.clone();
+        c.artifacts.remove(1);
+        c.check_manifest(&s.manifests["2"]).unwrap();
+        contains(
+            &check_catalog(&s, &c).problems,
+            "0.01.tar.gz from generation 1 is not in the first catalog",
+        );
+        let mut c = full.clone();
+        c.artifacts[1].sha256 = "0".repeat(64);
+        contains(&check_catalog(&s, &c).problems, "has sha256 0000");
+        // The same path, read in another way.
+        let mut old = tools("1.2-3");
+        let read = |v: &mut Value, name: &str, version: &str| {
+            v["name"] = name.into();
+            v["version"] = version.into();
+        };
+        let d = &mut old["distributions"][1];
+        d["path"] = "L/LO/LOCAL/Foo-1.2-3.tar.gz".into();
+        read(d, "Foo", "1.2-3");
+        let s = state("2", &[("1", &old), ("2", &tools("0.02"))]);
+        let mut v = serde_json::to_value(backfill(&s).unwrap().catalog).unwrap();
+        read(&mut v["artifacts"][0], "Foo-1.2", "3");
+        let c = Catalog::from_json(&v.to_string()).unwrap();
+        let problems = check_catalog(&s, &c).problems;
+        contains(
+            &problems,
+            "has name Foo-1.2 in the first catalog, but Foo in",
+        );
+        contains(
+            &problems,
+            "has version 3 in the first catalog, but 1.2-3 in",
+        );
+
+        // Without the generation that has it, there is nothing to miss.
+        let mut c = full.clone();
+        c.artifacts.remove(1);
+        let all = settings("2", &[("1", &tools("0.01")), ("2", &tools("0.02"))]);
+        let s = State::load(&all, &["1".into()]).unwrap();
+        fine(&check_catalog(&s, &c));
+    }
+
+    #[test]
+    fn a_catalog_keeps_the_origins_of_backends() {
+        // Only the older generation uses `old`, directly or for redirects.
+        let mut direct = manifest();
+        direct["backends"]["old"] = json!({"type": "http", "base_url": "https://old.example"});
+        let mut redirect = manifest();
+        redirect["backends"]["cpan"]["redirects"] =
+            json!({"allow": [{"host": "old.example", "backend": "old"}]});
+        for older in [direct, redirect] {
+            let s = state("2", &[("1", &older), ("2", &manifest())]);
+            let first = backfill(&s).unwrap().catalog;
+            let with = |field: &str, name: &str, v: Value| {
+                let mut c = serde_json::to_value(&first).unwrap();
+                c[field][name] = v;
+                check_catalog(&s, &Catalog::from_json(&c.to_string()).unwrap())
+            };
+            let backend = |url: &str| json!({"type": "http", "base_url": url});
+            let want = "backend old can't change from https://old.example to https://new.example";
+            fine(&with("backends", "old", backend("https://old.example/x")));
+            let changed = with("backends", "old", backend("https://new.example"));
+            contains(&changed.problems, want);
+            let mut other = backend("https://x.example");
+            other["redirects"] = json!({"allow": [{"host": "new.example", "backend": "old"}]});
+            contains(&with("backends", "x", other).problems, want);
+            fine(&with(
+                "retired_backends",
+                "old",
+                "https://old.example".into(),
+            ));
+            let retired = with("retired_backends", "old", "https://new.example".into());
+            contains(&retired.problems, want);
+        }
+    }
+
+    #[test]
+    fn a_catalog_matches_the_backends_that_legacy_mode_uses() {
+        let mut s = settings("1", &[("1", &manifest())]);
+        let mut c = backfill(&State::load(&s, &[]).unwrap()).unwrap().catalog;
+        c.backends.insert(
+            "github".into(),
+            serde_json::from_value(json!({"type": "http", "base_url": "https://new.example"}))
+                .unwrap(),
+        );
+        c.check_manifest(&parsed(&manifest())).unwrap();
+        let want = "active generation 1: backend github is https://github.com in the manifest, \
+                    but https://new.example in the catalog";
+        contains(
+            &check_catalog(&State::load(&s, &[]).unwrap(), &c).problems,
+            want,
+        );
+        // The mode may not have been set yet.
+        s.0.remove("catalog_mode");
+        contains(
+            &check_catalog(&State::load(&s, &[]).unwrap(), &c).problems,
+            want,
+        );
+
+        // Also once it is published, and for the next manifest.
+        s.0.insert("catalog_mode".into(), "legacy".into());
+        publish(&mut s, &c);
+        let s = State::load(&s, &[]).unwrap();
+        contains(&check(&s, &Change::default()).problems, want);
+        contains(
+            &check_manifest(&s, &manifest()).problems,
+            "but https://new.example in",
+        );
+    }
+
+    #[test]
+    fn everything_must_fit_during_publication() {
+        // Three entries, or five with a catalog in one part. Plus others.
+        let full = |others: usize| {
+            let mut s = settings("1", &[("1", &manifest())]);
+            for i in 0..others {
+                s.0.insert(format!("other_{i}"), String::new());
+            }
+            s
+        };
+        let load = |s: &Settings| State::load(s, &[]).unwrap();
+        let s = load(&full(494));
+        let c = backfill(&s).unwrap().catalog;
+        let checked = check_catalog(&s, &c);
+        fine(&checked);
+        assert_eq!(checked.entries, 500);
+
+        let s = load(&full(495));
+        let want = "needs 501 Config Store entries, 3 more than now";
+        contains(&check_catalog(&s, &c).problems, want);
+        // A backfill still gives a result, since deleting comes later.
+        contains(&backfill(&s).unwrap().notes, want);
+        // Without a change there is nothing to add.
+        fine(&check(&s, &Change::default()));
+
+        // With another catalog, both are there for a while.
+        let mut big = c.clone();
+        for i in 0..200 {
+            let mut a = c.artifacts[1].clone();
+            a.version = format!("1.{i}");
+            a.path = format!("L/LO/LOCAL/Personal-Tools-1.{i}.tar.gz");
+            big.artifacts.push(a);
+        }
+        let parts = big.pack(1, None).unwrap().parts.len();
+        assert!(parts > 5);
+        let mut old = full(0);
+        publish(&mut old, &big);
+        let before = old.0.len();
+        assert_eq!(check_catalog(&load(&old), &big).entries, before + parts + 1);
+        // What an interrupted publication left is replaced.
+        old.0.insert("catalog_2_0".into(), String::new());
+        assert_eq!(check_catalog(&load(&old), &big).entries, before + parts + 1);
+        for i in 0..(500 - before - parts) {
+            old.0.insert(format!("other_{i}"), String::new());
+        }
+        contains(&check_catalog(&load(&old), &big).problems, "needs 501");
+
+        // A new manifest, in one entry or in several, unlike an old one.
+        let m = parsed(&manifest());
+        let entries = |json: Option<&str>, others: usize| {
+            let change = Change {
+                catalog: None,
+                manifest: Some(&m),
+                manifest_json: json,
+            };
+            check(&load(&full(others)), &change)
+        };
+        assert_eq!(entries(None, 0).entries, 3);
+        assert_eq!(entries(Some(&"x".repeat(8000)), 0).entries, 4);
+        assert_eq!(entries(Some(&"x".repeat(8001)), 0).entries, 6);
+        fine(&entries(Some("x"), 496));
+        contains(&entries(Some("x"), 497).problems, "needs 501");
     }
 
     #[test]

@@ -29,8 +29,11 @@ pub const POINTER_KEY: &str = "catalog";
 /// The longest value a Fastly Config Store accepts, in characters.
 pub const MAX_PART_LEN: usize = 8000;
 
-/// The most parts a header may ask for: a Config Store has 500 entries.
-pub const MAX_PARTS: usize = 500;
+/// The most entries a Fastly Config Store has.
+pub const MAX_ENTRIES: usize = 500;
+
+/// The most parts a header may ask for.
+pub const MAX_PARTS: usize = MAX_ENTRIES;
 
 /// The longest public note on a withdrawal, in characters.
 const MAX_NOTE_LEN: usize = 500;
@@ -166,7 +169,7 @@ impl Catalog {
 
     /// The origin of every Fastly backend this catalog uses, or an earlier
     /// generation used.
-    fn origins(&self, p: &mut Vec<String>) -> Origins {
+    pub(crate) fn origins(&self, p: &mut Vec<String>) -> Origins {
         let mut all = manifest::origins(&self.backends, p);
         for (name, origin) in &self.retired_backends {
             manifest::add_origin(&mut all, name, origin.clone(), p);

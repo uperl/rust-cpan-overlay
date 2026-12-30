@@ -536,12 +536,21 @@ where
     D: serde::Deserializer<'de>,
     V: Deserialize<'de>,
 {
-    struct Unique<V>(std::marker::PhantomData<V>);
+    unique(de, "backend")
+}
+
+/// Deserialize a map by name, of `what`, rejecting a repeated name.
+pub(crate) fn unique<'de, D, V>(de: D, what: &'static str) -> Result<BTreeMap<String, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    struct Unique<V>(&'static str, std::marker::PhantomData<V>);
     impl<'de, V: Deserialize<'de>> serde::de::Visitor<'de> for Unique<V> {
         type Value = BTreeMap<String, V>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a map by backend name")
+            write!(f, "a map by {} name", self.0)
         }
 
         fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -552,7 +561,7 @@ where
             let mut all = BTreeMap::new();
             while let Some(name) = map.next_key::<String>()? {
                 if all.contains_key(&name) {
-                    return Err(A::Error::custom(format!("duplicate backend {name:?}")));
+                    return Err(A::Error::custom(format!("duplicate {} {name:?}", self.0)));
                 }
                 let value = map.next_value()?;
                 all.insert(name, value);
@@ -560,7 +569,7 @@ where
             Ok(all)
         }
     }
-    de.deserialize_map(Unique(std::marker::PhantomData))
+    de.deserialize_map(Unique(what, std::marker::PhantomData))
 }
 
 /// The origin of every Fastly backend that `backends` can send a request to:
