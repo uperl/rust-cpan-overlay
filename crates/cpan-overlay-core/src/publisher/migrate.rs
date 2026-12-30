@@ -139,13 +139,29 @@ fn finish(env: &impl Environment, settings: &Settings, how: &Migration) -> Resul
 }
 
 /// Go back to `legacy`, which ignores the catalog. Only possible until something
-/// was withdrawn or moved.
+/// was withdrawn or moved. If it was done already, this waits and checks again.
 pub fn undo(env: &impl Environment, ignore: &[String], confirmed: bool) -> Result<(), Vec<String>> {
     let settings = env.list().map_err(one)?;
     let state = State::load(&settings, ignore)?;
+    let active = &state.manifests[&state.active];
+    let served = located(active, |_| true);
+    let gone = |catalog: &Catalog| -> Vec<String> {
+        let paths = catalog.artifacts.iter().map(|a| a.path.clone());
+        paths
+            .filter(|path| active.distribution_by_path(path).is_none())
+            .collect()
+    };
+    let wait = |gone: &[String]| {
+        let gone: Vec<&str> = gone.iter().map(String::as_str).collect();
+        env.propagate_undo(&served, &gone)
+    };
     if state.mode == CatalogMode::Legacy {
         env.say("the catalog is not used");
-        return Ok(());
+        return match &state.catalog {
+            // It may not be known whether that is seen everywhere.
+            Some(catalog) if confirmed => wait(&gone(catalog)),
+            _ => Ok(()),
+        };
     }
     // Whatever else is wrong, which may be the reason to go back.
     let catalog = state
@@ -178,14 +194,14 @@ pub fn undo(env: &impl Environment, ignore: &[String], confirmed: bool) -> Resul
         }
     }
     done(p)?;
-    let active = &state.manifests[&state.active];
-    env.verify(&located(active, |_| true))?;
-    for a in &catalog.artifacts {
-        if active.distribution_by_path(&a.path).is_none() {
-            env.say(&format!("note: {} will be a 404", a.path));
-        }
+    env.verify(&served)?;
+    let gone = gone(catalog);
+    for path in &gone {
+        env.say(&format!("note: {path} will be a 404"));
     }
-    set_mode(env, &settings, "legacy", confirmed)?;
+    if set_mode(env, &settings, "legacy", confirmed)? {
+        wait(&gone)?;
+    }
     Ok(())
 }
 
@@ -490,11 +506,24 @@ mod tests {
         assert!(env.logged("would set catalog_mode to legacy"));
         assert!(env.logged(&format!("{} will be a 404", path("0.01"))));
         assert_eq!(env.writes.get(), 0);
-        undo(&env, &[], true).unwrap();
+        // It waits and checks after the change, and again if that failed.
+        let waits = format!("propagate undo 2 [{:?}]", path("0.01"));
+        assert!(!env.logged("propagate undo"));
+        env.slow.set(true);
+        fails(undo(&env, &[], true), "not seen yet");
         assert_eq!(env.server().2, None);
+        let log = env.log.borrow().clone();
+        let at = |what: &str| log.iter().position(|l| l == what).expect(what);
+        assert!(at("catalog_mode is legacy") < at(&waits));
+        env.slow.set(false);
         env.writes.set(0);
+        env.log.borrow_mut().clear();
+        undo(&env, &[], false).unwrap();
+        assert!(!env.logged("propagate undo"));
         undo(&env, &[], true).unwrap();
         assert!(env.logged("the catalog is not used"));
+        assert!(env.logged(&waits));
+        assert_eq!(env.writes.get(), 0);
         // And then forward again.
         step(&env);
         assert_eq!(*env.settings.borrow(), migrated);

@@ -129,7 +129,8 @@ catalog migrate --url https://cpan.example.com \
 
 Step 3 fetches every archive from its backend, checks that the overlay runs a new
 enough build, and afterwards checks what it serves. If something is wrong then,
-`catalog migrate --undo` goes back. That is refused after the first withdrawal or
+`catalog migrate --undo` goes back; it takes the same options, and also waits and
+checks. That is refused after the first withdrawal or
 storage move. From then on, never set `legacy` by hand or deploy a build that doesn't
 know the catalog: both ignore withdrawals.
 

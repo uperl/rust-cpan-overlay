@@ -563,7 +563,7 @@ def the_life_of_an_overlay_with_the_tool(w):
         live.now().refuses(404, one)
         assert "2 archives as expected" in live.tool("migrate")
         live.now().serves(one, two)
-        live.tool("migrate", "--undo")
+        assert "no longer uses the catalog" in live.tool("migrate", "--undo")
         live.now().refuses(404, one)
         live.tool("migrate")
         live.now().serves(one, two)

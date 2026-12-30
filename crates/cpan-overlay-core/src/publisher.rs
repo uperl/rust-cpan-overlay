@@ -40,6 +40,10 @@ pub trait Environment {
     /// artifacts are served if `served`, or refused if withdrawn. This is
     /// repeated if it fails or is interrupted, and then publication is resumed.
     fn propagate(&self, artifacts: &Catalog, served: bool) -> Result<(), Vec<String>>;
+    /// Wait until it is seen everywhere that the catalog is no longer used, and
+    /// check that these artifacts are served, and that the `gone` paths, which
+    /// only the catalog has, are not.
+    fn propagate_undo(&self, artifacts: &Catalog, gone: &[&str]) -> Result<(), Vec<String>>;
     /// Check that the build that is deployed knows the catalog. `path` was never
     /// published: it is a 404 either way, but only such a build says `no-store`.
     fn knows_catalog(&self, path: &str) -> Result<(), Vec<String>>;
@@ -684,6 +688,14 @@ mod tests {
         }
         fn propagate(&self, new: &Catalog, served: bool) -> Result<(), Vec<String>> {
             self.note(format!("propagate {} {served}", new.artifacts.len()));
+            if self.slow.get() {
+                return Err(one("not seen yet"));
+            }
+            Ok(())
+        }
+        fn propagate_undo(&self, artifacts: &Catalog, gone: &[&str]) -> Result<(), Vec<String>> {
+            let served = artifacts.artifacts.len();
+            self.note(format!("propagate undo {served} {gone:?}"));
             if self.slow.get() {
                 return Err(one("not seen yet"));
             }

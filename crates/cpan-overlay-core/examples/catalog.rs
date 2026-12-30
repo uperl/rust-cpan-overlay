@@ -46,7 +46,8 @@
 //!
 //! `migrate` does the next step for an overlay without a catalog: allow that,
 //! publish the first catalog, or use it, which needs `--url`. Run it again for each.
-//! `--undo` stops using the catalog, unless something was withdrawn or moved.
+//! `--undo` stops using the catalog, unless something was withdrawn or moved, and
+//! with `--url` checks that archives that only the catalog has are gone.
 //! `init` sets up a new overlay in an empty Config Store.
 //!
 //! `withdraw` stops serving an archive, for good. It shows what will be public, and
@@ -450,6 +451,11 @@ struct Fastly {
 }
 
 impl Fastly {
+    fn wait_for_propagation(&self) {
+        self.say(&format!("waiting {} seconds for propagation", self.wait));
+        std::thread::sleep(Duration::from_secs(self.wait));
+    }
+
     fn state(&self, ignore: &[String]) -> Result<State, Problems> {
         State::load(&self.list().map_err(|e| vec![e])?, ignore)
     }
@@ -539,8 +545,7 @@ impl Environment for Fastly {
     }
 
     fn propagate(&self, artifacts: &Catalog, served: bool) -> Result<(), Problems> {
-        self.say(&format!("waiting {} seconds for propagation", self.wait));
-        std::thread::sleep(Duration::from_secs(self.wait));
+        self.wait_for_propagation();
         let Some(url) = &self.url else {
             return Ok(());
         };
@@ -558,6 +563,33 @@ impl Environment for Fastly {
         }
         problems.push(
             "the catalog is current, but not served as expected; nothing after it was changed"
+                .into(),
+        );
+        Err(problems)
+    }
+
+    fn propagate_undo(&self, artifacts: &Catalog, gone: &[&str]) -> Result<(), Problems> {
+        self.wait_for_propagation();
+        let Some(url) = &self.url else {
+            self.say("note: not checking the overlay without --url");
+            return Ok(());
+        };
+        let mut problems = served_as(url, artifacts);
+        for path in gone {
+            let url = origin_url(url, &format!("authors/id/{path}"), None);
+            match curl(&url, true) {
+                Ok(r) if r.status == 404 => {}
+                Ok(r) => problems.push(format!("{url}: status {}, not 404", r.status)),
+                Err(e) => problems.push(e),
+            }
+        }
+        if problems.is_empty() {
+            self.say("the overlay no longer uses the catalog");
+            return Ok(());
+        }
+        problems.push(
+            "the mode is legacy, but that is not seen yet, or something else is wrong; \
+             run this again to check again"
                 .into(),
         );
         Err(problems)
@@ -913,15 +945,37 @@ mod tests {
         }
     }
 
-    #[test]
-    fn notices_an_old_build() {
-        let overlay = |url| Fastly {
+    fn overlay(url: Option<String>) -> Fastly {
+        Fastly {
             store_id: "x".into(),
             stores: BTreeMap::new(),
             backup: None,
             url,
             wait: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn notices_that_an_undo_is_not_seen_yet() {
+        let mut none = catalog(json!({"type": "kv", "store": "x"}), &["x"]);
+        none.artifacts.clear();
+        let gone = ["L/LO/LOCAL/Foo-1.0.tar.gz"];
+        for (status, want) in [(404, None), (200, Some("status 200, not 404"))] {
+            let url = serve_with(move |_| (status, "", Vec::new()));
+            let result = overlay(Some(url)).propagate_undo(&none, &gone);
+            match want {
+                None => result.unwrap(),
+                Some(want) => {
+                    let err = result.unwrap_err();
+                    assert!(err[0].contains(want), "{err:?}");
+                    assert!(err[1].contains("run this again"), "{err:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn notices_an_old_build() {
         let new = serve_with(|_| (404, "Cache-Control: no-store\r\n", Vec::new()));
         overlay(Some(new)).knows_catalog("x").unwrap();
         for answer in [(404, ""), (200, "Cache-Control: no-store\r\n")] {
