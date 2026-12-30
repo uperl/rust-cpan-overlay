@@ -92,16 +92,25 @@ catalog check --activate 2026-11-26.1 settings.json  # and this, again?
 `publish` uses the Fastly CLI, and changes nothing without `--yes`:
 
 ```sh
-catalog publish --catalog catalog.json <store-id>    # only says what it would do
-catalog publish --catalog new-catalog.json \
-    --manifest new.json --generation 2026-12-01.0 \
+catalog publish --manifest new.json --generation 2026-12-01.0 <store-id>  # only says what it would do
+catalog publish --manifest new.json --generation 2026-12-01.0 \
     --url https://cpan.example.com --backup backups --yes <store-id>
 catalog publish --activate 2026-11-26.1 --backup backups --yes <store-id>  # roll back
 ```
 
 It checks everything again, saves a backup, publishes the catalog, waits 5 minutes for
 that to propagate, and then activates the manifest. A catalog published alone gets the
-same wait. **Run only one publisher at a time
+same wait.
+
+Releases in the manifest that the catalog doesn't have yet are added to it, so an ordinary
+update only needs the manifest. For anything else, such as metadata documents, give the
+whole new catalog with `--catalog`; then nothing is added.
+
+**Once `catalog_mode` is `required`, don't switch `active` by hand to a manifest with new
+releases.** Their archives and the overlay's `CHECKSUMS` would be 503s. If that happened,
+`catalog publish --activate` with that generation adds what is missing.
+
+**Run only one publisher at a time
 for each overlay.** In GitHub Actions, for example:
 
 ```yaml
