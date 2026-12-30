@@ -422,6 +422,7 @@ release is described in the format of a manifest that is never published.
 Enumerating candidates needs `name` and `version`, which are in the catalog.
 Finding historical providers of a *module* would need every document, so #18
 should define a generated module-to-release index for that.
+[METACPAN-API.md](METACPAN-API.md) proposes one.
 
 ## 8. Retention and withdrawal
 
