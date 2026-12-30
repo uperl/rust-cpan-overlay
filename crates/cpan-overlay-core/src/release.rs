@@ -6,7 +6,9 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
 
 use crate::catalog::Artifact;
 use crate::manifest::{self, Distribution, Kind, Patch, Source, UpstreamBase};
@@ -127,7 +129,8 @@ impl Document {
     /// Parse a document, and check that it is about `artifact`.
     pub fn from_json(text: &str, artifact: &Artifact) -> Result<Self, Vec<String>> {
         let one = |e: String| vec![e];
-        let raw: serde_json::Value = serde_json::from_str(text).map_err(|e| one(e.to_string()))?;
+        // Maps would keep the last of several values without a word.
+        let Unique(raw) = serde_json::from_str(text).map_err(|e| one(e.to_string()))?;
         match raw.get("metadata_version").and_then(|v| v.as_u64()) {
             Some(v) if v == u64::from(METADATA_VERSION) => {}
             Some(v) => {
@@ -137,8 +140,7 @@ impl Document {
             }
             None => return Err(one("missing or non-integer metadata_version".into())),
         }
-        // From the text, not `raw`, which has already lost duplicate fields.
-        let document: Document = serde_json::from_str(text).map_err(|e| one(e.to_string()))?;
+        let document: Document = serde_json::from_value(raw).map_err(|e| one(e.to_string()))?;
         document.check(artifact)?;
         Ok(document)
     }
@@ -169,18 +171,99 @@ impl Document {
         {
             p.push(format!("date {date:?} is not YYYY-MM-DD"));
         }
-        if (self.kind == Kind::Patched) != self.upstream.is_some() {
-            p.push("patched releases have an upstream base, and personal ones don't".into());
-        }
-        if self.provides.is_empty() {
-            p.push("provides is empty".into());
-        }
-        for package in self.provides.keys() {
-            if !manifest::valid_package(package) {
-                p.push(format!("invalid package name {package:?}"));
+        let who = format!("release {}", self.name);
+        manifest::check_provides(&who, &self.provides, &mut p);
+        // The same as in the catalog, which is valid, so this is its namespace.
+        let ns_dir = artifact.path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let ns_dir: Vec<_> = ns_dir.split('/').take(3).collect();
+        let upstream = self.upstream.as_ref();
+        manifest::check_base(&who, self.kind, upstream, &ns_dir.join("/"), &mut p);
+        if let Prerequisites::Complete(known) | Prerequisites::Dynamic(known) = &self.prerequisites
+        {
+            let features = known.optional_features.values().map(|f| &f.phases);
+            for phases in std::iter::once(&known.phases).chain(features) {
+                let modules = phases.values().flat_map(|p| p.values()).flatten();
+                for (module, range) in modules.filter(|(_, range)| !valid_range(range)) {
+                    p.push(format!("{module} has invalid version range {range:?}"));
+                }
             }
         }
         if p.is_empty() { Ok(()) } else { Err(p) }
+    }
+}
+
+/// Whether this is a version range as in `CPAN::Meta::Spec`: a version, or clauses
+/// with an operator and a version each, separated by commas.
+pub fn valid_range(range: &str) -> bool {
+    range.split(',').all(|clause| {
+        let clause = clause.trim();
+        let version = ["<=", ">=", "==", "!=", "<", ">"]
+            .iter()
+            .find_map(|op| clause.strip_prefix(op))
+            .unwrap_or(clause)
+            .trim_start();
+        // An underscore is only between digits.
+        let digit = |b: Option<&u8>| b.is_some_and(u8::is_ascii_digit);
+        let b = version.as_bytes();
+        let underscores = (0..b.len()).filter(|&i| b[i] == b'_');
+        crate::version::parse(version).is_some()
+            && underscores
+                .into_iter()
+                .all(|i| i > 0 && digit(b.get(i - 1)) && digit(b.get(i + 1)))
+    })
+}
+
+/// Any value, but it is an error if a map in it has a key twice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unique(pub Value);
+
+impl<'de> Deserialize<'de> for Unique {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Any;
+        impl<'de> Visitor<'de> for Any {
+            type Value = Value;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any value")
+            }
+            fn visit_unit<E>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+                let mut all = Vec::new();
+                while let Some(Unique(v)) = seq.next_element()? {
+                    all.push(v);
+                }
+                Ok(all.into())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+                let mut all = Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let Unique(v) = map.next_value()?;
+                    if all.contains_key(&key) {
+                        return Err(A::Error::custom(format!("duplicate key {key:?}")));
+                    }
+                    all.insert(key, v);
+                }
+                Ok(all.into())
+            }
+        }
+        de.deserialize_any(Any).map(Unique)
     }
 }
 
@@ -194,7 +277,7 @@ pub fn object_name(archive: &str) -> String {
 mod tests {
     use super::*;
     use crate::{Catalog, Manifest};
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     fn artifact(i: usize) -> Artifact {
         let c = Catalog::from_json(include_str!("../tests/fixtures/catalog.json")).unwrap();
@@ -284,9 +367,33 @@ mod tests {
             ("path", json!("L/LO/LOCAL/x.zip"), "path is"),
             ("sha256", json!("0"), "sha256 is 0"),
             ("date", json!("today"), "date"),
-            ("kind", json!("personal"), "upstream base"),
-            ("upstream", Value::Null, "upstream base"),
-            ("provides", json!({}), "provides is empty"),
+            ("kind", json!("personal"), "no upstream base"),
+            ("upstream", Value::Null, "need an upstream base"),
+            (
+                "upstream",
+                json!({"path": "../Foo-1.tar.gz", "version": "1"}),
+                "not a valid author path",
+            ),
+            (
+                "upstream",
+                json!({"path": "L/LO/LOCAL/Foo-1.tar.gz", "version": "1"}),
+                "inside the overlay namespace",
+            ),
+            ("provides", json!({}), "provides must list"),
+            ("provides", json!({"Foo": "undef"}), "use null for undef"),
+            ("provides", json!({"Foo": ""}), "use null for undef"),
+            ("provides", json!({"Foo": "1 2"}), "use null for undef"),
+            (
+                "prerequisites",
+                json!({"status": "complete", "phases": {"runtime": {"requires": {"Foo": ">="}}}}),
+                "invalid version range",
+            ),
+            (
+                "prerequisites",
+                json!({"status": "dynamic", "phases": {}, "optional_features":
+                    {"x": {"phases": {"runtime": {"requires": {"Foo": ""}}}}}}),
+                "invalid version range",
+            ),
             ("provides", json!({"a b": null}), "invalid package name"),
             ("extra", json!(1), "unknown field"),
         ] {
@@ -298,6 +405,68 @@ mod tests {
         // Of another release.
         let other = Document::new(&artifact(1), &described(0), Prerequisites::Unknown {}, None);
         assert_eq!(other.unwrap_err().len(), 4);
+    }
+
+    #[test]
+    fn rejects_duplicate_keys() {
+        let json = document(Prerequisites::Unknown {}).to_json();
+        for (key, twice) in [
+            ("\"Foo::Bar\":", "\"Foo::Bar\": \"9\", \"Foo::Bar\":"),
+            ("\"kind\":", "\"kind\": \"patched\", \"kind\":"),
+        ] {
+            let json = json.replace(key, twice);
+            let err = Document::from_json(&json, &artifact(0)).unwrap_err();
+            assert!(err[0].contains("duplicate key"), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn version_ranges() {
+        for good in [
+            "0",
+            "1.5",
+            "5.008001",
+            "5.008_001",
+            "v5.10.0",
+            "5.10.1",
+            ".5",
+            " 1 ",
+            ">= 1.2, != 1.5, < 2.0",
+            "==1.2",
+            ">1,<=v2.3",
+            "!= 0",
+        ] {
+            assert!(valid_range(good), "{good:?}");
+        }
+        for bad in [
+            "",
+            " ",
+            ">=",
+            ">= ",
+            "1.2,",
+            ",1",
+            "1,,2",
+            ">= 1.2, <",
+            "=> 1",
+            "= 1",
+            "~> 1",
+            "1 2",
+            ">= >= 1",
+            "undef",
+            "any",
+            "1.x",
+            "1.2-TRIAL",
+            "v",
+            ".",
+            "1..2",
+            "-1",
+            "1e5",
+            "_1",
+            "1_",
+            "1__2",
+        ] {
+            assert!(!valid_range(bad), "{bad:?}");
+        }
     }
 
     #[test]

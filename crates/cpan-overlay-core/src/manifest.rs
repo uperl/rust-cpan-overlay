@@ -458,21 +458,7 @@ impl Manifest {
 
             check_locator(&who, &self.backends, &d.backend, &d.object, &mut p);
 
-            if d.provides.is_empty() {
-                p.push(format!("{who}: provides must list at least one package"));
-            }
-            for (pkg, ver) in &d.provides {
-                if !valid_package(pkg) {
-                    p.push(format!("{who}: invalid package name {pkg:?}"));
-                }
-                if let Some(v) = ver
-                    && (v.is_empty() || v == "undef" || v.chars().any(char::is_whitespace))
-                {
-                    p.push(format!(
-                        "{who}: package {pkg} has invalid version {v:?} (use null for undef)"
-                    ));
-                }
-            }
+            check_provides(&who, &d.provides, &mut p);
             for pkg in &d.removes {
                 if !valid_package(pkg) {
                     p.push(format!("{who}: invalid package name {pkg:?} in removes"));
@@ -482,17 +468,13 @@ impl Manifest {
                 }
             }
 
+            check_base(&who, d.kind, d.upstream.as_ref(), &ns_dir, &mut p);
             let policy = d.effective_policy();
             match d.kind {
                 Kind::Personal => {
                     if policy != Policy::Private {
                         p.push(format!(
                             "{who}: personal distributions must use policy private"
-                        ));
-                    }
-                    if d.upstream.is_some() {
-                        p.push(format!(
-                            "{who}: personal distributions have no upstream base"
                         ));
                     }
                     if !d.removes.is_empty() {
@@ -506,12 +488,6 @@ impl Manifest {
                         p.push(format!(
                             "{who}: patched distributions cannot use policy private"
                         ));
-                    }
-                    match &d.upstream {
-                        None => p.push(format!(
-                            "{who}: patched distributions need an upstream base"
-                        )),
-                        Some(base) => check_upstream_path(&who, base, &ns_dir, &mut p),
                     }
                 }
             }
@@ -780,6 +756,51 @@ impl Archive<'_> {
         {
             p.push(format!("{who}: mtime {mtime:?} must be YYYY-MM-DD"));
         }
+    }
+}
+
+/// What a release provides, in a manifest or a metadata document.
+pub(crate) fn check_provides(
+    who: &str,
+    provides: &BTreeMap<String, Option<String>>,
+    p: &mut Vec<String>,
+) {
+    if provides.is_empty() {
+        p.push(format!("{who}: provides must list at least one package"));
+    }
+    for (pkg, ver) in provides {
+        if !valid_package(pkg) {
+            p.push(format!("{who}: invalid package name {pkg:?}"));
+        }
+        if let Some(v) = ver
+            && (v.is_empty() || v == "undef" || v.chars().any(char::is_whitespace))
+        {
+            p.push(format!(
+                "{who}: package {pkg} has invalid version {v:?} (use null for undef)"
+            ));
+        }
+    }
+}
+
+/// The upstream base of a release, in a manifest or a metadata document.
+pub(crate) fn check_base(
+    who: &str,
+    kind: Kind,
+    upstream: Option<&UpstreamBase>,
+    ns_dir: &str,
+    p: &mut Vec<String>,
+) {
+    match (kind, upstream) {
+        (Kind::Personal, None) => {}
+        (Kind::Personal, Some(_)) => p.push(format!(
+            "{who}: personal distributions have no upstream base"
+        )),
+        (Kind::Patched, None) => {
+            p.push(format!(
+                "{who}: patched distributions need an upstream base"
+            ));
+        }
+        (Kind::Patched, Some(base)) => check_upstream_path(who, base, ns_dir, p),
     }
 }
 

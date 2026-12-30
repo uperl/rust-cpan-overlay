@@ -402,7 +402,9 @@ the digest pinned in the catalog:
   - `dynamic`: these are declared, but `Makefile.PL` or `Build.PL` may change them.
     META files that don't say so are dynamic too, as specified.
   - `unknown`: there is no usable META file. There are no `phases` then, not even empty
-    ones. A META file with a prerequisite that can't be understood is not usable.
+    ones. A META file is not usable if a prerequisite or its version range can't be
+    understood, if it has a key twice, or if its old and new prerequisite fields differ.
+    `META.yml` is used if there is no `META.json`, or if that isn't JSON at all.
 - `optional_features`, next to `phases`, has more prerequisites by feature.
 - `about` is from the META file, and left out without one.
 - Unknown fields are errors, as in the catalog.

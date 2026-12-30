@@ -32,7 +32,7 @@ use cpan_overlay_core::catalog::{Catalog, Metadata};
 use cpan_overlay_core::manifest::Manifest;
 use cpan_overlay_core::publish;
 use cpan_overlay_core::release::{
-    About, Document, Feature, Known, Phases, Prerequisites, object_name,
+    About, Document, Feature, Known, Phases, Prerequisites, Unique, object_name, valid_range,
 };
 use cpan_overlay_core::sha256_hex;
 use serde_json::{Map, Value};
@@ -240,6 +240,10 @@ fn inspect(archive: &[u8]) -> Result<Inspected, String> {
     let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let dir = cpan_distribution_extractor::extract_bytes(archive, temp.path())
         .map_err(|e| format!("can't unpack the archive: {e}"))?;
+    // The extractor doesn't say what that is, and a link could lead anywhere.
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        return Err("the top level of the archive is not a directory".into());
+    }
     let mut notes = Vec::new();
     for name in ["META.json", "META.yml"] {
         let file = dir.join(name);
@@ -247,7 +251,7 @@ fn inspect(archive: &[u8]) -> Result<Inspected, String> {
         if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
             continue;
         }
-        let read = std::fs::read_to_string(&file).map_err(|e| e.to_string());
+        let read = std::fs::read_to_string(&file).map_err(|e| Unusable::Syntax(e.to_string()));
         match read.and_then(|text| read_meta(&text, name == "META.json")) {
             Ok((meta, known)) => {
                 let prerequisites = if meta.dynamic_config {
@@ -262,7 +266,13 @@ fn inspect(archive: &[u8]) -> Result<Inspected, String> {
                     notes,
                 });
             }
-            Err(e) => notes.push(format!("{name} is not usable: {e}")),
+            Err(Unusable::Syntax(e)) => notes.push(format!("{name} is not usable: {e}")),
+            Err(Unusable::Meaning(e)) => {
+                // META.yml is usually made from the same data, and can say less, so it
+                // could look complete without what is wrong here.
+                notes.push(format!("{name} is not usable: {e}"));
+                break;
+            }
         }
     }
     notes.push("prerequisites are unknown, without a usable META file".into());
@@ -273,14 +283,33 @@ fn inspect(archive: &[u8]) -> Result<Inspected, String> {
     })
 }
 
-fn read_meta(text: &str, json: bool) -> Result<(Meta, Known), String> {
+/// Why a META file can't be used.
+enum Unusable {
+    /// It is neither JSON nor YAML.
+    Syntax(String),
+    /// It says something, but it isn't clear what.
+    Meaning(String),
+}
+
+fn read_meta(text: &str, json: bool) -> Result<(Meta, Known), Unusable> {
+    fn parse<T: serde::de::DeserializeOwned>(text: &str, json: bool) -> Result<T, String> {
+        if json {
+            serde_json::from_str(text).map_err(|e| e.to_string())
+        } else {
+            serde_norway::from_str(text).map_err(|e| e.to_string())
+        }
+    }
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let raw: Value = if json {
-        serde_json::from_str(text).map_err(|e| e.to_string())?
-    } else {
-        serde_norway::from_str(text).map_err(|e| e.to_string())?
-    };
-    check_shape(&raw)?;
+    parse::<Value>(text, json).map_err(Unusable::Syntax)?;
+    understand(text, json, parse(text, json)).map_err(Unusable::Meaning)
+}
+
+fn understand(
+    text: &str,
+    json: bool,
+    raw: Result<Unique, String>,
+) -> Result<(Meta, Known), String> {
+    check_shape(&raw?.0)?;
     let meta = if json {
         cpan_distribution_meta::parse_json(text)
     } else {
@@ -330,26 +359,50 @@ fn check_prerequisites(object: &Map<String, Value>, place: &str) -> Result<(), S
             Value::Object(m) if depth > 0 => m
                 .iter()
                 .try_for_each(|(k, v)| check(v, depth - 1, &format!("{place}.{k}"))),
-            Value::String(_) | Value::Number(_) if depth == 0 => Ok(()),
+            Value::String(_) | Value::Number(_) if depth == 0 => {
+                let range = version(v);
+                if valid_range(&range) {
+                    Ok(())
+                } else {
+                    Err(format!("{place} has invalid version range {range:?}"))
+                }
+            }
             _ => Err(format!("{place} is not as specified")),
         }
     }
-    for (key, depth) in [
-        ("prereqs", 3),
-        // Before version 2.
-        ("requires", 1),
-        ("build_requires", 1),
-        ("test_requires", 1),
-        ("configure_requires", 1),
-        ("recommends", 1),
-        ("conflicts", 1),
+    let part = |key: &str| object.get(key).filter(|v| !v.is_null()); // Often so in YAML.
+    let new = part("prereqs");
+    if let Some(new) = new {
+        check(new, 3, &format!("{place}prereqs"))?;
+    }
+    // Before version 2.
+    for (key, phase, relationship) in [
+        ("requires", "runtime", "requires"),
+        ("build_requires", "build", "requires"),
+        ("test_requires", "test", "requires"),
+        ("configure_requires", "configure", "requires"),
+        ("recommends", "runtime", "recommends"),
+        ("conflicts", "runtime", "conflicts"),
     ] {
-        // An empty one is often null in YAML.
-        if let Some(v) = object.get(key).filter(|v| !v.is_null()) {
-            check(v, depth, &format!("{place}{key}"))?;
+        let Some(old) = part(key) else { continue };
+        check(old, 1, &format!("{place}{key}"))?;
+        // Clients don't agree on which counts, so both have to say the same.
+        let Some(new) = new else { continue };
+        for (module, range) in old.as_object().into_iter().flatten() {
+            let same = &new[phase][relationship][module];
+            if same.is_null() || version(same) != version(range) {
+                return Err(format!(
+                    "{place}{key}.{module} is not the same in {place}prereqs"
+                ));
+            }
         }
     }
     Ok(())
+}
+
+/// The text of a version, as the parser has it.
+fn version(v: &Value) -> String {
+    v.as_str().map_or_else(|| v.to_string(), str::to_string)
 }
 
 fn as_object(v: &Value) -> Result<&Map<String, Value>, String> {
@@ -512,6 +565,13 @@ mod tests {
             json!({"prereqs": {"runtime": {"requires": {"Carp": ["1"]}}}}),
             json!({"requires": "Carp"}),
             json!({"requires": {"Carp": {"version": 1}}}),
+            json!({"prereqs": {"runtime": {"requires": {"Carp": ">= "}}}}),
+            json!({"prereqs": {"runtime": {"requires": {"Carp": "1, "}}}}),
+            json!({"prereqs": {"runtime": {"requires": {"Carp": -1}}}}),
+            json!({"requires": {"Carp": "about 1"}}),
+            // The old and the new way, and not the same.
+            json!({"requires": {"Carp": 1}, "prereqs": {}}),
+            json!({"requires": {"Carp": 1}, "prereqs": {"runtime": {"requires": {"Carp": 2}}}}),
             json!({"optional_features": ["x"]}),
             json!({"optional_features": {"x": 1}}),
             json!({"optional_features": {"x": {"prereqs": {"runtime": 1}}}}),
@@ -519,11 +579,52 @@ mod tests {
             let mut all = fields.clone();
             all["dynamic_config"] = 0.into();
             assert_eq!(
-                prerequisites(&[("META.json", &meta(all))]),
+                // Another file doesn't help: it has probably lost the same.
+                prerequisites(&[("META.json", &meta(all)), ("META.yml", LEGACY)]),
                 json!({"status": "unknown"}),
                 "{fields}"
             );
         }
+        let both = json!({
+            "dynamic_config": 0,
+            "requires": {"Carp": 1},
+            "prereqs": {"runtime": {"requires": {"Carp": "1", "Foo": "2"}}},
+        });
+        assert_eq!(
+            prerequisites(&[("META.json", &meta(both))]),
+            json!({"status": "complete", "phases":
+                {"runtime": {"requires": {"Carp": "1", "Foo": "2"}}}})
+        );
+    }
+
+    #[test]
+    fn duplicate_keys_are_ambiguous() {
+        let json = |prereqs: &str| {
+            format!(r#"{{"name": "Foo", "version": "1.0", "dynamic_config": 0, {prereqs}}}"#)
+        };
+        let once = r#""prereqs": {"runtime": {"requires": {"Foo::Bar": "1"}}}"#;
+        assert_eq!(
+            prerequisites(&[("META.json", &json(once))])["status"],
+            "complete"
+        );
+        for twice in [
+            r#""prereqs": {"runtime": {"requires": {"Foo::Bar": "1"}, "requires": {"Baz::Qux": "1"}}}"#,
+            r#""prereqs": {"runtime": {"requires": {"Foo::Bar": "1", "Foo::Bar": "2"}}}"#,
+            r#""prereqs": {"runtime": {}, "runtime": {}}"#,
+            r#""prereqs": {}, "prereqs": {}"#,
+            r#""dynamic_config": 1"#,
+        ] {
+            assert_eq!(
+                prerequisites(&[("META.json", &json(twice)), ("META.yml", LEGACY)]),
+                json!({"status": "unknown"}),
+                "{twice}"
+            );
+        }
+        let yaml = format!("{LEGACY}requires:\n  Foo::Bar: 1\n");
+        assert_eq!(
+            prerequisites(&[("META.yml", &yaml)]),
+            json!({"status": "unknown"})
+        );
     }
 
     #[cfg(unix)]
@@ -542,6 +643,21 @@ mod tests {
             .unwrap();
         let found = inspect(&tar.into_inner().unwrap()).unwrap();
         assert_eq!(found.prerequisites, Prerequisites::Unknown {});
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_top_level_is_no_link() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("META.yml"), LEGACY).unwrap();
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_size(0);
+        tar.append_link(&mut link, "Foo-1.0", outside.path())
+            .unwrap();
+        let err = inspect(&tar.into_inner().unwrap()).err().unwrap();
+        assert!(err.contains("not a directory"), "{err}");
     }
 
     const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/checksums");
