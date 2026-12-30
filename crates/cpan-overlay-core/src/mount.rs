@@ -2,6 +2,7 @@
 //! such as `/myprefix`. Everything else in this crate has paths without it.
 
 use crate::manifest::Manifest;
+use crate::redirect::Url;
 use crate::route::{Route, route};
 
 /// The key of the setting with the prefix. It belongs to the deployment and not to
@@ -41,13 +42,19 @@ impl Prefix {
         }
     }
 
-    /// Empty, or like `/perl/cpan`. Put it before a path for a link to it.
+    /// Empty, or like `/perl/cpan`.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
     pub fn is_root(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Whether the path of this URL ends with the prefix, and so can be the address
+    /// of the overlay. Something in front of it can add more, or have another path.
+    pub fn ends(&self, url: &Url) -> bool {
+        url.path().trim_end_matches('/').ends_with(&self.0)
     }
 
     /// Route a request for `path`, which has the prefix. What is outside of it
@@ -232,6 +239,28 @@ mod tests {
             for method in ["GET", "HEAD", "POST"] {
                 assert_eq!(p.route(&m, method, path), Route::NotFound, "{path}");
             }
+        }
+    }
+
+    #[test]
+    fn urls_that_end_with_it() {
+        for (url, setting, want) in [
+            ("http://a.example/cpan", "/cpan", true),
+            ("http://a.example/cpan/", "/cpan", true),
+            ("http://a.example/perl/cpan", "/cpan", true),
+            ("http://a.example", "", true),
+            ("http://a.example/x/", "", true),
+            // Not the host, a part of a segment, or what follows the path.
+            ("http://cpan", "/cpan", false),
+            ("http://cpan/", "/cpan", false),
+            ("http://a.example/mycpan", "/cpan", false),
+            ("http://a.example/cpan/x", "/cpan", false),
+            ("http://a.example/?x=/cpan", "/cpan", false),
+            ("http://a.example/#/cpan", "/cpan", false),
+            ("http://a.example/cpan", "/perl/cpan", false),
+        ] {
+            let got = prefix(setting).ends(&Url::parse(url).unwrap());
+            assert_eq!(got, want, "{url} {setting}");
         }
     }
 

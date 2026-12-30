@@ -85,7 +85,10 @@ cpanm --from https://your-overlay.example/myprefix Some::Module
   backends get the same paths as without a prefix, and manifests and the catalog don't
   change.
 * If `site.public_url` in the manifest is only a host, the prefix is added to it. If it
-  has a path, it is taken as the complete address of the overlay.
+  has a path, it is taken as the complete address of the overlay, for a proxy that has
+  it at another path. Links on the homepage work with either. The one redirect, from
+  `/myprefix` to `/myprefix/`, has the overlay's own path, so such a proxy has to
+  translate its `Location`.
 * `--url` of the `catalog` commands below is the whole address, with the prefix.
 
 **Choose it once, and keep it.** It applies to every generation, also after a rollback.

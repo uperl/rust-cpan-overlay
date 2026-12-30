@@ -81,6 +81,11 @@ def publish_upstream(w, indexed, listed, stored):
     return sums.encode()
 
 
+def upt_config(base):
+    """That installs into this directory."""
+    return f'[perl]\ndefault = "test"\n[perl.test]\ninstall-base = {json.dumps(str(base))}\n'
+
+
 class Client:
     """A user's home and project directories."""
 
@@ -90,11 +95,10 @@ class Client:
         self.project = self.path / "project"
         for d in ("home", "gnupg", "project"):
             (self.path / d).mkdir(mode=0o700)
-        config = self.path / "home/.config/upt"
-        config.mkdir(parents=True)
-        base = json.dumps(str(self.project / "local"))
-        (config / "config.toml").write_text(
-            f'[perl]\ndefault = "test"\n[perl.test]\ninstall-base = {base}\n')
+        # Given explicitly, as the default location depends on the system.
+        self.upt_config = self.path / "upt.toml"
+        self.upt_config.write_text(upt_config(self.project / "local"))
+        self.environ = dict(os.environ)
         self.public = Origin({})
 
     def __enter__(self):
@@ -106,9 +110,12 @@ class Client:
 
     def run(self, *command, **more):
         self.public.seen.clear()
-        # Not the user's options, such as --from.
-        env = {k: v for k, v in os.environ.items()
-               if k == "PERL5LIB" or not k.startswith("PERL") and not k.lower().endswith("_proxy")}
+        # Not the user's options, such as --from, or directories.
+        env = {k: v for k, v in self.environ.items()
+               if k == "PERL5LIB" or not k.startswith(("PERL", "XDG_", "UPT_"))
+               and not k.lower().endswith("_proxy")}
+        env.update({f"XDG_{d}_HOME": str(self.path / "home" / d.lower())
+                    for d in ("CONFIG", "CACHE", "STATE", "DATA")})
         proxy = {k: self.public.url for k in ("http_proxy", "https_proxy", "all_proxy")}
         env.update(proxy, no_proxy="127.0.0.1", HOME=str(self.path / "home"),
                    GNUPGHOME=str(self.path / "gnupg"),
@@ -129,6 +136,11 @@ class Client:
     def clean(self):
         for d in (self.project / "local", self.path / "cpanm"):
             shutil.rmtree(d, ignore_errors=True)
+
+    def upt(self, url, name):
+        """Install this module from the index of the mirror."""
+        return self.run("upt", "--config", str(self.upt_config), "cpan", "install",
+                        "--source", "mirror", "--mirror-base-url", url, name)
 
     # cpanm
 
@@ -355,13 +367,13 @@ def installs_by_name(w, prefix):
     with Client() as client, overlay(w, w.manifest(foo), w.catalog(foo)) as o:
         for url in (o_url(o), o_url(o) + "/"):
             for name in ("Foo", "Other"):
-                for command in (
-                    ["cpanm", "--verify", "-L", "local", "--from", url, name],
-                    ["upt", "cpan", "install", "--source", "mirror", "--mirror-base-url", url, name],
+                for install in (
+                    lambda: client.run("cpanm", "--verify", "-L", "local", "--from", url, name),
+                    lambda: client.upt(url, name),
                 ):
                     client.clean()
-                    ok, out = client.run(*command)
-                    assert ok and client.has(name, "1.0"), (command, out)
+                    ok, out = install()
+                    assert ok and client.has(name, "1.0"), (url, name, out)
                     assert client.public.seen == [], client.public.seen
         client.lock(o, "Other", "1.0")
         client.reproduces(o, "Other", "1.0")
@@ -380,6 +392,24 @@ def installs_by_name_below_a_prefix(w):
 @test
 def installs_by_name_below_a_nested_prefix(w):
     installs_by_name(w, "/perl/cpan")
+
+
+@test
+def the_users_own_upt_is_left_alone(w):
+    """Whatever the environment says about where its config and data are."""
+    foo = put(w, "Foo", "1.0")
+    with Client() as client, overlay(w, w.manifest(foo), w.catalog(foo)) as o:
+        theirs = client.path / "theirs"
+        config = theirs / "config/upt/config.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text(upt_config(theirs / "perl"))
+        for d in ("config", "cache", "state", "data"):
+            client.environ[f"XDG_{d.upper()}_HOME"] = str(theirs / d)
+        ok, out = client.upt(o_url(o), "Foo")
+        assert ok and client.has("Foo", "1.0"), out
+        files = [f for f in theirs.rglob("*") if not f.is_dir()]
+        assert files == [config], files
+        assert config.read_text() == upt_config(theirs / "perl")
 
 
 def check_tools():

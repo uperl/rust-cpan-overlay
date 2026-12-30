@@ -500,7 +500,8 @@ impl Fastly {
         let settings = self.list().map_err(|e| vec![e])?;
         let Ok(prefix) = settings.get(PREFIX_KEY);
         let prefix = Prefix::from_setting(prefix.as_deref()).map_err(|e| vec![e])?;
-        if !url.trim_end_matches('/').ends_with(prefix.as_str()) {
+        let parsed = Url::parse(url).map_err(|e| vec![format!("--url {url}: {e}")])?;
+        if !prefix.ends(&parsed) {
             self.say(&format!(
                 "warning: the overlay is mounted at {prefix}, but --url {url} doesn't end with that"
             ));

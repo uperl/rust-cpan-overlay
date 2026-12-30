@@ -18,6 +18,7 @@ import http.server
 import json
 import os
 import pathlib
+import re
 import shutil
 import socket
 import statistics
@@ -27,6 +28,7 @@ import tempfile
 import threading
 import time
 import traceback
+import urllib.parse
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 WASM = ROOT / "target/wasm32-wasip1/release/cpan-overlay-compute.wasm"
@@ -680,11 +682,24 @@ def the_tool_and_a_wrong_url(w):
             r = subprocess.run([*dry, "--url", url], env=env, capture_output=True, text=True)
             assert r.returncode == 0, r.stderr
             assert ("is mounted at /perl/cpan" in r.stderr) == warns, (url, r.stderr)
+        # A host by that name isn't the path.
+        live.store.write_text(live.store.read_text().replace('"/perl/cpan"', '"/cpan"'))
+        for url, warns in (("http://cpan/", True), ("http://cpan", True), ("http://cpan/cpan/", False)):
+            r = subprocess.run([*dry, "--url", url], env=env, capture_output=True, text=True)
+            assert r.returncode == 0, r.stderr
+            assert ("is mounted at /cpan" in r.stderr) == warns, (url, r.stderr)
+        live.store.write_text(live.store.read_text().replace('"/cpan"', '"/perl/cpan"'))
         live.url = right
         live.tool("publish", *update)
         live.now().serves(one, two)
         live.store.write_text(json.dumps({**json.loads(live.store.read_text()), "path_prefix": "/a/../b"}))
         live.tool("publish", "--activate", "t-1", fails="path_prefix")
+
+
+def links(page, url):
+    """Where the links to archives in the page at this URL go."""
+    found = [urllib.parse.urljoin(url, h) for h in re.findall('href="([^"]*)"', page)]
+    return [f for f in found if "/authors/id/" in f]
 
 
 @test
@@ -703,9 +718,7 @@ def mounting(w):
             url = f"https://cpan.example.com{prefix}"
             page = o.request("/")[1].decode()
             assert f"cpanm --from {url} Some::Module" in page, page
-            assert f'href="{prefix}/authors/id/{foo["path"]}"' in page, page
-            assert f'href="{prefix}/authors/id/{foo["path"]}.sha256"' in page, page
-            assert 'href="/authors' not in page, page
+            assert links(page, url + "/") == [f"{url}/authors/id/{foo['path']}{e}" for e in ("", ".sha256")]
             assert f"URL:          {url}{index}\n" in o.request(index)[1].decode()
             assert o.request("/api/v1")[0] == 404
 
@@ -747,8 +760,13 @@ def mounting(w):
     with Overlay(w, settings(m, w.catalog(foo))) as o:
         status, _, headers = o.request(PUBLIC + "?a=b")
         assert (status, headers["location"]) == (302, f"{w.cpan.url}{PUBLIC}?a=b"), headers
-        # An address with a path is complete.
-        assert "--from https://cpan.example.com/front Some::Module" in o.request("/")[1].decode()
+        # An address with a path is complete: a proxy has the overlay there.
+        page, url = o.request("/")[1].decode(), "https://cpan.example.com/front"
+        assert f"--from {url} Some::Module" in page, page
+        found = links(page, url + "/")
+        assert found == [f"{url}/authors/id/{foo['path']}{e}" for e in ("", ".sha256")], found
+        for link in found:
+            assert o.request(link.removeprefix(url))[0] == 200, link
 
     # A slash at the end makes no difference, and only one alone is the root.
     for setting, prefix in (("/myprefix/", "/myprefix"), ("/", ""), ("", "")):
