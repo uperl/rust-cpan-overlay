@@ -105,6 +105,8 @@ The service is an overlay on the conventional CPAN mirror namespace, not a packa
 
 GET and HEAD are supported on mirror resources. Preserve meaningful status codes, content lengths/types, conditional requests and range requests where supported; document exceptions. Do not turn missing resources into HTML success responses. Reject unsafe paths and unsupported methods. A `+` in a path means the same as `%2B`: accept both for overlay artifacts, and always send `%2B` to origins, since some (S3, and so `cpan.metacpan.org`) take a literal `+` for a space. Paths are not decoded otherwise, and query strings are passed on as they are. Unknown paths within a reserved local author namespace should return 404 rather than falling through unexpectedly.
 
+The paths above are relative to where the overlay is mounted: the root of the host, or the optional `path_prefix` setting, such as `/myprefix`. The prefix is removed at a segment boundary before anything else looks at the path, so routing, manifests, the catalog and requests to origins don't know about it. `/myprefix` redirects to `/myprefix/`, with its query. Anything outside is a 404 and is never delegated upstream. The prefix belongs to the deployment and not to a manifest generation, so a rollback doesn't move the overlay. An invalid one is a 503 for everything. There is one overlay per service; several on one host are a possible later extension.
+
 Investigate other index files (`03modlist.data.gz`, author metadata, RECENT files, signatures, alternate compressed/uncompressed indexes) against real clients. Do not silently claim that upstream ancillary metadata accurately describes a modified index. Explicitly document unsupported endpoints or stale inherited metadata. This is not a full PAUSE-compatible mirror.
 
 ## 5. Index construction and override semantics
@@ -318,7 +320,7 @@ The homepage should make it immediately apparent that this is an overlay, not pu
 
 ### 11.1 Client configuration instructions
 
-Generate instructions from a configured canonical `site.public_url`, rather than blindly trusting incoming Host headers. Include a simple one-off install example and persistent setup where supported. Show how to switch back to the previous configuration. Explain that some clients consult external metadata services and may bypass the overlay unless configured to use only the mirror. Observed: cpanm's `--from` (often set in `PERL_CPANM_OPT`) overrides `--mirror`, so instructions should use `--from <overlay>` or warn about existing `PERL_CPANM_OPT`. Do not promise identical semantics across every client or silently modify a user's environment.
+Generate instructions from a configured canonical `site.public_url`, rather than blindly trusting incoming Host headers. If it has no path, `path_prefix` (section 4) is added to it. Include a simple one-off install example and persistent setup where supported. Show how to switch back to the previous configuration. Explain that some clients consult external metadata services and may bypass the overlay unless configured to use only the mirror. Observed: cpanm's `--from` (often set in `PERL_CPANM_OPT`) overrides `--mirror`, so instructions should use `--from <overlay>` or warn about existing `PERL_CPANM_OPT`. Do not promise identical semantics across every client or silently modify a user's environment.
 
 Examples for a public deployment at `https://cpan.example.com`:
 

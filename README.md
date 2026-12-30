@@ -62,8 +62,41 @@ artifacts:
 > `.sha256` and `CHECKSUMS` are 503s. Older builds ignore the setting. This is the
 > first step of [starting to use the catalog](#starting-to-use-the-catalog).
 
+One more setting is optional: `path_prefix`. See
+[Mounting the overlay below a path](#mounting-the-overlay-below-a-path).
+
 Logical backend names in the manifest are Fastly backend names (HTTP) or
 KV store names (`kv` backends name their store explicitly).
+
+### Mounting the overlay below a path
+
+By default the overlay is the whole host. To have all of it below a path instead, website
+included, set `path_prefix` in the Config Store:
+
+```sh
+fastly config-store-entry create --store-id=<id> --key=path_prefix --value=/myprefix
+cpanm --from https://your-overlay.example/myprefix Some::Module
+```
+
+* It can have several segments, such as `/perl/cpan`, of letters, digits, `-`, `.`, `_`
+  and `~`. A slash at the end makes no difference. Nothing, or only `/`, is the root.
+  With anything else, the whole overlay is a 503.
+* Everything outside of the path is a 404 and never goes upstream. Upstream and other
+  backends get the same paths as without a prefix, and manifests and the catalog don't
+  change.
+* If `site.public_url` in the manifest is only a host, the prefix is added to it. If it
+  has a path, it is taken as the complete address of the overlay, for a proxy that has
+  it at another path. Links on the homepage work with either. The one redirect, from
+  `/myprefix` to `/myprefix/`, has the overlay's own path, so such a proxy has to
+  translate its `Location`.
+* `--url` of the `catalog` commands below is the whole address, with the prefix.
+
+**Choose it once, and keep it.** It applies to every generation, also after a rollback.
+When it changes, the old address stops working and nothing redirects from it, so every
+client that is configured with it fails, and
+[Carton then asks public mirrors](#older-releases). While the setting propagates, each
+address works only in some places. Builds up to 0.3.0 ignore the setting, so deploy a
+newer one first, and don't go back to those afterwards.
 
 ### Historical artifacts
 
@@ -356,7 +389,7 @@ cargo build --release --target wasm32-wasip1 -p cpan-overlay-compute
 cargo build -p cpan-overlay-core --example catalog
 examples/viceroy/test-catalog.py
 
-# End to end: cpanm and Carton with older releases (offline; needs Carton and
+# End to end: cpanm, Carton and upt, also with older releases (offline; needs those and
 # Module::Signature, see the script for how to have them in their own directory)
 examples/viceroy/test-clients.py
 

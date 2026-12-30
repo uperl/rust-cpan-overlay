@@ -7,10 +7,11 @@ use std::time::Duration;
 use cpan_overlay_core::catalog::Catalog;
 use cpan_overlay_core::index::SuppressedPackages;
 use cpan_overlay_core::manifest::{ACTIVE_KEY, Backend, Backends, Delivery, Manifest};
+use cpan_overlay_core::mount::PREFIX_KEY;
 use cpan_overlay_core::redirect::{self, FollowError, Followed, Hop, Reply, Target, Url};
 use cpan_overlay_core::{
-    Lookup, Route, Source, Stored, checksums, home, index, load_catalog, lookup, origin_url,
-    sha256_hex,
+    Lookup, Prefix, Route, Source, Stored, checksums, home, index, load_catalog, lookup,
+    origin_url, sha256_hex,
 };
 use fastly::backend::{Backend as FastlyBackend, BackendCreationError};
 use fastly::cache::{core as cache_core, simple as cache};
@@ -47,9 +48,11 @@ const FORWARD_RESPONSE_HEADERS: &[&str] = &[
 
 struct Config {
     generation: String,
+    prefix: Prefix,
+    /// With the prefix in `site.public_url`.
     manifest: Manifest,
-    /// Identity of the exact manifest bytes, so cache keys change even if a
-    /// generation name is reused.
+    /// Identity of the exact manifest bytes and the prefix, so cache keys change
+    /// even if a generation name is reused.
     digest: String,
 }
 
@@ -66,11 +69,20 @@ pub fn handle(req: Request) -> Response {
     };
     let head = req.get_method() == Method::HEAD;
     let path = req.get_path().to_string();
-    let mut resp = match cpan_overlay_core::route(&config.manifest, req.get_method_str(), &path) {
+    let mut resp = match config
+        .prefix
+        .route(&config.manifest, req.get_method_str(), &path)
+    {
         Route::Home => html(home::render(
             &config.manifest,
+            &config.prefix,
             suppressed_packages(&config).as_ref(),
         )),
+        // Without the host, which may not be the one that the client knows.
+        Route::Mount => {
+            let query = req.get_query_str().map(|q| format!("?{q}"));
+            redirect(&format!("{path}/{}", query.unwrap_or_default()))
+        }
         Route::Index { compressed } => serve_index(&config, &req, compressed),
         // Only these need the catalog, so nothing else depends on it.
         Route::Checksums => {
@@ -105,15 +117,21 @@ pub fn handle(req: Request) -> Response {
     resp
 }
 
-/// The `active` manifest from the Config Store; see [`Manifest::load`].
+/// `path_prefix` and the `active` manifest from the Config Store; see
+/// [`Manifest::load`].
 fn load_config() -> Result<Config, String> {
     let store =
         ConfigStore::try_open(CONFIG_STORE).map_err(|e| format!("open {CONFIG_STORE}: {e:?}"))?;
     let get = |key: &str| store.try_get(key).map_err(|e| format!("read {key}: {e:?}"));
     let generation = get(ACTIVE_KEY)?.ok_or("no active generation")?;
-    let (manifest, json) = Manifest::load(&generation, get)?;
+    let prefix = Prefix::from_setting(get(PREFIX_KEY)?.as_deref())?;
+    let (mut manifest, mut json) = Manifest::load(&generation, get)?;
+    prefix.complete(&mut manifest);
+    // Nothing is added at the root, where the keys stay as they were.
+    json.push_str(prefix.as_str());
     Ok(Config {
         generation,
+        prefix,
         digest: sha256_hex(json.as_bytes())[..16].to_string(),
         manifest,
     })

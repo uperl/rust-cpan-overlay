@@ -12,6 +12,7 @@ pub mod distname;
 pub mod home;
 pub mod index;
 pub mod manifest;
+pub mod mount;
 pub mod publish;
 pub mod published;
 pub mod publisher;
@@ -22,6 +23,7 @@ pub mod version;
 pub use catalog::Catalog;
 pub use index::{Change, DistributionStatus, Index, Merged, decode_index, merge};
 pub use manifest::Manifest;
+pub use mount::Prefix;
 pub use published::{CatalogMode, Lookup, Source, Stored, load_catalog, lookup};
 pub use route::{Route, origin_url, route};
 

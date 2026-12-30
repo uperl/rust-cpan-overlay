@@ -18,6 +18,7 @@ import http.server
 import json
 import os
 import pathlib
+import re
 import shutil
 import socket
 import statistics
@@ -27,6 +28,7 @@ import tempfile
 import threading
 import time
 import traceback
+import urllib.parse
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 WASM = ROOT / "target/wasm32-wasip1/release/cpan-overlay-compute.wasm"
@@ -106,6 +108,7 @@ class World:
         self.cpan = Origin({"/modules/02packages.details.txt.gz": index(), PUBLIC: b"public"})
         self.old, self.new = Origin({}), Origin({})
         self.kv = {}
+        self.prefix = ""  # Where its overlays are mounted.
         self.backends = {
             "cpan": {"type": "http", "base_url": self.cpan.url},
             "old": {"type": "http", "base_url": self.old.url},
@@ -179,6 +182,9 @@ class Overlay:
 
     def __init__(self, world, settings):
         self.dir = tempfile.TemporaryDirectory()
+        self.prefix = world.prefix
+        if self.prefix:
+            settings = {**settings, "path_prefix": self.prefix}
         d = pathlib.Path(self.dir.name)
         (d / "config.json").write_text(json.dumps(settings))
         toml = ["manifest_version = 3", 'name = "test"', 'language = "other"', "[local_server.backends]"]
@@ -230,6 +236,10 @@ class Overlay:
         return self.logfile.read_text(errors="replace")
 
     def request(self, path, method="GET"):
+        """Ask for this path of the mirror, below the prefix if there is one."""
+        return self.request_raw(self.prefix + path, method)
+
+    def request_raw(self, path, method="GET"):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
         c.request(method, path)
         r = c.getresponse()
@@ -318,12 +328,14 @@ class Live:
         (self.path / "bin/fastly").write_text(FASTLY)
         (self.path / "bin/fastly").chmod(0o755)
         self.store = self.path / "store.json"
+        if world.prefix:
+            settings = {**settings, "path_prefix": world.prefix}
         self.store.write_text(json.dumps(settings))
         live = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                status, data, headers = live.now().request(self.path, self.command)
+                status, data, headers = live.now().request_raw(self.path, self.command)
                 self.send_response(status)
                 for k, v in headers.items():
                     if k in ("cache-control", "content-length", "location"):
@@ -338,7 +350,7 @@ class Live:
 
         # One at a time, so that nothing is asked during a restart.
         self.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        self.url = f"http://127.0.0.1:{self.server.server_port}{world.prefix}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def __enter__(self):
@@ -633,6 +645,143 @@ def the_life_of_an_overlay_with_the_tool(w):
         live.now().serves(one)
         live.now().public_works(one)
         live.tool("init", *new, fails="exists already")
+
+
+def below_a_prefix(*tests):
+    """Run these tests again with overlays that are mounted below a path."""
+    for f in tests:
+        w = World()
+        w.prefix = "/perl/cpan"
+        try:
+            f(w)
+        finally:
+            w.close()
+
+
+@test
+def catalogs_below_a_prefix(_):
+    below_a_prefix(update_removal_and_rollback, rollback_after_withdrawal, broken_catalogs)
+
+
+@test
+def the_tool_below_a_prefix(_):
+    below_a_prefix(the_life_of_an_overlay_with_the_tool)
+
+
+@test
+def the_tool_and_a_wrong_url(w):
+    """It says so if --url lacks the prefix, and refuses an invalid one."""
+    one, two = (w.put("Foo", v, data=gzip.compress(v.encode(), mtime=0)) for v in ("1.0", "1.1"))
+    w.prefix = "/perl/cpan"
+    with Live(w, settings(w.manifest(one), w.catalog(one))) as live:
+        update = ["--manifest", live.file("m.json", w.manifest(two)), "--generation", "t-2"]
+        right, live.url = live.url, live.url.removesuffix("/cpan")
+        dry = [str(TOOL), "publish", *update, str(live.store)]
+        env = {**os.environ, "PATH": f"{live.path / 'bin'}:{os.environ['PATH']}"}
+        for url, warns in ((live.url, True), (right, False), (right + "/", False)):
+            r = subprocess.run([*dry, "--url", url], env=env, capture_output=True, text=True)
+            assert r.returncode == 0, r.stderr
+            assert ("is mounted at /perl/cpan" in r.stderr) == warns, (url, r.stderr)
+        # A host by that name isn't the path.
+        live.store.write_text(live.store.read_text().replace('"/perl/cpan"', '"/cpan"'))
+        for url, warns in (("http://cpan/", True), ("http://cpan", True), ("http://cpan/cpan/", False)):
+            r = subprocess.run([*dry, "--url", url], env=env, capture_output=True, text=True)
+            assert r.returncode == 0, r.stderr
+            assert ("is mounted at /cpan" in r.stderr) == warns, (url, r.stderr)
+        live.store.write_text(live.store.read_text().replace('"/cpan"', '"/perl/cpan"'))
+        live.url = right
+        live.tool("publish", *update)
+        live.now().serves(one, two)
+        live.store.write_text(json.dumps({**json.loads(live.store.read_text()), "path_prefix": "/a/../b"}))
+        live.tool("publish", "--activate", "t-1", fails="path_prefix")
+
+
+def links(page, url):
+    """Where the links to archives in the page at this URL go."""
+    found = [urllib.parse.urljoin(url, h) for h in re.findall('href="([^"]*)"', page)]
+    return [f for f in found if "/authors/id/" in f]
+
+
+@test
+def mounting(w):
+    """Where the overlay is, what is outside of it, and what upstream is asked."""
+    foo = w.put("Foo", "1.0")
+    m = w.manifest(foo, site={"public_url": "https://cpan.example.com/"})
+    s = settings(m, w.catalog(foo))
+    index = "/modules/02packages.details.txt"
+    for prefix in ("/myprefix", "/perl/cpan"):
+        w.prefix = prefix
+        with Overlay(w, s) as o:
+            o.serves(foo)
+            o.lists(foo)
+            o.public_works(foo)
+            url = f"https://cpan.example.com{prefix}"
+            page = o.request("/")[1].decode()
+            assert f"cpanm --from {url} Some::Module" in page, page
+            assert links(page, url + "/") == [f"{url}/authors/id/{foo['path']}{e}" for e in ("", ".sha256")]
+            assert f"URL:          {url}{index}\n" in o.request(index)[1].decode()
+            assert o.request("/api/v1")[0] == 404
+
+            for method in ("GET", "HEAD"):
+                for query in ("", "?a=b&c=%2F", "?"):
+                    status, data, headers = o.request(query, method)
+                    assert status == 302, (query, status, data)
+                    # An empty query may be dropped.
+                    assert headers["location"] in (f"{prefix}/{query}", f"{prefix}/{query.rstrip('?')}"), headers
+            assert o.request("", "POST")[0] == 405
+            assert o.request("/", "POST")[0] == 405
+
+            # Upstream gets the paths of CPAN.
+            w.cpan.seen.clear()
+            w.cpan.files[PUBLIC + "?x=/myprefix/"] = b"query"
+            assert o.request(PUBLIC + "?x=/myprefix/")[:2] == (200, b"query")
+            assert o.request(PUBLIC, "HEAD")[0] == 200
+            assert o.request("/nothing")[0] == 404
+            assert w.cpan.seen == [PUBLIC + "?x=/myprefix/", PUBLIC, "/nothing"], w.cpan.seen
+
+            # Nothing else gets there.
+            w.cpan.seen.clear()
+            for path in ("/", "/myprefix-other/", f"{prefix}-other{PUBLIC}", f"{prefix}x", PUBLIC,
+                         index, index + ".gz", LOCAL + "/CHECKSUMS", "/authors/id/" + foo["path"],
+                         f"/{prefix}{PUBLIC}", f"{prefix.upper()}{PUBLIC}", "/perl/", "/perl",
+                         f"{prefix}%2F{PUBLIC[1:]}",
+                         # Resolved like in any URL, before the overlay sees it.
+                         f"{prefix}/%2e%2e{PUBLIC}", f"{prefix}/../..{PUBLIC}"):
+                for method in ("GET", "HEAD", "POST"):
+                    status, data, _ = o.request_raw(path, method)
+                    assert status == 404, (method, path, status, data[:200])
+            for path in ("//" + PUBLIC, "/a//b", "/a%2fb", "/a%5cb"):
+                assert o.request(path)[0] == 400, path
+            assert w.cpan.seen == [], w.cpan.seen
+
+    # Clients are sent to upstream without it too.
+    w.backends["cpan"]["delivery"] = "redirect"
+    m = w.manifest(foo, site={"public_url": "https://cpan.example.com/front"})
+    with Overlay(w, settings(m, w.catalog(foo))) as o:
+        status, _, headers = o.request(PUBLIC + "?a=b")
+        assert (status, headers["location"]) == (302, f"{w.cpan.url}{PUBLIC}?a=b"), headers
+        # An address with a path is complete: a proxy has the overlay there.
+        page, url = o.request("/")[1].decode(), "https://cpan.example.com/front"
+        assert f"--from {url} Some::Module" in page, page
+        found = links(page, url + "/")
+        assert found == [f"{url}/authors/id/{foo['path']}{e}" for e in ("", ".sha256")], found
+        for link in found:
+            assert o.request(link.removeprefix(url))[0] == 200, link
+
+    # A slash at the end makes no difference, and only one alone is the root.
+    for setting, prefix in (("/myprefix/", "/myprefix"), ("/", ""), ("", "")):
+        w.prefix = ""
+        with Overlay(w, {**s, "path_prefix": setting}) as o:
+            o.prefix = prefix
+            o.serves(foo)
+            assert o.request("/")[0] == 200
+            assert o.request_raw("/myprefix")[0] == (302 if prefix else 404)
+    w.cpan.seen.clear()
+    for bad in ("myprefix", "/a/../b", "/a%2Fb", "//a"):
+        with Overlay(w, {**s, "path_prefix": bad}) as o:
+            for path in ("/", "/a/", PUBLIC):
+                assert o.request_raw(path)[0] == 503, (bad, path)
+    assert w.cpan.seen == [], w.cpan.seen
 
 
 @test

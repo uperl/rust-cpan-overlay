@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::Prefix;
 use crate::index::{SuppressedPackages, package_order};
 use crate::manifest::{Entry, Manifest};
 
@@ -16,14 +17,21 @@ const SCRIPT: &str = "<script>document.addEventListener('click',e=>{\
     b.setAttribute('aria-expanded',open);b.closest('tr').classList.toggle('open',open)})</script>";
 
 /// `suppressed` is from the merge that made the current index, if that is known.
-pub fn render(manifest: &Manifest, suppressed: Option<&SuppressedPackages>) -> String {
+/// `site.public_url` has the `prefix` already; see [`Prefix::complete`]. Links are
+/// relative to the page, whose URL ends with a slash, because a proxy can have the
+/// overlay at another path than `prefix`.
+pub fn render(
+    manifest: &Manifest,
+    prefix: &Prefix,
+    suppressed: Option<&SuppressedPackages>,
+) -> String {
     let title = manifest.site.title.as_deref().unwrap_or("CPAN Overlay");
     let url = manifest
         .site
         .public_url
         .as_deref()
         .map(|u| u.trim_end_matches('/').to_string())
-        .unwrap_or_else(|| "https://this-overlay.example".to_string());
+        .unwrap_or_else(|| format!("https://this-overlay.example{prefix}"));
 
     let mut html = String::new();
     html.push_str("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">");
@@ -85,7 +93,7 @@ pub fn render(manifest: &Manifest, suppressed: Option<&SuppressedPackages>) -> S
 fn row(entry: &Entry, suppressed: Option<&SuppressedPackages>) -> String {
     let (version, download, upstream, summary, packages) = match entry {
         Entry::Release(d) => {
-            let href = esc(&format!("/authors/id/{}", d.path));
+            let href = esc(&format!("authors/id/{}", d.path));
             let download = format!(
                 "<a href=\"{href}\">{}</a> (<a href=\"{href}.sha256\" title=\"{}\">SHA-256</a>)",
                 esc(d.file_name()),
@@ -123,7 +131,7 @@ fn row(entry: &Entry, suppressed: Option<&SuppressedPackages>) -> String {
     let replaces = upstream.as_ref().map_or("&mdash;".to_string(), |u| {
         format!(
             "<a href=\"{}\">{}</a>",
-            esc(&format!("/authors/id/{}", u.path)),
+            esc(&format!("authors/id/{}", u.path)),
             esc(&u.version)
         )
     });
@@ -172,6 +180,7 @@ fn esc(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::redirect::Url;
     use serde_json::{Value, json};
 
     fn sample() -> Value {
@@ -179,7 +188,63 @@ mod tests {
     }
 
     fn page(v: &Value, suppressed: Option<&SuppressedPackages>) -> String {
-        render(&Manifest::from_json(&v.to_string()).unwrap(), suppressed)
+        let manifest = Manifest::from_json(&v.to_string()).unwrap();
+        render(&manifest, &Prefix::default(), suppressed)
+    }
+
+    /// Whatever the path in the public URL is, and also if it isn't the prefix.
+    #[test]
+    fn links_are_below_the_public_url() {
+        for (prefix, public_url, address) in [
+            ("", "https://a.example", "https://a.example"),
+            (
+                "",
+                "https://a.example/perl/cpan",
+                "https://a.example/perl/cpan",
+            ),
+            (
+                "/myprefix",
+                "https://a.example/",
+                "https://a.example/myprefix",
+            ),
+            (
+                "/myprefix",
+                "https://a.example/perl/cpan",
+                "https://a.example/perl/cpan",
+            ),
+        ] {
+            let prefix = Prefix::from_setting(Some(prefix)).unwrap();
+            let mut m = Manifest::from_json(&sample().to_string()).unwrap();
+            m.site.public_url = Some(public_url.into());
+            prefix.complete(&mut m);
+            let html = render(&m, &prefix, None);
+            assert!(html.contains(&format!("cpanm --from {address} Some::Module")));
+            let page = Url::parse(&format!("{address}/")).unwrap();
+            let links: Vec<String> = html
+                .split("href=\"")
+                .skip(1)
+                .map(|l| page.join(l.split('"').next().unwrap()).unwrap().into())
+                .collect();
+            // An archive, its checksum, and the release that another one replaces.
+            for path in [
+                "L/LO/LOCAL/Personal-Tools-0.01.tar.gz",
+                "L/LO/LOCAL/Personal-Tools-0.01.tar.gz.sha256",
+                "A/AU/AUTHOR/Foo-Bar-1.24.tar.gz",
+            ] {
+                let want = format!("{address}/authors/id/{path}");
+                assert!(links.contains(&want), "{want} not in {links:?}");
+            }
+            let elsewhere = |l: &&String| !l.starts_with(&format!("{address}/authors/id/"));
+            assert_eq!(
+                links.iter().filter(elsewhere).collect::<Vec<_>>(),
+                [REPO_URL]
+            );
+        }
+        let prefix = Prefix::from_setting(Some("/perl/cpan")).unwrap();
+        let mut m = Manifest::from_json(&sample().to_string()).unwrap();
+        m.site.public_url = None;
+        let html = render(&m, &prefix, None);
+        assert!(html.contains("https://this-overlay.example/perl/cpan Some::Module"));
     }
 
     /// The row of the distribution `name`, and the one with its details.
@@ -207,19 +272,21 @@ mod tests {
         let html = page(&sample(), None);
         let (foo, _) = rows(&html, "Foo-Bar");
         // The patched release links to what it replaces; the personal one has nothing to.
-        assert!(foo.ends_with(
-            "<td><a href=\"/authors/id/A/AU/AUTHOR/Foo-Bar-1.24.tar.gz\">1.24</a></td>"
-        ));
+        assert!(
+            foo.ends_with(
+                "<td><a href=\"authors/id/A/AU/AUTHOR/Foo-Bar-1.24.tar.gz\">1.24</a></td>"
+            )
+        );
         assert!(
             !foo.contains("Fix Perl") && !foo.contains("Foo::Bar"),
             "{foo}"
         );
         let (personal, _) = rows(&html, "Personal-Tools");
         assert!(personal.contains(
-            "<a href=\"/authors/id/L/LO/LOCAL/Personal-Tools-0.01.tar.gz\">Personal-Tools-0.01.tar.gz</a>"
+            "<a href=\"authors/id/L/LO/LOCAL/Personal-Tools-0.01.tar.gz\">Personal-Tools-0.01.tar.gz</a>"
         ));
         assert!(
-            personal.contains("href=\"/authors/id/L/LO/LOCAL/Personal-Tools-0.01.tar.gz.sha256\"")
+            personal.contains("href=\"authors/id/L/LO/LOCAL/Personal-Tools-0.01.tar.gz.sha256\"")
         );
         assert!(personal.ends_with("SHA-256</a>)</td><td>&mdash;</td>"));
     }
@@ -281,7 +348,7 @@ mod tests {
         let (foo, details) = rows(&html, "Foo-Bar");
         assert!(foo.ends_with(
             "<td>Suppressed</td><td>&mdash;</td>\
-             <td><a href=\"/authors/id/A/AU/AUTHOR/Foo-Bar-1.24.tar.gz\">1.24</a></td>"
+             <td><a href=\"authors/id/A/AU/AUTHOR/Foo-Bar-1.24.tar.gz\">1.24</a></td>"
         ));
         assert!(details.contains(
             "<p>Eats &lt;files&gt;</p><p>The list of suppressed packages is not available"

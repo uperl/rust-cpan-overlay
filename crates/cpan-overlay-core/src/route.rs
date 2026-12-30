@@ -6,6 +6,9 @@ use crate::manifest::{Manifest, valid_file_name};
 pub enum Route<'a> {
     /// The human-readable homepage.
     Home,
+    /// The mount path without its `/`, only with a [`Prefix`](crate::Prefix).
+    /// Relative links need that, so redirect to it.
+    Mount,
     /// The merged `02packages.details.txt[.gz]`.
     Index {
         compressed: bool,
@@ -27,7 +30,8 @@ pub enum Route<'a> {
     BadRequest,
 }
 
-/// Route a request. `path` is the URL path without query string.
+/// Route a request. `path` is the URL path without query string, and without the
+/// prefix; see [`Prefix::route`](crate::Prefix::route).
 pub fn route<'a>(manifest: &'a Manifest, method: &str, path: &'a str) -> Route<'a> {
     if !is_safe_path(path) {
         return Route::BadRequest;

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""What cpanm and Carton do with historical archives, end to end.
+"""What cpanm, Carton and upt do with an overlay and its historical archives, end to end.
 
     cargo build --release --target wasm32-wasip1 -p cpan-overlay-compute
     examples/viceroy/test-clients.py [test...]
 
-Needs Python 3, Viceroy, make, cpanm, Carton and Module::Signature. The last two can
-be in a directory of their own:
+Needs Python 3, Viceroy, make, cpanm, upt, Carton and Module::Signature. The last two
+can be in a directory of their own:
 
     cpanm -L /some/dir Carton Module::Signature
     PATH=/some/dir/bin:$PATH PERL5LIB=/some/dir/lib/perl5 examples/viceroy/test-clients.py
@@ -17,6 +17,7 @@ back to are answered by a proxy, which also shows what was asked of them.
 import gzip
 import importlib.util
 import io
+import json
 import os
 import pathlib
 import shutil
@@ -80,6 +81,11 @@ def publish_upstream(w, indexed, listed, stored):
     return sums.encode()
 
 
+def upt_config(base):
+    """That installs into this directory."""
+    return f'[perl]\ndefault = "test"\n[perl.test]\ninstall-base = {json.dumps(str(base))}\n'
+
+
 class Client:
     """A user's home and project directories."""
 
@@ -89,6 +95,10 @@ class Client:
         self.project = self.path / "project"
         for d in ("home", "gnupg", "project"):
             (self.path / d).mkdir(mode=0o700)
+        # Given explicitly, as the default location depends on the system.
+        self.upt_config = self.path / "upt.toml"
+        self.upt_config.write_text(upt_config(self.project / "local"))
+        self.environ = dict(os.environ)
         self.public = Origin({})
 
     def __enter__(self):
@@ -100,9 +110,12 @@ class Client:
 
     def run(self, *command, **more):
         self.public.seen.clear()
-        # Not the user's options, such as --from.
-        env = {k: v for k, v in os.environ.items()
-               if k == "PERL5LIB" or not k.startswith("PERL") and not k.lower().endswith("_proxy")}
+        # Not the user's options, such as --from, or directories.
+        env = {k: v for k, v in self.environ.items()
+               if k == "PERL5LIB" or not k.startswith(("PERL", "XDG_", "UPT_"))
+               and not k.lower().endswith("_proxy")}
+        env.update({f"XDG_{d}_HOME": str(self.path / "home" / d.lower())
+                    for d in ("CONFIG", "CACHE", "STATE", "DATA")})
         proxy = {k: self.public.url for k in ("http_proxy", "https_proxy", "all_proxy")}
         env.update(proxy, no_proxy="127.0.0.1", HOME=str(self.path / "home"),
                    GNUPGHOME=str(self.path / "gnupg"),
@@ -123,6 +136,11 @@ class Client:
     def clean(self):
         for d in (self.project / "local", self.path / "cpanm"):
             shutil.rmtree(d, ignore_errors=True)
+
+    def upt(self, url, name):
+        """Install this module from the index of the mirror."""
+        return self.run("upt", "--config", str(self.upt_config), "cpan", "install",
+                        "--source", "mirror", "--mirror-base-url", url, name)
 
     # cpanm
 
@@ -173,7 +191,7 @@ class Client:
 
 
 def o_url(o):
-    return f"http://127.0.0.1:{o.port}"
+    return f"http://127.0.0.1:{o.port}{o.prefix}"
 
 
 def overlay(w, manifest, *catalogs):
@@ -329,8 +347,73 @@ def carton_and_public_releases_deleted_from_cpan(w):
             assert ok and client.has("Other", "1.0"), out
 
 
+@test
+def cpanm_below_a_prefix(_):
+    """The same as above, with the mirror below a path."""
+    catalog.below_a_prefix(cpanm_verifies_historical_archives)
+
+
+@test
+def carton_below_a_prefix(_):
+    catalog.below_a_prefix(carton_reproduces_superseded_and_removed_releases,
+                           carton_fails_on_a_withdrawn_release)
+
+
+def installs_by_name(w, prefix):
+    """From the index, with each client, and with and without a slash at the end."""
+    w.prefix = prefix
+    foo = put(w, "Foo", "1.0")
+    publish_upstream(w, "1.0", listed=["1.0"], stored=["1.0"])
+    with Client() as client, overlay(w, w.manifest(foo), w.catalog(foo)) as o:
+        for url in (o_url(o), o_url(o) + "/"):
+            for name in ("Foo", "Other"):
+                for install in (
+                    lambda: client.run("cpanm", "--verify", "-L", "local", "--from", url, name),
+                    lambda: client.upt(url, name),
+                ):
+                    client.clean()
+                    ok, out = install()
+                    assert ok and client.has(name, "1.0"), (url, name, out)
+                    assert client.public.seen == [], client.public.seen
+        client.lock(o, "Other", "1.0")
+        client.reproduces(o, "Other", "1.0")
+
+
+@test
+def installs_by_name_at_the_root(w):
+    installs_by_name(w, "")
+
+
+@test
+def installs_by_name_below_a_prefix(w):
+    installs_by_name(w, "/myprefix")
+
+
+@test
+def installs_by_name_below_a_nested_prefix(w):
+    installs_by_name(w, "/perl/cpan")
+
+
+@test
+def the_users_own_upt_is_left_alone(w):
+    """Whatever the environment says about where its config and data are."""
+    foo = put(w, "Foo", "1.0")
+    with Client() as client, overlay(w, w.manifest(foo), w.catalog(foo)) as o:
+        theirs = client.path / "theirs"
+        config = theirs / "config/upt/config.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text(upt_config(theirs / "perl"))
+        for d in ("config", "cache", "state", "data"):
+            client.environ[f"XDG_{d.upper()}_HOME"] = str(theirs / d)
+        ok, out = client.upt(o_url(o), "Foo")
+        assert ok and client.has("Foo", "1.0"), out
+        files = [f for f in theirs.rglob("*") if not f.is_dir()]
+        assert files == [config], files
+        assert config.read_text() == upt_config(theirs / "perl")
+
+
 def check_tools():
-    missing = [t for t in ("make", "cpanm", "carton", "cpansign") if not shutil.which(t)]
+    missing = [t for t in ("make", "cpanm", "carton", "cpansign", "upt") if not shutil.which(t)]
     # Without it cpanm only warns, and verifies nothing.
     if subprocess.run(["perl", "-MModule::Signature", "-e1"], capture_output=True).returncode:
         missing.append("Module::Signature")
