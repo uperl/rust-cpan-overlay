@@ -321,6 +321,11 @@ decompressing 23 MB for each request. What the *overlay* changes always applies.
 - `status` is `latest` for an active release, and `cpan` for one in the history.
 - `date` is the `mtime`, and `checksum_md5` the `md5`. They are left out if unknown.
 - `author` is the namespace, `LOCAL`, where MetaCPAN has an author.
+- A `LOCAL` archive is only an answer if it can be downloaded, by the same check as for its URL. The
+  manifest can be older or newer than the catalog. If the chosen release was withdrawn, that is a 410, and no other
+  release takes its place. If the catalog lacks it, or has other bytes for it, that is a 503.
+- Every answer has `release`, `version`, `distribution`, `status` and an HTTP(S) `download_url`. A few old
+  releases on MetaCPAN don't, and are a 502. The date and checksums can be missing, but not wrong.
 - Public answers keep MetaCPAN's URL. The overlay's upstream may be a mirror that doesn't have
   BackPAN releases, and the checksum is the same wherever the archive comes from.
 
@@ -420,8 +425,10 @@ Alternatives considered:
 
 | Situation | Answer |
 |---|---|
-| MetaCPAN is needed, and fails, times out or answers something unexpected | 502 |
-| The catalog is needed and unavailable | 503 |
+| MetaCPAN is needed, and fails, times out, or answers something unexpected or more than 1 MiB | 502 |
+| The chosen `LOCAL` release was withdrawn | 410 |
+| The catalog is required and unavailable, for any `LOCAL` release, or it doesn't match the manifest | 503 |
+| Legacy mode, and the active `LOCAL` release isn't the answer | 503 |
 | There is no module index, and neither the active `LOCAL` release nor the catalog alone gives the answer | 503, and the log says why. MetaCPAN isn't asked. |
 | MetaCPAN's search has more distributions than fit in one answer | 502 |
 | The merged index can't be built, and there is no last known good one | 503 |
@@ -440,7 +447,8 @@ MetaCPAN.
 - **CPU:** 50 ms for each request. The merged index is far too large to read every time. What
   the API needs from it is small: the active `LOCAL` packages, the gone ones, the covered
   distributions and the private names. This is stored in the cache whenever the index is built, as
-  the suppressed packages are now, separately for each manifest and module index. If it isn't
+  the suppressed packages are now, separately for each manifest, catalog and module index: those that were
+  read, even if others arrive at the same time. If it isn't
   cached, the index is built first, as it is for a mirror client.
 - **Config Store:** 500 entries, and 100 on trial accounts. During a switch, two module
   indexes need at least 4 entries, or 34 with 700 releases.

@@ -41,7 +41,7 @@ def numify(version):
 
 
 def release(distribution, version, status, modules, date="2020-01-01"):
-    """A public release, and each module with its version."""
+    """A public release, and each module with its version, or several from one file."""
     return {"distribution": distribution, "version": version, "status": status,
             "modules": modules, "date": f"{date}T00:00:00", "author": "AUTHOR"}
 
@@ -59,7 +59,7 @@ def documents(r, kind):
         return [{**common, "name": name, "checksum_md5": "0" * 32, "checksum_sha256": sha256(name)}]
     return [{**common, "name": "X.pm", "release": name, "module": [{
         "name": m, "version": v, "version_numified": numify(v), "indexed": True, "authorized": True,
-    }]} for m, v in r["modules"].items()]
+    } for v in (vs if isinstance(vs, list) else [vs])]} for m, vs in r["modules"].items()]
 
 
 def matches(query, doc):
@@ -90,6 +90,20 @@ def matches(query, doc):
     raise AssertionError(f"unknown query {kind}")
 
 
+def inner_hits(query, doc):
+    """The modules that match, by default only the first three."""
+    if "function_score" in query:
+        query = query["function_score"]["query"]
+    nested = next(q["nested"] for q in query["bool"]["must"] if "nested" in q)
+    options = nested.get("inner_hits", {})
+    found = [m for m in doc["module"] if matches(nested["query"], m)[0]]
+    for sort in options.get("sort", []):
+        (field, order), = sort.items()
+        found.sort(key=lambda m: m[field.removeprefix("module.")], reverse=order == {"order": "desc"})
+    return [{"_source": {k: m[k] for k in ("name", "version") if m[k]}}
+            for m in found[:options.get("size", 3)]]
+
+
 def search(docs, body):
     found = [(score, d) for d in docs for ok, score in [matches(body["query"], d)] if ok]
 
@@ -118,8 +132,7 @@ def search(docs, body):
     for score, d in found[:body["size"]]:
         hit = {"_score": score, "_source": {k: d[k] for k in body["_source"] if k in d}}
         if "module" in d:
-            modules = [{"_source": {k: m[k] for k in ("name", "version") if m[k]}} for m in d["module"]]
-            hit["inner_hits"] = {"module": {"hits": {"hits": modules}}}
+            hit["inner_hits"] = {"module": {"hits": {"hits": inner_hits(body["query"], d)}}}
         hits.append(hit)
     return {"timed_out": False, "_shards": {"failed": 0}, "hits": {"total": len(found), "hits": hits}}
 
@@ -190,7 +203,10 @@ class MetaCpan:
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Location", "/v1/elsewhere")
                 self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # The overlay doesn't read everything if it is too much.
 
             def log_message(self, *args):
                 pass
@@ -390,6 +406,55 @@ def another_distribution_has_the_module(w):
 
 
 @test
+def a_file_with_a_module_several_times(w):
+    """The highest version counts, even if it isn't among the first ones."""
+    w.api.releases = [
+        release("Many", "3.0", "cpan", {"Many::Times": ["0.1", "0.2", "0.3", None, "1.5", "0.4"]}),
+        release("Many", "4.0", "latest", {"Many::Other": "4.0", "Many::Times": "9"}),
+    ]
+    old = w.release("Ours", "1.0", {"Many::Times": "1.0"})
+    with Overlay(w, w.settings([old])) as o:
+        assert which(o, "Many::Times", "version=%3C2") == "Many-3.0"
+        # Only those that match.
+        assert which(o, "Many::Times", "version=%3C1.5") == "LOCAL Ours-1.0"
+        assert which(o, "Many::Times", "version=%3C1.0") == "Many-3.0"
+
+
+@test
+def archives_that_cannot_be_downloaded(w):
+    """Whatever the archive's own URL says, this doesn't send anyone there."""
+    all = foo_bar(w)
+    old, new = all[0], all[1]
+    good = w.settings(all, [new])
+    path = "/authors/id/" + new["path"]
+    with Overlay(w, good) as o:
+        assert o.request(path)[0] == 200 and which(o, "Foo::Bar") == "LOCAL Foo-Bar-1.2402"
+    legacy = {k: v for k, v in good.items() if not k.startswith(("catalog", "modules"))}
+    for s, status in (
+        # An older manifest after a withdrawal, a newer one than the catalog, and other bytes.
+        (w.settings([old, {**new, "gone": True}, all[2]], [new]), 410),
+        (w.settings([old, all[2]], [new]), 503),
+        (w.settings([old, {**new, "sha256": "0" * 64}, all[2]], [new]), 503),
+        (legacy, 503),
+        ({**legacy, "catalog_mode": "legacy"}, 200),
+    ):
+        with Overlay(w, s) as o:
+            assert o.request(path)[0] == status, status
+            for name in ("Foo::Bar", "Foo-Bar"):
+                for query in ("", "dev=1", "version===1.2402"):
+                    if s.get("catalog_mode") == "legacy" and query == "dev=1":
+                        ask(o, name, query, 503)  # That needs to know the older releases.
+                        continue
+                    v = ask(o, name, query, status)
+                    assert (v is None) == (status != 200), v
+            if status == 410:
+                data = o.request("/metacpan/v1/download_url/Foo::Bar")[1]
+                assert json.loads(data)["message"] == "withdrawn on 2026-12-01 (security): Use another"
+                assert which(o, "Foo::Bar", "version===1.2401") == "LOCAL Foo-Bar-1.2401"
+    assert w.api.asked() == []
+
+
+@test
 def what_an_answer_looks_like(w):
     all = foo_bar(w)
     for w.prefix in ("", "/perl/cpan"):
@@ -490,9 +555,18 @@ def when_something_is_missing(w):
             ask(o, "Try::It", status=502)
         w.api.replace = {}
         assert which(o, "Try::It") == "Try-It-0.32"
+        # Right, but only after more white space than anyone needs.
+        right = json.dumps(w.api.answer("GET", "/v1/download_url/Try::It", "")[1]).encode()
+        w.api.replace = {"/": (200, b" " * 500_000 + right)}
+        assert which(o, "Try::It") == "Try-It-0.32"
+        w.api.replace = {"/": (200, b" " * 5_000_000 + right)}
+        ask(o, "Try::It", status=502)
+        assert "more than" in o.log(), o.log()
+        w.api.replace = {}
     with Overlay(w, w.settings(all)) as o:
-        w.api.replace = {"file/_search": (500, {})}
-        ask(o, "Foo::Bar", "version=%3C1.25", 502)
+        for reply in ((500, {}), (200, b" " * 5_000_000)):
+            w.api.replace = {"file/_search": reply}
+            ask(o, "Foo::Bar", "version=%3C1.25", 502)
         w.api.replace = {}
         assert which(o, "Foo::Bar", "version=%3C1.25") == "LOCAL Foo-Bar-1.2402"
     w.api.asked()
@@ -510,7 +584,7 @@ def when_something_is_missing(w):
     s = w.settings(all, all[1:2])
     del s["catalog"]
     with Overlay(w, s) as o:
-        assert which(o, "Foo::Bar") == "LOCAL Foo-Bar-1.2402"
+        ask(o, "Foo::Bar", status=503)
         ask(o, "Foo::Bar", "version===1.2401", 503)
         ask(o, "Try::It", status=503)
         assert "catalog is missing" in o.log(), o.log()

@@ -4,13 +4,19 @@
 //! Nothing here sends anything. The caller does that, with only what is in an [`Ask`]:
 //! nothing else from a client's request may get to MetaCPAN.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::io::Read;
+
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::{Value, json};
 
 use crate::catalog::{self, Catalog};
-use crate::manifest::{valid_dist_name, valid_package};
+use crate::manifest::{Manifest, valid_dist_name, valid_hex, valid_package};
 use crate::modules::{self, Modules};
 use crate::origin_url;
+use crate::published::{Lookup, Source};
+use crate::redirect::Url;
 use crate::requirement::Requirement;
 use crate::resolve::{
     Answer, Choice, Hit, Name, Names, Overlay, Plan, Query, Release, Status, Unavailable,
@@ -73,6 +79,9 @@ pub enum Failure {
     NotFound,
     #[error("{0}")]
     BadRequest(String),
+    /// The release that the overlay would say was withdrawn. Says why, for clients.
+    #[error("{0}")]
+    Withdrawn(String),
     #[error("not supported")]
     Unsupported,
     /// Something of the overlay is missing.
@@ -88,6 +97,7 @@ impl Failure {
         match self {
             Failure::NotFound => 404,
             Failure::BadRequest(_) => 400,
+            Failure::Withdrawn(_) => 410,
             Failure::Unsupported => 501,
             Failure::Unavailable(_) => 503,
             Failure::MetaCpan(_) => 502,
@@ -98,7 +108,7 @@ impl Failure {
     pub fn json(&self) -> String {
         let message = match self {
             Failure::NotFound => "Not found",
-            Failure::BadRequest(why) => why,
+            Failure::BadRequest(why) | Failure::Withdrawn(why) => why,
             Failure::Unsupported => "This overlay does not support this query",
             Failure::Unavailable(_) => "This overlay cannot answer that right now",
             Failure::MetaCpan(_) => "MetaCPAN is needed for this answer, and did not give one",
@@ -129,11 +139,30 @@ pub struct Reply {
     pub body: String,
 }
 
+/// The longest answer from MetaCPAN that is read. A full search takes less than a quarter.
+const MAX_REPLY_LEN: u64 = 1024 * 1024;
+
+impl Reply {
+    /// Read the `body` of an answer, but not more than there is reason to.
+    pub fn read(status: u16, body: impl Read) -> Result<Self, String> {
+        let mut bytes = Vec::new();
+        body.take(MAX_REPLY_LEN + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("can't read the answer: {e}"))?;
+        if bytes.len() as u64 > MAX_REPLY_LEN {
+            return Err(format!("the answer has more than {MAX_REPLY_LEN} bytes"));
+        }
+        let body = String::from_utf8(bytes).map_err(|e| format!("the answer: {e}"))?;
+        Ok(Reply { status, body })
+    }
+}
+
 /// What the overlay's releases are and provide, as far as that can be loaded.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Stored {
-    pub catalog: Option<Catalog>,
-    pub modules: Option<Modules>,
+    /// What [`published::load_catalog`] says: legacy mode isn't a missing catalog.
+    catalog: Result<Option<Catalog>, String>,
+    modules: Option<Modules>,
     /// What is missing, and why.
     pub problems: Vec<String>,
     /// Changes with the catalog and the module index.
@@ -143,39 +172,65 @@ pub struct Stored {
 impl Stored {
     /// Load them from a store of settings, given how to read a key.
     pub fn load<E: std::fmt::Display>(get: impl Fn(&str) -> Result<Option<String>, E>) -> Self {
-        let mut new = Stored::default();
+        // Each key is read only once. So the identity is that of what was loaded, even if
+        // something is published in the meantime.
+        let seen = RefCell::new(BTreeMap::new());
+        let get = |key: &str| -> Result<Option<String>, String> {
+            let mut seen = seen.borrow_mut();
+            let value = seen.entry(key.to_string());
+            value
+                .or_insert_with(|| get(key).map_err(|e| e.to_string()))
+                .clone()
+        };
+        let read = |key: &str| get(key).ok().flatten();
+
+        let mut problems = Vec::new();
         // The headers have checksums of everything else.
         let mut headers = [None, None];
-        match published::load_catalog(&get) {
-            Ok(None) => new.problems.push("catalog_mode is legacy".into()),
-            Err(why) => new.problems.push(format!("no catalog: {why}")),
+        let mut modules = None;
+        let catalog = published::load_catalog(get);
+        match &catalog {
+            Ok(None) => problems.push("catalog_mode is legacy".into()),
+            Err(why) => problems.push(format!("no catalog: {why}")),
             Ok(Some(catalog)) => {
-                let read = |key: &str| get(key).ok().flatten();
                 let number = read(catalog::POINTER_KEY);
                 let number = number.and_then(|n| catalog::parse_number(&n).ok());
-                match number.map(|n| (n, Modules::load(n, &get))) {
-                    Some((n, Ok(Some(index)))) => {
-                        if let Err(why) = index.check_complete(&catalog) {
-                            new.problems.push(why);
-                        }
-                        new.modules = Some(index);
-                        headers =
-                            [catalog::header_key(n), modules::header_key(n)].map(|k| read(&k));
+                // It was good enough for the catalog.
+                let number = number.unwrap_or_default();
+                headers[0] = read(&catalog::header_key(number));
+                match Modules::load(number, get) {
+                    Ok(Some(index)) => {
+                        problems.extend(index.check_complete(catalog).err());
+                        headers[1] = read(&modules::header_key(number));
+                        modules = Some(index);
                     }
-                    Some((n, other)) => {
-                        let why = other.err().unwrap_or("there is none".into());
-                        new.problems.push(format!("no module index: {why}"));
-                        headers[0] = read(&catalog::header_key(n));
-                    }
-                    None => new
-                        .problems
-                        .push("no module index: the catalog changed".into()),
+                    Ok(None) => problems.push("no module index: there is none".into()),
+                    Err(why) => problems.push(format!("no module index: {why}")),
                 }
-                new.catalog = Some(catalog);
             }
         }
-        new.id = sha256_hex(json!(headers).to_string().as_bytes())[..16].to_string();
-        new
+        Stored {
+            catalog,
+            modules,
+            problems,
+            id: sha256_hex(json!(headers).to_string().as_bytes())[..16].to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(catalog: Option<Catalog>, modules: Option<Modules>) -> Self {
+        Stored {
+            catalog: Ok(catalog),
+            modules,
+            problems: Vec::new(),
+            id: String::new(),
+        }
+    }
+
+    /// The overlay with this `manifest`.
+    pub fn overlay<'a>(&'a self, manifest: &'a Manifest) -> Overlay<'a> {
+        let catalog = self.catalog.as_ref().ok().and_then(Option::as_ref);
+        Overlay::new(manifest, catalog, self.modules.as_ref())
     }
 }
 
@@ -202,16 +257,17 @@ pub fn query(name: Name, query: &str) -> Result<Query, Failure> {
     })
 }
 
-/// The JSON for `download_url`. `public_url` is the address of the overlay, and `ask`
-/// sends a request to MetaCPAN.
+/// The JSON for `download_url`. `names` must be from this manifest and what is stored,
+/// and `ask` sends a request to MetaCPAN.
 pub fn download_url(
-    overlay: &Overlay,
+    manifest: &Manifest,
+    stored: &Stored,
     names: &Names,
     query: &Query,
-    public_url: &str,
     mut ask: impl FnMut(&Ask) -> Result<Reply, String>,
 ) -> Result<String, Failure> {
-    let local = |r: &Release| Ok(local(r, public_url));
+    let local = |r: &Release| local(r, manifest, stored);
+    let overlay = stored.overlay(manifest);
     let question = match overlay.plan(names, query)? {
         Plan::Known(None) => return Err(Failure::NotFound),
         Plan::Known(Some(release)) => return local(&release),
@@ -254,8 +310,20 @@ pub fn download_url(
     }
 }
 
-/// The answer for a release of the overlay.
-fn local(r: &Release, public_url: &str) -> String {
+/// The answer for a release of the overlay, if its archive can be downloaded. The
+/// manifest alone doesn't know that: it can be older or newer than the catalog.
+fn local(r: &Release, manifest: &Manifest, stored: &Stored) -> Result<String, Failure> {
+    let unavailable = |why: String| Err(Failure::Unavailable(why));
+    match published::lookup(manifest, &Source::new(&stored.catalog), r.path) {
+        Lookup::Found(d) if d.sha256 == r.sha256 => {}
+        Lookup::Found(_) => return unavailable(format!("{} has another digest", r.path)),
+        Lookup::Withdrawn(w) => return Err(Failure::Withdrawn(w.to_string())),
+        Lookup::NotFound => return unavailable(format!("{} is not published", r.path)),
+        Lookup::Unavailable(why) => return unavailable(why),
+    }
+    let Some(public_url) = &manifest.site.public_url else {
+        return unavailable("the manifest has no site.public_url".into());
+    };
     let file = published::file_name(r.path);
     let mut v = json!({
         "checksum_sha256": r.sha256,
@@ -271,7 +339,7 @@ fn local(r: &Release, public_url: &str) -> String {
     if let Some(date) = r.mtime {
         v["date"] = format!("{date}T00:00:00").into();
     }
-    v.to_string()
+    Ok(v.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -315,7 +383,12 @@ fn search(query: &Query) -> Ask {
     let mut filters = vec![json!({"nested": {
         "path": "module",
         "query": module,
-        "inner_hits": {"_source": ["module.name", "module.version"]},
+        // A file can have the package more than once. The sort below goes by the highest.
+        "inner_hits": {
+            "size": 1,
+            "sort": [{version: {"order": "desc"}}],
+            "_source": ["module.name", "module.version"],
+        },
     }})];
     if !query
         .requirement
@@ -393,14 +466,45 @@ fn text(v: &Value, field: &str) -> Result<String, String> {
         .ok_or_else(|| format!("no {field} in the answer"))
 }
 
-/// `None` if there is none, as for a module without a version.
-fn version(v: &Value) -> Result<Option<String>, String> {
+/// Of a module, so there may be none.
+fn module_version(v: &Value) -> Result<Option<String>, String> {
     match &v["version"] {
         Value::Null => Ok(None),
         Value::String(s) => Ok(Some(s.clone())),
         Value::Number(n) => Ok(Some(n.to_string())),
         other => Err(format!("invalid version {other}")),
     }
+}
+
+/// A checksum in lowercase hex, or `None` if there is none.
+fn checksum(v: &Value, field: &str, len: usize) -> Result<Option<String>, String> {
+    match &v[field] {
+        Value::Null => Ok(None),
+        Value::String(s) if valid_hex(s, len) => Ok(Some(s.clone())),
+        other => Err(format!("invalid {field} {other}")),
+    }
+}
+
+/// What every answer for a client must have, whether MetaCPAN made it or it is made of
+/// a search result. MetaCPAN has a few old releases that lack some of it, and nobody
+/// could use those.
+fn check(v: &Value) -> Result<Answer, String> {
+    text(v, "release")?;
+    let url = text(v, "download_url")?;
+    // Others don't need a host.
+    if !Url::parse(&url).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) {
+        return Err(format!("invalid download_url {url:?}"));
+    }
+    checksum(v, "checksum_md5", 32)?;
+    checksum(v, "checksum_sha256", 64)?;
+    if !v["date"].is_null() {
+        text(v, "date")?;
+    }
+    Ok(Answer {
+        distribution: text(v, "distribution")?,
+        version: text(v, "version")?,
+        status: status(v)?,
+    })
 }
 
 fn status(v: &Value) -> Result<Status, String> {
@@ -421,11 +525,7 @@ fn first_answer(query: &Query, reply: &Reply) -> Result<Option<(Answer, String)>
         404 if v["code"] == 404 => return Ok(None),
         other => return Err(format!("status {other}")),
     }
-    let answer = Answer {
-        distribution: text(&v, "distribution")?,
-        version: version(&v)?.unwrap_or_default(),
-        status: status(&v)?,
-    };
+    let answer = check(&v)?;
     if let Name::Distribution(name) = &query.name
         && *name != answer.distribution
     {
@@ -455,24 +555,18 @@ fn hits(reply: &Reply) -> Result<Vec<(Hit, Value)>, String> {
         return Err(format!("{MAX_HITS} distributions or more have it"));
     }
     let hit = |mut v: Value| {
-        // More than one if a file has the package twice. The highest counts.
-        let modules = v["inner_hits"]["module"]["hits"]["hits"].as_array();
-        let versions = modules
-            .into_iter()
-            .flatten()
-            .map(|m| version(&m["_source"]));
-        let versions = versions.collect::<Result<Vec<_>, _>>()?;
-        let best = |v: &Option<String>| crate::version::Version::new(v.as_deref());
-        let version = versions.into_iter().max_by_key(best);
-        let version = version.ok_or("a hit without a module")?;
+        // The search asked for the highest version only.
+        let version = match v["inner_hits"]["module"]["hits"]["hits"].as_array() {
+            Some(modules) if modules.len() == 1 => module_version(&modules[0]["_source"])?,
+            _ => return Err("a hit without its module".into()),
+        };
         let document = v["_source"].take();
-        for needed in ["author", "release", "download_url"] {
-            text(&document, needed)?;
-        }
+        text(&document, "author")?;
+        let answer = check(&document)?;
         let hit = Hit {
-            distribution: text(&document, "distribution")?,
+            distribution: answer.distribution,
             version,
-            status: status(&document)?,
+            status: answer.status,
         };
         Ok((hit, document))
     };
@@ -483,10 +577,10 @@ fn hits(reply: &Reply) -> Result<Vec<(Hit, Value)>, String> {
 fn with_checksums(mut document: Value, reply: &Reply) -> Result<String, String> {
     let release = found(reply)?.into_iter().next();
     let release = release.ok_or("there is no such release")?;
-    for field in ["checksum_md5", "checksum_sha256"] {
+    for (field, len) in [("checksum_md5", 32), ("checksum_sha256", 64)] {
         // MetaCPAN leaves them out too if it doesn't have them.
-        if release["_source"][field].is_string() {
-            document[field] = release["_source"][field].clone();
+        if let Some(checksum) = checksum(&release["_source"], field, len)? {
+            document[field] = checksum.into();
         }
     }
     if let Some(fields) = document.as_object_mut() {

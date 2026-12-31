@@ -6,6 +6,8 @@ use crate::manifest::Manifest;
 use crate::modules::Source;
 
 const URL: &str = "https://cpan.example.com/perl/";
+/// Something valid.
+const SHA256: &str = "fcde2b2edba56bf408601fb721fe9b5c338d10ee429ea04fae5511b68fbf8fb9";
 
 /// `Foo-Bar` 1.24.1 is a patch, and `Personal-Tools` 0.01 is active. The catalog also
 /// has versions 1.0 of `Old-Public`, which is public now, and of `Old-Secret`.
@@ -18,7 +20,8 @@ struct World {
 impl World {
     fn new() -> Self {
         let text = include_str!("../../tests/fixtures/manifest.json");
-        let manifest = Manifest::from_json(text).unwrap();
+        let mut manifest = Manifest::from_json(text).unwrap();
+        manifest.site.public_url = Some(URL.into());
         let mut all: Value = serde_json::from_str(text).unwrap();
         for name in ["Old-Public", "Old-Secret"] {
             all["distributions"].as_array_mut().unwrap().push(json!({
@@ -46,24 +49,37 @@ impl World {
         }
     }
 
+    fn stored(&self) -> Stored {
+        Stored::new(Some(self.catalog.clone()), Some(self.modules.clone()))
+    }
+
     /// Ask with this query string, and with MetaCPAN's answers. Also returns what
     /// MetaCPAN was asked.
     fn ask(&self, name: &str, text: &str, replies: &[Reply]) -> (Result<Value, Failure>, Vec<Ask>) {
+        self.ask_with(&self.stored(), name, text, replies)
+    }
+
+    fn ask_with(
+        &self,
+        stored: &Stored,
+        name: &str,
+        text: &str,
+        replies: &[Reply],
+    ) -> (Result<Value, Failure>, Vec<Ask>) {
         let rows = "Foo::Bar 1.24 A/AU/AUTHOR/Foo-Bar-1.24.tar.gz\n\
                     Foo::Bar::Legacy 1 A/AU/AUTHOR/Foo-Bar-1.24.tar.gz\n\
                     Old::Public 2.0 A/AU/AUTHOR/Old-Public-2.0.tar.gz\n";
         let index = format!("Line-Count: 3\n\n{rows}");
         let upstream = Index::parse(&index).unwrap();
         let merged = merge(&upstream, &self.manifest).unwrap();
-        let overlay = Overlay::new(&self.manifest, Some(&self.catalog), Some(&self.modules));
-        let names = Names::new(&overlay, &upstream, &merged);
+        let names = Names::new(&stored.overlay(&self.manifest), &upstream, &merged);
         let mut asked = Vec::new();
         let result = Call::new("GET", &format!("/v1/download_url/{name}"));
         let Call::DownloadUrl(name) = result else {
             panic!("{result:?}");
         };
         let result = query(name, text).and_then(|query| {
-            download_url(&overlay, &names, &query, URL, |ask| {
+            download_url(&self.manifest, stored, &names, &query, |ask| {
                 asked.push(ask.clone());
                 Ok(replies[asked.len() - 1].clone())
             })
@@ -79,7 +95,7 @@ fn reply(status: u16, body: Value) -> Reply {
 
 fn answer(distribution: &str, version: &str, status: &str) -> Value {
     json!({
-        "checksum_sha256": "abc", "distribution": distribution, "status": status,
+        "checksum_sha256": SHA256, "distribution": distribution, "status": status,
         "download_url": format!("https://example.com/{distribution}-{version}.tar.gz"),
         "release": format!("{distribution}-{version}"), "version": version, "more": "kept",
     })
@@ -179,7 +195,9 @@ fn public_answers_are_unchanged() {
 fn a_search_decides() {
     let w = World::new();
     let old = answer("Old-Public", "0.9", "cpan");
-    let sums = found(vec![json!({"_source": {"checksum_sha256": "def"}})]);
+    let sums = found(vec![
+        json!({"_source": {"checksum_sha256": "a".repeat(64)}}),
+    ]);
     // Not the active one, so the module's version counts.
     for (hits, want, requests) in [
         (
@@ -215,7 +233,7 @@ fn a_search_decides() {
         match want {
             "Old-Public-0.9" => assert_eq!(got, old),
             "Another-1.5" => {
-                assert_eq!(got["checksum_sha256"], "def");
+                assert_eq!(got["checksum_sha256"], "a".repeat(64));
                 assert!(got.get("checksum_md5").is_none() && got.get("author").is_none());
                 let body: Value = serde_json::from_str(asked[2].body.as_ref().unwrap()).unwrap();
                 assert_eq!(
@@ -258,6 +276,15 @@ fn searches_have_the_rules_of_metacpan() {
         };
         let must = found["bool"]["must"].as_array().unwrap();
         assert_eq!(must[1..].iter().collect::<Vec<_>>(), filters, "{text}");
+        // Only the highest of several, which the others are sorted by too.
+        assert_eq!(
+            must[0]["nested"]["inner_hits"],
+            json!({
+                "size": 1,
+                "sort": [{"module.version_numified": {"order": "desc"}}],
+                "_source": ["module.name", "module.version"],
+            })
+        );
         // It sorts by the same module that it finds.
         let module = &must[0]["nested"]["query"];
         let sort = &v["sort"][1]["module.version_numified"];
@@ -292,6 +319,12 @@ fn unexpected_answers_are_errors() {
     no_module["inner_hits"] = json!({});
     let mut no_url = good_hit();
     no_url["_source"]["download_url"] = Value::Null;
+    let mut two_modules = good_hit();
+    let modules = &mut two_modules["inner_hits"]["module"]["hits"]["hits"];
+    modules
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"_source": {"version": "7"}}));
     let first = reply(200, good.clone());
     let covered = found(vec![hit("Another", "3", "cpan", json!("3"))]);
     let many = (0..MAX_HITS).map(|i| hit(&format!("D{i}"), "3", "cpan", json!("3")));
@@ -302,10 +335,12 @@ fn unexpected_answers_are_errors() {
         vec![reply(500, json!({"code": 500}))],
         vec![reply(400, json!({"message": "Invalid version parameter"}))],
         vec![reply(302, json!({}))],
-        vec![edit("status", "deleted".into())],
-        vec![edit("distribution", Value::Null)],
-        vec![edit("download_url", "".into())],
-        vec![edit("version", json!([1]))],
+        vec![first.clone(), found(vec![two_modules])],
+        vec![
+            first.clone(),
+            covered.clone(),
+            found(vec![json!({"_source": {"checksum_sha256": "abc"}})]),
+        ],
         vec![first.clone(), html(200)],
         vec![first.clone(), reply(403, json!({"message": "no"}))],
         vec![first.clone(), reply(200, json!({"hits": {"hits": []}}))],
@@ -334,6 +369,61 @@ fn unexpected_answers_are_errors() {
         assert_eq!(failure.status(), 502, "{replies:?}: {failure}");
         assert_eq!(asked.len(), replies.len());
     }
+    // Fields that every client needs, and invalid ones, in both kinds of answers.
+    for (field, invalid) in [
+        (
+            "version",
+            vec![Value::Null, json!(""), json!([1]), json!(1.5)],
+        ),
+        ("release", vec![Value::Null, json!(""), json!(1)]),
+        ("distribution", vec![Value::Null, json!("")]),
+        ("status", vec![Value::Null, json!("deleted")]),
+        (
+            "download_url",
+            [
+                "",
+                "x",
+                "/authors/id/x.tar.gz",
+                "//example.com/x.tar.gz",
+                "file:///x",
+                "ftp://example.com/x",
+                "https://",
+            ]
+            .map(Value::from)
+            .into_iter()
+            .chain([Value::Null])
+            .collect(),
+        ),
+        ("date", vec![json!(1), json!("")]),
+        ("checksum_md5", vec![json!("abc"), json!(1), json!(SHA256)]),
+        (
+            "checksum_sha256",
+            vec![json!("abc"), json!(""), json!(SHA256.to_uppercase())],
+        ),
+    ] {
+        for value in invalid {
+            let replies = [edit(field, value.clone())];
+            let (got, _) = w.ask("Old::Public", "", &replies);
+            let failure = got.unwrap_err();
+            assert_eq!(failure.status(), 502, "{field} {value}: {failure}");
+
+            let mut hit = good_hit();
+            hit["_source"][field] = value.clone();
+            let (got, _) = w.ask(
+                "Old::Public",
+                "version=0.5",
+                &[first.clone(), found(vec![hit])],
+            );
+            let failure = got.unwrap_err();
+            assert_eq!(failure.status(), 502, "{field} {value}: {failure}");
+        }
+    }
+    // Checksums and the date can be missing.
+    let mut bare = good.clone();
+    bare.as_object_mut().unwrap().remove("checksum_sha256");
+    let (got, _) = w.ask("Old::Public", "", &[reply(200, bare.clone())]);
+    assert_eq!(got.unwrap(), bare);
+
     // About something else.
     let (got, _) = w.ask("distribution/Other", "", &[first]);
     assert_eq!(got.unwrap_err().status(), 502);
@@ -378,7 +468,7 @@ fn stored_settings() {
         |all: &BTreeMap<String, String>| Stored::load(|key| Ok::<_, String>(all.get(key).cloned()));
 
     let without = load(&all);
-    assert!(without.catalog.is_some() && without.modules.is_none());
+    assert!(matches!(without.catalog, Ok(Some(_))) && without.modules.is_none());
     assert_eq!(without.problems, ["no module index: there is none"]);
 
     all.extend(w.modules.entries(1, 0..0));
@@ -396,17 +486,118 @@ fn stored_settings() {
     d.provides.insert("Foo::New".into(), None);
     let sources = [Source::Manifest(&corrected), Source::Index(&w.modules)];
     let index = Modules::collect(&w.catalog, &sources).unwrap();
+    let new = index.entries(1, 0..1);
     let mut other = all.clone();
-    other.extend(index.entries(1, 0..1));
+    other.extend(new.clone());
     let other = load(&other);
     assert_eq!(other.modules, Some(index));
     assert_ne!(other.id, whole.id);
+
+    // The correction arrives between any two reads. What was loaded and its identity
+    // still belong together.
+    let mut after = all.clone();
+    after.extend(new);
+    for reads in 0..12 {
+        let count = std::cell::Cell::new(0);
+        let mixed = Stored::load(|key| {
+            let from = if count.get() < reads { &all } else { &after };
+            count.set(count.get() + 1);
+            Ok::<_, String>(from.get(key).cloned())
+        });
+        let same = if mixed.modules == whole.modules {
+            &whole
+        } else {
+            &other
+        };
+        assert_eq!(
+            (&mixed.modules, &mixed.id),
+            (&same.modules, &same.id),
+            "{reads}"
+        );
+    }
 
     all.insert("modules_1".into(), "nonsense".into());
     assert!(load(&all).problems[0].starts_with("no module index: modules_1"));
     all.remove("catalog");
     let none = load(&all);
-    assert!(none.catalog.is_none() && none.problems[0].contains("catalog is missing"));
+    assert!(none.catalog.is_err() && none.problems[0].contains("catalog is missing"));
     all.insert("catalog_mode".into(), "legacy".into());
     assert_eq!(load(&all).problems, ["catalog_mode is legacy"]);
+}
+
+#[test]
+fn archives_that_cannot_be_downloaded() {
+    let w = World::new();
+    // The active release, and one in the history.
+    let ask = |stored: &Stored| {
+        [("Foo::Bar", ""), ("Old::Secret", "version===1.0")].map(|(name, version)| {
+            let (got, asked) = w.ask_with(stored, name, version, &[]);
+            assert!(asked.is_empty());
+            got.map_or_else(|e| e.status(), |_| 200)
+        })
+    };
+    let with = |f: &dyn Fn(&mut Catalog)| {
+        let mut catalog = w.catalog.clone();
+        f(&mut catalog);
+        let mut stored = Stored::new(Some(catalog), Some(w.modules.clone()));
+        stored.problems.push("x".into());
+        stored
+    };
+    assert_eq!(ask(&w.stored()), [200, 200]);
+    let first = |c: &Catalog| {
+        let path = |a: &crate::catalog::Artifact| a.name == "Foo-Bar";
+        c.artifacts.iter().position(path).unwrap()
+    };
+
+    // Withdrawn, but an older manifest is still there.
+    let withdrawn = with(&|c| {
+        let i = first(c);
+        let a = &mut c.artifacts[i];
+        (a.backend, a.object) = (None, None);
+        a.withdrawn = Some(crate::catalog::Withdrawn {
+            date: "2026-12-01".into(),
+            category: crate::catalog::Category::Security,
+            note: Some("Use another".into()),
+        });
+    });
+    assert_eq!(ask(&withdrawn), [410, 200]);
+    let (got, _) = w.ask_with(&withdrawn, "distribution/Foo-Bar", "dev=1", &[]);
+    let failure: Value = serde_json::from_str(&got.unwrap_err().json()).unwrap();
+    let why = "withdrawn on 2026-12-01 (security): Use another";
+    assert_eq!(failure, json!({"code": 410, "message": why}));
+
+    // Another archive, or none yet.
+    let other = with(&|c| {
+        let i = first(c);
+        c.artifacts[i].sha256 = "1".repeat(64);
+    });
+    assert_eq!(ask(&other)[0], 503);
+    let none = with(&|c| {
+        let i = first(c);
+        c.artifacts.remove(i);
+    });
+    assert_eq!(ask(&none)[0], 503);
+    let namespace = with(&|c| c.namespace = "OTHER".into());
+    assert_eq!(ask(&namespace), [503, 503]);
+
+    // No catalog, although there should be one. Legacy mode is something else.
+    let mut missing = Stored::new(None, None);
+    assert_eq!(ask(&missing), [200, 503]);
+    missing.catalog = Err("catalog is missing".into());
+    assert_eq!(ask(&missing), [503, 503]);
+}
+
+#[test]
+fn long_answers() {
+    let max = MAX_REPLY_LEN as usize;
+    let read = |bytes: &[u8]| Reply::read(200, bytes);
+    assert_eq!(read(&vec![b' '; max]).unwrap().body.len(), max);
+    assert!(
+        read(&vec![b' '; max + 1])
+            .unwrap_err()
+            .contains("more than")
+    );
+    // However much there is, no more is read.
+    assert!(Reply::read(200, std::io::repeat(b' ')).is_err());
+    assert!(read(b"\xff").is_err());
 }

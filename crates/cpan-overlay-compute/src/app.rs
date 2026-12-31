@@ -10,7 +10,7 @@ use cpan_overlay_core::manifest::{ACTIVE_KEY, Backend, Backends, Delivery, Manif
 use cpan_overlay_core::metacpan::{self, Call, Failure};
 use cpan_overlay_core::mount::PREFIX_KEY;
 use cpan_overlay_core::redirect::{self, FollowError, Followed, Hop, Reply, Target, Url};
-use cpan_overlay_core::resolve::{self, Names, Overlay};
+use cpan_overlay_core::resolve::{self, Names};
 use cpan_overlay_core::{
     Lookup, Prefix, Route, Source, Stored, checksums, home, index, load_catalog, lookup,
     origin_url, sha256_hex,
@@ -323,7 +323,7 @@ fn build_index(config: &Config, stored: Option<&metacpan::Stored>) -> Result<Bui
     let upstream = index::Index::parse(&text)?;
     let merged = index::merge(&upstream, manifest)?;
     let names = stored.map(|stored| {
-        let names = Names::new(&overlay(manifest, stored), &upstream, &merged);
+        let names = Names::new(&stored.overlay(manifest), &upstream, &merged);
         serde_json::to_vec(&names).map(|json| (names_key(&index_key(config), stored), json))
     });
     let names = names.transpose()?;
@@ -367,10 +367,6 @@ fn read_stored() -> metacpan::Stored {
     })
 }
 
-fn overlay<'a>(manifest: &'a Manifest, stored: &'a metacpan::Stored) -> Overlay<'a> {
-    Overlay::new(manifest, stored.catalog.as_ref(), stored.modules.as_ref())
-}
-
 fn serve_metacpan(config: &Config, call: Call, req: &Request) -> Response {
     let answer = match call {
         Call::DownloadUrl(name) => metacpan::query(name, req.get_query_str().unwrap_or_default())
@@ -397,8 +393,8 @@ fn serve_metacpan(config: &Config, call: Call, req: &Request) -> Response {
 fn download_url(config: &Config, query: &resolve::Query) -> Result<String, Failure> {
     let unavailable = |why: &str| Err(Failure::Unavailable(why.to_string()));
     let manifest = &config.manifest;
-    let (Some(api), Some(public_url)) = (&manifest.metacpan, &manifest.site.public_url) else {
-        return unavailable("the manifest is incomplete");
+    let Some(api) = &manifest.metacpan else {
+        return unavailable("the manifest has no metacpan");
     };
     let Some((backend, base_url)) = http_backend(manifest, &api.backend) else {
         return unavailable("the metacpan backend is not http");
@@ -418,14 +414,10 @@ fn download_url(config: &Config, query: &resolve::Query) -> Result<String, Failu
         let url = format!("{base_url}/{}", ask.path);
         let got = fetch(&manifest.backends, backend, &method, &url, sent);
         let got = got.map_err(|e| e.to_string())?;
-        let body = String::from_utf8(got.response.into_body_bytes());
-        Ok(metacpan::Reply {
-            status: got.status,
-            body: body.map_err(|e| format!("{url}: {e}"))?,
-        })
+        metacpan::Reply::read(got.status, got.response.into_body())
+            .map_err(|e| format!("{url}: {e}"))
     };
-    let overlay = overlay(manifest, &stored);
-    metacpan::download_url(&overlay, &names, query, public_url, ask).map_err(|e| match e {
+    metacpan::download_url(manifest, &stored, &names, query, ask).map_err(|e| match e {
         Failure::Unavailable(why) => {
             Failure::Unavailable([&[why], &stored.problems[..]].concat().join("; "))
         }

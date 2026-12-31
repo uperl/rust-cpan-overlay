@@ -105,6 +105,7 @@ fn manifest(distributions: Vec<Value>) -> Manifest {
     Manifest::from_json(
         &json!({
             "schema_version": 1, "upstream": {"backend": "cpan"},
+            "site": {"public_url": "https://cpan.example.com"},
             "backends": {"cpan": http("https://cpan.example.com"), "b": http("https://b.example.com")},
             "distributions": distributions,
         })
@@ -306,7 +307,7 @@ impl World {
         hits: &[Hit],
         releases: &[&str],
     ) -> String {
-        use crate::metacpan::{Ask, Failure, Reply, download_url};
+        use crate::metacpan::{Ask, Failure, Reply, Stored, download_url};
         let status = |s| match s {
             Status::Latest => "latest",
             Status::Cpan => "cpan",
@@ -328,7 +329,8 @@ impl World {
                 (1, path) if path.starts_with("download_url/") => match &answer {
                     Some(a) => {
                         let mut v = document(&a.distribution, &a.version, a.status);
-                        v["checksum_sha256"] = v["release"].clone();
+                        let release = v["release"].as_str().unwrap();
+                        v["checksum_sha256"] = crate::sha256_hex(release.as_bytes()).into();
                         v
                     }
                     None => {
@@ -354,7 +356,8 @@ impl World {
                     let body: Value = serde_json::from_str(ask.body.as_ref().unwrap()).unwrap();
                     let terms = &body["query"]["bool"]["must"];
                     assert_eq!(terms[0]["term"]["author"], "AUTHOR");
-                    let sha256 = &terms[1]["term"]["name"];
+                    let release = terms[1]["term"]["name"].as_str().unwrap();
+                    let sha256 = crate::sha256_hex(release.as_bytes());
                     found(json!([{"_source": {"checksum_sha256": sha256}}]))
                 }
                 _ => panic!("{asked}: {ask:?}"),
@@ -364,7 +367,8 @@ impl World {
                 body: body.to_string(),
             })
         };
-        match download_url(overlay, names, query, "https://cpan.example.com", ask) {
+        let stored = Stored::new(overlay.catalog.cloned(), overlay.modules.cloned());
+        match download_url(overlay.manifest, &stored, names, query, ask) {
             Err(Failure::NotFound) => "404".into(),
             Err(other) => panic!("{other}"),
             Ok(text) => {
@@ -374,7 +378,8 @@ impl World {
                 match v["download_url"].as_str().unwrap() {
                     url if url.contains("/L/LO/LOCAL/") => format!("LOCAL {release}"),
                     _ => {
-                        assert_eq!(v["checksum_sha256"], release);
+                        let sha256 = crate::sha256_hex(release.as_bytes());
+                        assert_eq!(v["checksum_sha256"], sha256);
                         release.into()
                     }
                 }
