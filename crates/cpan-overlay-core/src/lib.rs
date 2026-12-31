@@ -19,6 +19,8 @@ pub mod published;
 pub mod publisher;
 pub mod redirect;
 pub mod release;
+pub mod requirement;
+pub mod resolve;
 pub mod route;
 pub mod version;
 

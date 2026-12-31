@@ -48,13 +48,27 @@ pub fn readings(path: &str) -> impl Iterator<Item = DistInfo<'_>> {
     literal.into_iter().chain(joined)
 }
 
+/// The distribution name in a file name, if there is no doubt about it: a version can
+/// only start in one place. This is stricter than having one of the [`readings`], as
+/// `Foo-0.6-1.0` could be Foo 0.6-1.0 too, and `Foo-0.6-.7` could be Foo-0.6 .7.
+pub fn certain_name(path: &str) -> Option<&str> {
+    let info = split_last(path)?;
+    let like_version = |part: &&str| {
+        part.trim_start_matches(['v', 'V'])
+            .starts_with(|c: char| c.is_ascii_digit() || c == '.')
+    };
+    // The version may go on after a '-', like `1.0-TRIAL`.
+    let starts = info.name.split('-').skip(1).chain(info.version.split('-'));
+    (starts.filter(like_version).count() == 1).then_some(info.name)
+}
+
 /// `path` without the extension of an archive, if it has one.
 pub(crate) fn stem(path: &str) -> Option<&str> {
     EXTENSIONS.iter().find_map(|ext| {
-        path.len()
-            .checked_sub(ext.len())
-            .filter(|&n| path[n..].eq_ignore_ascii_case(ext))
-            .map(|n| &path[..n])
+        // Nothing says that a path is ASCII, so `n` may be inside of a character.
+        let n = path.len().checked_sub(ext.len())?;
+        let (stem, end) = path.split_at_checked(n)?;
+        end.eq_ignore_ascii_case(ext).then_some(stem)
     })
 }
 
@@ -131,6 +145,45 @@ mod tests {
         assert_eq!(version("Foo-1.2-3.0.tar.gz", "Foo-1.2"), Some("3.0"));
         assert_eq!(version("Foo-1.2-3.0.tar.gz", "Foo"), None);
         assert_eq!(version("Foo-1.2.tar.gz", "Bar"), None);
+    }
+
+    #[test]
+    fn names_without_a_doubt() {
+        for (path, want) in [
+            ("A/AU/AUTHOR/Foo-Bar-1.0.tar.gz", Some("Foo-Bar")),
+            ("Foo-v1.2.3.tar.gz", Some("Foo")),
+            ("Foo-1.0-TRIAL.tar.gz", Some("Foo")),
+            ("Foo-vendor-1.0.tar.gz", Some("Foo-vendor")),
+            ("3Foo-1.0.tar.gz", Some("3Foo")),
+            ("Foo-0.6-1.tar.gz", None),
+            ("Foo-0.6-1.0.tar.gz", None),
+            ("Foo-0.6-v1.tar.gz", None),
+            ("Foo-v0.6-1.tar.gz", None),
+            ("Foo-V0.6-1.tar.gz", None),
+            ("Foo-.6-1.tar.gz", None),
+            ("Foo-0.6-TRIAL-1.tar.gz", None),
+            ("Foo-0.6-.7.tar.gz", None),
+            ("Foo-0.6-v.7.tar.gz", None),
+            ("Foo-0.6-TRIAL-.7.tar.gz", None),
+            ("Foo-1.0-TRIAL2.tar.gz", Some("Foo")),
+            ("Foo-1.0-vendor.tar.gz", Some("Foo")),
+            ("Foo-89-1.0.tar.gz", None),
+            ("Foo.tar.gz", None),
+        ] {
+            assert_eq!(certain_name(path), want, "{path}");
+        }
+    }
+
+    #[test]
+    fn names_that_are_not_ascii() {
+        // `.tar.gz`, `.tgz` and others would start inside of the last character.
+        assert_eq!(p("Foo-1.0😀.zip"), Some(("Foo", "1.0😀")));
+        assert_eq!(p("Foo-1.0é.tar.gz"), Some(("Foo", "1.0é")));
+        assert_eq!(p("Föö-0.6-1.tgz"), Some(("Föö", "0.6-1")));
+        assert_eq!(certain_name("Föö-1.0😀.zip"), Some("Föö"));
+        for path in ["😀", "a😀", "ab😀", "abc😀", "😀😀", "Foo-1.0.😀"] {
+            assert_eq!(p(path), None, "{path}");
+        }
     }
 
     #[test]
