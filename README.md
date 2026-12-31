@@ -56,6 +56,7 @@ artifacts:
   overlay's own archives are served only from the catalog.
 * `catalog`, `catalog_<N>`, `catalog_<N>_0` …: the catalog. See
   [Historical artifacts](#historical-artifacts).
+* `modules_<N>`, `modules_<N>_0` …: the [module index](#the-module-index) of catalog N.
 
 > **Upgrading from 0.2.1 or older:** set `catalog_mode` to `legacy`, and wait 5
 > minutes for that to propagate, *before* deploying a newer build. Without it, the overlay's own archives, their
@@ -213,6 +214,26 @@ catalog verify new-catalog.json
 catalog publish --catalog new-catalog.json \
     --url https://cpan.example.com --backup backups --yes <store-id>
 ```
+
+#### The module index
+
+With each catalog, the tool also writes an index of what every release in it provides, for the
+same planned API. There is nothing to do for that, and archives don't depend on it. The
+overlay doesn't use it yet.
+
+If the manifest of an old release is gone, the tool may not know what that provides. Then it says
+which release it is, and publishes the catalog without an index. To add it, or to make one for a
+catalog that was published by version 0.4.0 or older, use `index`, if necessary with old
+manifests, for example from a backup, or metadata documents:
+
+```sh
+catalog index --manifest old-manifest.json --backup backups --yes <store-id>
+```
+
+This also corrects the index, if it is wrong about a release that isn't active any more. The old
+index stays until the new one is complete, so this can be interrupted and repeated.
+
+If a release has a metadata document, a later manifest can't give it another kind or other packages.
 
 #### Withdrawing an archive
 

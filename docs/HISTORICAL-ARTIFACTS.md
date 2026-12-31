@@ -1,7 +1,7 @@
 # Historical artifacts — Design Proposal
 
 **Issue:** [#3](https://github.com/uperl/rust-cpan-overlay/issues/3)  
-**Status:** Accepted; the server side, the tool to migrate, publish, withdraw and move, and the release metadata documents are implemented; the module index of section 7 is not  
+**Status:** Accepted; the server side, the tool to migrate, publish, withdraw and move, the release metadata documents and the module index are implemented  
 **Date:** 2026-12-29
 
 ## 1. Problem
@@ -422,7 +422,8 @@ release is described in the format of a manifest that is never published.
 Enumerating candidates needs `name` and `version`, which are in the catalog.
 Finding historical providers of a *module* would need every document, so #18
 should define a generated module-to-release index for that.
-[METACPAN-API.md](METACPAN-API.md) defines one.
+[METACPAN-API.md](METACPAN-API.md) defines one, which is published with each catalog as
+`modules_<N>`.
 
 ## 8. Retention and withdrawal
 
@@ -468,6 +469,7 @@ since `object` and provenance can name internal systems.
 3. Validate the new catalog against the current one, and the new manifest against
    the new catalog.
 4. Write the header `catalog_<N+1>` and its parts, and read them back.
+   Then write the [module index](METACPAN-API.md#7-module-index) `modules_<N+1>`, if enough is known.
 5. Check that `catalog` is still N, then switch it to N+1.
 6. Wait for it to propagate (section 9.2).
 7. Write the manifest generation. Check that `active` is still the one from step
@@ -532,7 +534,8 @@ the Config Store together, so the validator counts the entries that this takes, 
 don't fit before the first catalog, make the backfill first: old generations can then be
 deleted once there is a copy of them.
 
-Delete catalog N only after N+1 has propagated. Keep a private backup of every
+Delete catalog N only after N+1 has propagated, and `modules_<N>` only if there is a
+`modules_<N+1>`. Keep a private backup of every
 catalog, as Fastly keeps no history of a Config Store.
 
 ### 9.2 Propagation

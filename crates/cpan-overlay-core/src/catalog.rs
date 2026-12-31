@@ -452,12 +452,7 @@ impl Catalog {
         let json = to_ascii(
             &serde_json::to_string(self).map_err(|e| error(format!("cannot encode: {e}")))?,
         );
-        // All ASCII, so any split is on a character boundary.
-        let parts: Vec<String> = json
-            .as_bytes()
-            .chunks(MAX_PART_LEN)
-            .map(|c| c.iter().map(|&b| char::from(b)).collect())
-            .collect();
+        let parts = split(&json);
         let header = Header {
             parts: parts.len(),
             sha256: sha256_hex(json.as_bytes()),
@@ -472,35 +467,7 @@ impl Catalog {
 
     /// Join and validate the stored parts of the generation with this header.
     pub fn unpack<S: AsRef<str>>(header: &Header, parts: &[S]) -> Result<Self, Error> {
-        // Before joining them. The header may not come from `from_json`.
-        if parts.len() > MAX_PARTS {
-            return Err(error(format!("more than {MAX_PARTS} parts")));
-        }
-        if parts.len() != header.parts {
-            return Err(error(format!(
-                "{} parts instead of {}",
-                parts.len(),
-                header.parts
-            )));
-        }
-        for (i, part) in parts.iter().map(AsRef::as_ref).enumerate() {
-            if !part.is_ascii() {
-                return Err(error(format!("part {i} is not ASCII")));
-            }
-            if part.len() > MAX_PART_LEN {
-                return Err(error(format!(
-                    "part {i} is longer than {MAX_PART_LEN} characters"
-                )));
-            }
-        }
-        let json: String = parts.iter().map(AsRef::as_ref).collect();
-        let sha256 = sha256_hex(json.as_bytes());
-        if sha256 != header.sha256 {
-            return Err(error(format!(
-                "the parts have SHA-256 {sha256}, but the header says {}",
-                header.sha256
-            )));
-        }
+        let json = join(parts, header.parts, &header.sha256).map_err(error)?;
         Self::from_json(&json)
     }
 }
@@ -645,6 +612,54 @@ fn result(problems: Vec<String>) -> Result<(), Error> {
     } else {
         Err(Error::Catalog(problems))
     }
+}
+
+/// Split text that is all [ASCII](to_ascii) into values that can be stored.
+pub(crate) fn split(json: &str) -> Vec<String> {
+    // So any split is on a character boundary.
+    json.as_bytes()
+        .chunks(MAX_PART_LEN)
+        .map(|c| c.iter().map(|&b| char::from(b)).collect())
+        .collect()
+}
+
+/// Join stored parts, if they are what the header says.
+pub(crate) fn join<S: AsRef<str>>(
+    parts: &[S],
+    count: usize,
+    sha256: &str,
+) -> Result<String, String> {
+    // Before joining them. The header may not have been validated.
+    if parts.len() > MAX_PARTS {
+        return Err(format!("more than {MAX_PARTS} parts"));
+    }
+    if parts.len() != count {
+        return Err(format!("{} parts instead of {count}", parts.len()));
+    }
+    for (i, part) in parts.iter().map(AsRef::as_ref).enumerate() {
+        if !part.is_ascii() {
+            return Err(format!("part {i} is not ASCII"));
+        }
+        if part.len() > MAX_PART_LEN {
+            return Err(format!("part {i} is longer than {MAX_PART_LEN} characters"));
+        }
+    }
+    let json: String = parts.iter().map(AsRef::as_ref).collect();
+    let is = sha256_hex(json.as_bytes());
+    if is != sha256 {
+        return Err(format!(
+            "the parts have SHA-256 {is}, but the header says {sha256}"
+        ));
+    }
+    Ok(json)
+}
+
+/// The number in `<prefix><N>` or `<prefix><N>_<i>`.
+pub(crate) fn number_in(key: &str, prefix: &str) -> Option<u32> {
+    let rest = key.strip_prefix(prefix)?;
+    let (number, part) = rest.split_once('_').unwrap_or((rest, "0"));
+    part.parse::<u32>().ok()?;
+    number.parse().ok()
 }
 
 /// Escape what isn't ASCII in JSON text, where it can only be in strings.

@@ -13,6 +13,9 @@
 //!         [--manifest new.json --generation NEW | --activate GENERATION]
 //!         [--url OVERLAY] [--wait SECONDS] [--resume]
 //!         [--backup DIR --yes] STORE-ID
+//!     catalog index [--ignore GENERATION].. [--kv STORE=DIR]..
+//!         [--manifest old.json].. [--metadata document.json]..
+//!         [--backup DIR --yes] STORE-ID
 //!     catalog discard [--backup DIR --yes] STORE-ID
 //!     catalog migrate [--catalog first.json | --undo] [PUBLISHING].. STORE-ID
 //!     catalog init --manifest new.json --generation NEW [--kv STORE=DIR]..
@@ -47,6 +50,13 @@
 //!
 //! `publish` adds the new releases of a manifest to the catalog, unless `--catalog`
 //! has the whole new one. `check` does the same.
+//!
+//! With each catalog, a module index is written, which says what every release in it
+//! provides. The overlay will need that to find older releases by module; archives
+//! don't depend on it. If it isn't known for a release, because its manifest is gone,
+//! there is no index, and a note says so. `index` makes one for the current catalog,
+//! or corrects it, from everything that is there and any `--manifest` or `--metadata`
+//! that has the rest.
 //!
 //! `migrate` does the next step for an overlay without a catalog: allow that,
 //! publish the first catalog, or use it, which needs `--url`. Run it again for each.
@@ -83,6 +93,7 @@ use cpan_overlay_core::mount::PREFIX_KEY;
 use cpan_overlay_core::publish::{self, Change, Settings, State};
 use cpan_overlay_core::publisher::edit::{self, Leftover, Move, Selection};
 use cpan_overlay_core::publisher::migrate::{self, Migration};
+use cpan_overlay_core::publisher::modules::{self, Given};
 use cpan_overlay_core::publisher::{self, Environment, Publication, Select};
 use cpan_overlay_core::redirect::{self, Hop, Reply, Url};
 use cpan_overlay_core::release::Document;
@@ -97,6 +108,8 @@ const USAGE: &str = "usage:
   catalog publish [--ignore GENERATION].. [--kv STORE=DIR].. [--catalog new.json]
       [--manifest new.json --generation NEW | --activate GENERATION]
       [--url OVERLAY] [--wait SECONDS] [--resume] [--backup DIR --yes] <store-id>
+  catalog index [--ignore GENERATION].. [--kv STORE=DIR].. [--manifest old.json]..
+      [--metadata document.json].. [--backup DIR --yes] <store-id>
   catalog discard [--backup DIR --yes] <store-id>
   catalog migrate [--catalog first.json | --undo] [PUBLISHING].. <store-id>
   catalog init --manifest new.json --generation NEW [--kv STORE=DIR]..
@@ -151,6 +164,17 @@ fn run(args: &[String]) -> Result<String, Problems> {
             PUBLISHING,
         ),
         "discard" => (&["--backup", "--yes"], &[]),
+        "index" => (
+            &[
+                "--ignore",
+                "--kv",
+                "--manifest",
+                "--metadata",
+                "--backup",
+                "--yes",
+            ],
+            &[],
+        ),
         "migrate" => (&["--catalog", "--undo"], PUBLISHING),
         // Nothing is served yet, so there is no overlay to check or wait for.
         "init" => (
@@ -264,6 +288,24 @@ fn run(args: &[String]) -> Result<String, Problems> {
         };
         match command.as_str() {
             "discard" => publisher::discard(&fastly, confirmed)?,
+            "index" => {
+                let mut manifests = Vec::new();
+                for file in option("--manifest") {
+                    let manifest = Manifest::from_json(&read(&file)?)
+                        .map_err(|e| vec![format!("{file}: {e}")])?;
+                    manifests.push((file, manifest));
+                }
+                let mut documents = Vec::new();
+                for file in option("--metadata") {
+                    let text = read(&file)?;
+                    documents.push((file, text));
+                }
+                let given = Given {
+                    manifests: &manifests,
+                    documents: &documents,
+                };
+                modules::index(&fastly, &ignore, &given, confirmed)?;
+            }
             "publish" => {
                 let catalog = single(option("--catalog"))?;
                 let catalog = catalog.map(|f| read_catalog(&f)).transpose()?;
@@ -453,9 +495,18 @@ fn run(args: &[String]) -> Result<String, Problems> {
         catalog: catalog.as_ref().or(extended.as_ref().map(|e| &e.catalog)),
         manifest: manifest.as_ref(),
         manifest_json: manifest_json.as_deref(),
+        // Only read when it is published.
+        documents: &[],
     };
     let checked = publish::check(&state, &change);
     notes(&checked.notes);
+    let needed = publish::documents_needed(&state, &change);
+    for a in needed.must_agree.iter().chain(&needed.for_index) {
+        eprintln!(
+            "note: {}: only publish reads its metadata document, and compares it",
+            a.path
+        );
+    }
     if !checked.problems.is_empty() {
         return Err(checked.problems);
     }
@@ -610,6 +661,10 @@ impl Environment for Fastly {
 
     fn verify(&self, artifacts: &Catalog) -> Result<(), Problems> {
         verify(artifacts, &self.stores).map(drop)
+    }
+
+    fn documents(&self, artifacts: &Catalog) -> Result<Vec<Document>, Problems> {
+        documents(artifacts, &self.stores)
     }
 
     fn back_up(&self, settings: &Settings) -> Result<(), String> {
@@ -801,6 +856,33 @@ fn served_as(url: &str, artifacts: &Catalog) -> Problems {
 
 /// Fetch everything that isn't withdrawn, and compare digests.
 fn verify(catalog: &Catalog, stores: &BTreeMap<String, PathBuf>) -> Result<String, Problems> {
+    let checked = each_available(catalog, |a, backend, object| {
+        let mut found = fetch(backend, object, stores)
+            .map_err(|e| vec![e])
+            .and_then(|bytes| publish::check_archive(a, &bytes))
+            .err()
+            .unwrap_or_default();
+        found.extend(fetch_document(a, backend, stores).err().unwrap_or_default());
+        if found.is_empty() { Ok(()) } else { Err(found) }
+    })?;
+    Ok(format!("ok: {} artifacts\n", checked.len()))
+}
+
+/// The metadata documents of everything that isn't withdrawn.
+fn documents(
+    catalog: &Catalog,
+    stores: &BTreeMap<String, PathBuf>,
+) -> Result<Vec<Document>, Problems> {
+    let all = each_available(catalog, |a, backend, _| fetch_document(a, backend, stores))?;
+    Ok(all.into_iter().flatten().collect())
+}
+
+/// Do something with every artifact that isn't withdrawn, its backend and its object,
+/// several at once.
+fn each_available<T: Send>(
+    catalog: &Catalog,
+    work: impl Fn(&Artifact, &Backend, &str) -> Result<T, Problems> + Sync,
+) -> Result<Vec<T>, Problems> {
     let available: Vec<(&Artifact, &str, &str)> = catalog
         .artifacts
         .iter()
@@ -810,48 +892,58 @@ fn verify(catalog: &Catalog, stores: &BTreeMap<String, PathBuf>) -> Result<Strin
         })
         .collect();
     let next = AtomicUsize::new(0);
-    let problems = Mutex::new(Vec::new());
+    let results = Mutex::new((Vec::new(), Vec::new()));
     std::thread::scope(|s| {
         for _ in 0..FETCHES {
             s.spawn(|| {
                 while let Some((a, backend, object)) =
                     available.get(next.fetch_add(1, Ordering::Relaxed))
                 {
-                    let backend = &catalog.backends[*backend];
-                    let mut found = fetch(backend, object, stores)
-                        .map_err(|e| vec![e])
-                        .and_then(|bytes| publish::check_archive(a, &bytes))
-                        .err()
-                        .unwrap_or_default();
-                    if let Some(m) = &a.metadata {
-                        let checked = fetch(backend, &m.object, stores)
-                            .map_err(|e| vec![format!("metadata: {e}")])
-                            .and_then(|bytes| check_document(a, &m.sha256, &bytes));
-                        found.extend(checked.err().unwrap_or_default());
+                    let result = work(a, &catalog.backends[*backend], object);
+                    let mut results = results.lock().unwrap();
+                    match result {
+                        Ok(done) => results.0.push(done),
+                        Err(found) => {
+                            let found = found.into_iter().map(|e| format!("{}: {e}", a.path));
+                            results.1.extend(found);
+                        }
                     }
-                    let found = found.into_iter().map(|e| format!("{}: {e}", a.path));
-                    problems.lock().unwrap().extend(found);
                 }
             });
         }
     });
-    let mut problems = problems.into_inner().unwrap();
+    let (done, mut problems) = results.into_inner().unwrap();
     if problems.is_empty() {
-        return Ok(format!("ok: {} artifacts\n", available.len()));
+        return Ok(done);
     }
     problems.sort();
     Err(problems)
 }
 
+/// The metadata document of an artifact, if it has one.
+fn fetch_document(
+    a: &Artifact,
+    backend: &Backend,
+    stores: &BTreeMap<String, PathBuf>,
+) -> Result<Option<Document>, Problems> {
+    let Some(m) = &a.metadata else {
+        return Ok(None);
+    };
+    fetch(backend, &m.object, stores)
+        .map_err(|e| vec![format!("metadata: {e}")])
+        .and_then(|bytes| check_document(a, &m.sha256, &bytes))
+        .map(Some)
+}
+
 /// Check the bytes of a metadata document, and that it is about this archive.
-fn check_document(a: &Artifact, want: &str, bytes: &[u8]) -> Result<(), Problems> {
+fn check_document(a: &Artifact, want: &str, bytes: &[u8]) -> Result<Document, Problems> {
     let sha256 = sha256_hex(bytes);
     if sha256 != want {
         return Err(vec![format!("metadata has SHA-256 {sha256}, not {want}")]);
     }
     let text = std::str::from_utf8(bytes).map_err(|e| vec![format!("metadata: {e}")])?;
     let wrong = |p: Problems| p.into_iter().map(|e| format!("metadata: {e}")).collect();
-    Document::from_json(text, a).map(drop).map_err(wrong)
+    Document::from_json(text, a).map_err(wrong)
 }
 
 /// Get an object the way the overlay or its clients would.
@@ -1219,6 +1311,15 @@ mod tests {
         };
         let right = document("0.0");
         verify_with("document", right.as_bytes()).unwrap();
+        let m = json!({"object": "document", "sha256": sha256_hex(right.as_bytes())});
+        let mut one = catalog(
+            json!({"type": "http", "base_url": format!("{}/files", serve())}),
+            &["good", "good"],
+        );
+        one.artifacts[0].metadata = serde_json::from_value(m).unwrap();
+        let found = documents(&one, &BTreeMap::new()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].provides.contains_key("Personal::Tools"));
         for (object, bytes, want) in [
             ("good", right.as_bytes(), "metadata has SHA-256"),
             ("gone", right.as_bytes(), "metadata: http"),
@@ -1277,6 +1378,9 @@ mod tests {
             "publish --generation a x",
             "publish --wait soon --activate a x",
             "discard --yes x",
+            "index --yes x",
+            "index --url a x",
+            "index --metadata /nowhere x",
             "migrate --undo --catalog a x",
             "init --generation a x",
             "init --manifest a --generation b --url c x",
