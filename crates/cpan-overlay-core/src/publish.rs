@@ -12,8 +12,10 @@ use serde::Deserialize;
 
 use crate::catalog::{self, Artifact, CATALOG_VERSION, Catalog};
 use crate::manifest::{self, ACTIVE_KEY, Backend, Backends, Distribution, Manifest, Origins};
+use crate::modules::{self, Modules};
 use crate::mount::{self, Prefix};
 use crate::published::{self, CatalogMode};
+use crate::release::Document;
 use crate::{Error, archive};
 
 /// A copy of the overlay's Config Store.
@@ -97,6 +99,8 @@ pub struct State {
     pub catalog: Option<Catalog>,
     /// The number of the catalog, or 0.
     pub(crate) number: u32,
+    /// The module indexes that can be read, of this catalog and earlier ones.
+    pub(crate) modules: BTreeMap<u32, Modules>,
     /// Every key in the Config Store, also of generations that are ignored.
     keys: BTreeSet<String>,
 }
@@ -151,6 +155,18 @@ impl State {
                 catalog::POINTER_KEY
             ));
         }
+        // They are derived, so a damaged one is as good as none. One with a higher
+        // number was left by an interrupted publication.
+        let numbers: BTreeSet<u32> = settings
+            .0
+            .keys()
+            .filter_map(|k| modules::numbered(k))
+            .filter(|n| (1..=number).contains(n))
+            .collect();
+        let modules = numbers
+            .into_iter()
+            .filter_map(|n| Some((n, Modules::load(n, get).ok()??)))
+            .collect();
         let Ok(mode) = get(catalog::MODE_KEY);
         // The overlay is a 503 with an invalid one.
         let Ok(prefix) = get(mount::PREFIX_KEY);
@@ -162,6 +178,7 @@ impl State {
             manifests,
             catalog,
             number,
+            modules,
             keys: settings.0.keys().cloned().collect(),
         })
     }
@@ -205,7 +222,7 @@ impl State {
 
     /// How many entries the Config Store needs while `change` is published.
     /// Until everything has propagated, nothing is deleted.
-    fn entries(&self, change: &Change) -> usize {
+    fn entries(&self, change: &Change, modules: Option<&Modules>) -> usize {
         let mut keys = self.keys.clone();
         if let Some(packed) = change.catalog.and_then(|c| c.pack(1, None).ok()) {
             let number = self.number.saturating_add(1);
@@ -214,11 +231,39 @@ impl State {
             keys.insert(catalog::header_key(number));
             keys.extend((0..packed.parts.len()).map(|i| catalog::part_key(number, i)));
         }
+        if let Some(modules) = modules {
+            let entries = modules.entries(self.number.saturating_add(1));
+            keys.extend(entries.into_iter().map(|(key, _)| key));
+        }
         // As if the name were new, even if some of it is there already.
         keys.len()
             + change
                 .manifest_json
                 .map_or(0, |json| manifest_entries("", json).len())
+    }
+
+    /// The module index of the current catalog, if there is one that fits.
+    pub fn index(&self) -> Option<&Modules> {
+        let index = self.modules.get(&self.number)?;
+        index.check_complete(self.catalog.as_ref()?).ok()?;
+        Some(index)
+    }
+
+    /// What says what releases provide, the most reliable first. An index comes
+    /// before the generations that aren't active, because it can be corrected.
+    pub(crate) fn sources<'a>(
+        &'a self,
+        manifest: Option<&'a Manifest>,
+    ) -> Vec<modules::Source<'a>> {
+        let mut generations = self.by_preference().into_iter().map(|(_, m)| m);
+        let active = generations.next();
+        manifest
+            .into_iter()
+            .chain(active)
+            .map(modules::Source::Manifest)
+            .chain(self.modules.values().rev().map(modules::Source::Index))
+            .chain(generations.map(modules::Source::Manifest))
+            .collect()
     }
 
     /// All generations, the active one first and then the newest, as far as
@@ -464,6 +509,9 @@ pub struct Change<'a> {
     /// The text of a new manifest as it will be stored. `None` for one that is
     /// in the Config Store already.
     pub manifest_json: Option<&'a str>,
+    /// Metadata documents that the catalog refers to: those that
+    /// [`documents_needed`] says, as far as they can be read.
+    pub documents: &'a [Document],
 }
 
 /// The text of a manifest in the form in which it is stored: without white space,
@@ -503,6 +551,9 @@ pub struct Checked {
     /// How many entries the Config Store has while this is published, of
     /// [`catalog::MAX_ENTRIES`].
     pub entries: usize,
+    /// The module index of the new catalog, if there is a new one, and enough is
+    /// known.
+    pub modules: Option<Modules>,
 }
 
 /// Check that an overlay may be changed like this. Without a change, check
@@ -527,6 +578,81 @@ fn check_entries(entries: usize, state: &State) -> Option<String> {
             catalog::MAX_ENTRIES
         )
     })
+}
+
+/// The artifacts of a new catalog whose metadata documents have to be read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DocumentsNeeded {
+    /// With a new document, which has to agree with the manifest.
+    pub new: Vec<Artifact>,
+    /// That nothing else describes. Only the module index needs these.
+    pub only_record: Vec<Artifact>,
+}
+
+pub fn documents_needed(state: &State, change: &Change) -> DocumentsNeeded {
+    let sources = state.sources(change.manifest);
+    let artifacts = change.catalog.map_or(&[][..], |c| &c.artifacts);
+    let mut needed = DocumentsNeeded::default();
+    for a in artifacts.iter().filter(|a| a.metadata.is_some()) {
+        let old = state.catalog.as_ref();
+        let old = old.and_then(|c| c.artifact_by_path(&a.path));
+        if old.is_none_or(|old| old.metadata != a.metadata) {
+            needed.new.push(a.clone());
+        } else if sources.iter().all(|s| s.get(a).is_none()) {
+            needed.only_record.push(a.clone());
+        }
+    }
+    needed
+}
+
+/// Whether documents describe releases as these manifests do.
+pub(crate) fn against_documents<'a>(
+    documents: &[Document],
+    manifests: impl IntoIterator<Item = &'a Manifest>,
+) -> Vec<String> {
+    let mut p = Vec::new();
+    for m in manifests {
+        for doc in documents {
+            if let Some(d) = m.distribution_by_path(&doc.path)
+                && d.sha256 == doc.sha256
+                && (d.kind, &d.provides) != (doc.kind, &doc.provides)
+            {
+                p.push(format!(
+                    "{}: its metadata document has another kind or other packages than the \
+                     manifest",
+                    doc.path
+                ));
+            }
+        }
+    }
+    p.dedup();
+    p
+}
+
+/// The module index of a new catalog, or why there can't be one, which is no reason
+/// not to publish: only lookups by module need it.
+fn new_index(state: &State, change: &Change) -> Option<Result<Modules, String>> {
+    let catalog = change.catalog?;
+    let documents = change.documents.iter().map(modules::Source::Document);
+    let sources: Vec<_> = documents.chain(state.sources(change.manifest)).collect();
+    let why = match Modules::collect(catalog, &sources) {
+        Ok(index) => {
+            if state.entries(change, Some(&index)) <= catalog::MAX_ENTRIES {
+                return Some(Ok(index));
+            }
+            "it doesn't fit into the Config Store".to_string()
+        }
+        Err(missing) => {
+            let more = missing.len().saturating_sub(5);
+            let more = (more > 0).then(|| format!(" and {more} more"));
+            format!(
+                "it isn't known what these provide: {}{}",
+                missing[..missing.len().min(5)].join(", "),
+                more.unwrap_or_default()
+            )
+        }
+    };
+    Some(Err(why))
 }
 
 /// Everything but whether it fits.
@@ -559,6 +685,11 @@ fn check_rules(state: &State, change: &Change) -> Checked {
         }
         // Whether it can be stored at all. The number doesn't matter for that.
         p.extend(new.pack(1, None).err().map(problems).unwrap_or_default());
+        let active = state.manifests.get(&state.active);
+        p.extend(against_documents(
+            change.documents,
+            active.into_iter().chain(change.manifest),
+        ));
     }
     let catalog = change.catalog.or(state.catalog.as_ref());
     match (state.mode, catalog) {
@@ -607,11 +738,40 @@ fn check_rules(state: &State, change: &Change) -> Checked {
             ));
         }
     }
+    let modules = match new_index(state, change) {
+        Some(Ok(index)) => Some(index),
+        Some(Err(why)) => {
+            notes.push(format!("the new catalog gets no module index: {why}"));
+            None
+        }
+        None => {
+            notes.extend(index_note(state, change.manifest));
+            None
+        }
+    };
     Checked {
         problems: p,
         notes,
-        entries: state.entries(change),
+        entries: state.entries(change, modules.as_ref()),
+        modules,
     }
+}
+
+/// What is wrong with the module index, if the catalog stays as it is.
+fn index_note(state: &State, manifest: Option<&Manifest>) -> Option<String> {
+    let catalog = state.catalog.as_ref()?;
+    let Some(index) = state.index() else {
+        return Some("the catalog has no usable module index; the index command makes one".into());
+    };
+    let manifest = manifest.or_else(|| state.manifests.get(&state.active))?;
+    let source = modules::Source::Manifest(manifest);
+    let differs = |a: &&Artifact| source.get(a).is_some_and(|m| index.get(&a.path) != Some(m));
+    let a = catalog.artifacts.iter().find(differs)?;
+    Some(format!(
+        "the module index doesn't have what the manifest says about {}; the index command \
+         corrects that",
+        a.path
+    ))
 }
 
 /// Whether the first catalog has every release there is a record of. Later
@@ -844,6 +1004,10 @@ mod tests {
         s.0.insert(catalog::header_key(1), header);
         for (i, part) in packed.parts.into_iter().enumerate() {
             s.0.insert(catalog::part_key(1, i), part);
+        }
+        let state = State::load(s, &[]).unwrap();
+        if let Ok(index) = Modules::collect(catalog, &state.sources(None)) {
+            s.0.extend(index.entries(1));
         }
     }
 
@@ -1191,14 +1355,21 @@ mod tests {
             .push(artifact(parsed(&new).releases().nth(1).unwrap()));
         let (catalog, m) = (Some(&second), parsed(&new));
         let manifest = None;
-        fine(&check(
+        let checked = check(
             &s,
             &Change {
                 catalog,
                 manifest,
                 manifest_json: None,
+                documents: &[],
             },
-        ));
+        );
+        assert_eq!(checked.problems, [""; 0]);
+        // Only the manifest knows more about it.
+        contains(
+            &checked.notes,
+            "what these provide: L/LO/LOCAL/Personal-Tools-0.03",
+        );
         let manifest = Some(&m);
         fine(&check(
             &s,
@@ -1206,6 +1377,7 @@ mod tests {
                 catalog,
                 manifest,
                 manifest_json: None,
+                documents: &[],
             },
         ));
 
@@ -1219,6 +1391,7 @@ mod tests {
                 catalog,
                 manifest,
                 manifest_json: None,
+                documents: &[],
             },
         )
         .problems;
@@ -1247,6 +1420,7 @@ mod tests {
                 catalog,
                 manifest,
                 manifest_json: None,
+                documents: &[],
             },
         );
         assert_eq!(checked.problems, [""; 0]);
@@ -1260,6 +1434,7 @@ mod tests {
                     catalog,
                     manifest,
                     manifest_json: None,
+                    documents: &[],
                 },
             )
             .problems,
@@ -1276,6 +1451,7 @@ mod tests {
                     catalog,
                     manifest,
                     manifest_json: None,
+                    documents: &[],
                 },
             )
             .problems,
@@ -1292,6 +1468,7 @@ mod tests {
                     catalog,
                     manifest,
                     manifest_json: None,
+                    documents: &[],
                 },
             )
             .problems,
@@ -1427,7 +1604,8 @@ mod tests {
 
     #[test]
     fn everything_must_fit_during_publication() {
-        // Three entries, or five with a catalog in one part. Plus others.
+        // Three entries, or six with a catalog in one part, and two for its module
+        // index. Plus others.
         let full = |others: usize| {
             let mut s = settings("1", &[("1", &manifest())]);
             for i in 0..others {
@@ -1436,11 +1614,18 @@ mod tests {
             s
         };
         let load = |s: &Settings| State::load(s, &[]).unwrap();
-        let s = load(&full(494));
+        let s = load(&full(492));
         let c = backfill(&s).unwrap().catalog;
         let checked = check_catalog(&s, &c);
         fine(&checked);
         assert_eq!(checked.entries, 500);
+        // The catalog is more important.
+        for others in [493, 494] {
+            let checked = check_catalog(&load(&full(others)), &c);
+            assert_eq!(checked.problems, [""; 0]);
+            contains(&checked.notes, "no module index: it doesn't fit");
+            assert_eq!((checked.entries, checked.modules), (others + 6, None));
+        }
 
         let s = load(&full(495));
         let want = "needs 501 Config Store entries, 3 more than now";
@@ -1479,6 +1664,7 @@ mod tests {
                 catalog: None,
                 manifest: Some(&m),
                 manifest_json: json,
+                documents: &[],
             };
             check(&load(&full(others)), &change)
         };

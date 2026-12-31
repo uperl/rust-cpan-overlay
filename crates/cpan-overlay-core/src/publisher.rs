@@ -11,11 +11,14 @@
 
 pub mod edit;
 pub mod migrate;
+pub mod modules;
 
 use crate::catalog::{self, Artifact, Catalog, Header};
 use crate::manifest::{self, ACTIVE_KEY, Backends, Manifest};
+use crate::modules::numbered as index_number;
 use crate::publish::{self, Change, Settings, State, done, problems};
 use crate::published::CatalogMode;
+use crate::release::Document;
 
 /// How often a write is tried.
 const TRIES: usize = 3;
@@ -34,6 +37,9 @@ pub trait Environment {
     /// Check that the bytes of all these artifacts are in place, if they aren't
     /// withdrawn.
     fn verify(&self, artifacts: &Catalog) -> Result<(), Vec<String>>;
+    /// The metadata documents of all these artifacts that have one and aren't
+    /// withdrawn, with the right digest.
+    fn documents(&self, artifacts: &Catalog) -> Result<Vec<Document>, Vec<String>>;
     /// Keep a copy of the settings before the first change.
     fn back_up(&self, settings: &Settings) -> Result<(), String>;
     /// Wait until the current catalog is seen everywhere, and check that these
@@ -138,12 +144,28 @@ pub fn publish(env: &impl Environment, new: &Publication) -> Result<(), Vec<Stri
     // The parts that are done already, as after an interruption.
     let catalog = wanted.filter(|c| state.catalog.as_ref() != Some(*c));
     let generation = generation.filter(|g| *g != state.active);
+    let change = Change {
+        catalog,
+        manifest: manifest.as_ref(),
+        manifest_json: json,
+        documents: &[],
+    };
+    let needed = publish::documents_needed(&state, &change);
+    let mut documents = read_documents(env, catalog, needed.new)?;
+    match read_documents(env, catalog, needed.only_record) {
+        Ok(more) => documents.extend(more),
+        // A withdrawal must not depend on that.
+        Err(problems) => {
+            for p in problems {
+                env.say(&format!("warning: module index: {p}"));
+            }
+        }
+    }
     let checked = publish::check(
         &state,
         &Change {
-            catalog,
-            manifest: manifest.as_ref(),
-            manifest_json: json,
+            documents: &documents,
+            ..change
         },
     );
     for note in &checked.notes {
@@ -188,7 +210,11 @@ pub fn publish(env: &impl Environment, new: &Publication) -> Result<(), Vec<Stri
     }
     if !new.confirmed {
         if let Some((number, _)) = &prepared {
-            env.say(&format!("would publish catalog {number}"));
+            let index = match &checked.modules {
+                Some(_) => " with a module index",
+                None => "",
+            };
+            env.say(&format!("would publish catalog {number}{index}"));
         }
         if targets.propagate {
             env.say("would wait for the catalog to propagate");
@@ -211,6 +237,15 @@ pub fn publish(env: &impl Environment, new: &Publication) -> Result<(), Vec<Stri
         if stored(&now, *number)? != *catalog {
             return Err(one(format!("catalog {number} is not what was written")));
         }
+        // What archives need must not wait for this, such as a withdrawal, so a
+        // failure is no reason to stop.
+        if let Err(problems) = modules::write(env, *number, checked.modules.as_ref()) {
+            for p in problems {
+                env.say(&format!("warning: module index: {p}"));
+            }
+            env.say("the catalog has no module index; use the index command afterwards");
+        }
+        pointers.check(&env.list().map_err(one)?)?;
         let value = number.to_string();
         if state.number == 0 {
             // This also fails if someone else was first.
@@ -260,7 +295,7 @@ pub fn discard(env: &impl Environment, confirmed: bool) -> Result<(), Vec<String
     let mut keys: Vec<&String> = settings
         .0
         .keys()
-        .filter(|k| numbered(k).is_some_and(|n| n > current))
+        .filter(|k| any_number(k).is_some_and(|n| n > current))
         .collect();
     if keys.is_empty() {
         env.say("there is no unfinished catalog");
@@ -269,7 +304,7 @@ pub fn discard(env: &impl Environment, confirmed: bool) -> Result<(), Vec<String
     if current == 0 {
         // Nothing may be deleted if the pointer was lost instead.
         let legacy = settings.0.get(catalog::MODE_KEY).map(|m| m.trim()) == Some("legacy");
-        if !legacy || keys.iter().any(|k| numbered(k) != Some(1)) {
+        if !legacy || keys.iter().any(|k| any_number(k) != Some(1)) {
             return Err(one(format!(
                 "there is no {}, which may have been lost, so {} may be in use; see section 5.1 \
                  of the design",
@@ -279,7 +314,10 @@ pub fn discard(env: &impl Environment, confirmed: bool) -> Result<(), Vec<String
         }
     }
     // The header claims the number, so it goes last.
-    keys.sort_by_key(|k| (k.matches('_').count() == 1, k.to_string()));
+    keys.sort_by_key(|k| {
+        let catalog = numbered(k).is_some();
+        (catalog, catalog && k.matches('_').count() == 1, *k)
+    });
     if !confirmed {
         for key in keys {
             env.say(&format!("would delete {key}"));
@@ -297,10 +335,27 @@ pub fn discard(env: &impl Environment, confirmed: bool) -> Result<(), Vec<String
 
 /// The number in `catalog_<N>` or `catalog_<N>_<i>`.
 fn numbered(key: &str) -> Option<u32> {
-    let rest = key.strip_prefix("catalog_")?;
-    let (number, part) = rest.split_once('_').unwrap_or((rest, "0"));
-    part.parse::<u32>().ok()?;
-    number.parse().ok()
+    catalog::number_in(key, "catalog_")
+}
+
+/// The same, or that of a module index.
+fn any_number(key: &str) -> Option<u32> {
+    numbered(key).or_else(|| index_number(key))
+}
+
+/// The metadata documents of these artifacts of a catalog.
+fn read_documents(
+    env: &impl Environment,
+    catalog: Option<&Catalog>,
+    artifacts: Vec<Artifact>,
+) -> Result<Vec<Document>, Vec<String>> {
+    match catalog {
+        Some(catalog) if !artifacts.is_empty() => env.documents(&Catalog {
+            artifacts,
+            ..catalog.clone()
+        }),
+        _ => Ok(Vec::new()),
+    }
 }
 
 /// The number and settings of the next catalog.
@@ -581,6 +636,21 @@ fn update(env: &impl Environment, key: &str, value: &str) -> Result<(), Vec<Stri
     }
 }
 
+/// Delete a key. If that fails, it may be gone nevertheless.
+fn delete(env: &impl Environment, key: &str) -> Result<(), Vec<String>> {
+    let mut tries = 1;
+    loop {
+        match env.delete(key) {
+            Ok(()) => return Ok(()),
+            Err(_) if !env.list().map_err(one)?.0.contains_key(key) => return Ok(()),
+            Err(e) if tries == TRIES => return Err(one(format!("{key}: {e}"))),
+            Err(_) => {}
+        }
+        tries += 1;
+        env.pause();
+    }
+}
+
 fn one(problem: impl Into<String>) -> Vec<String> {
     vec![problem.into()]
 }
@@ -607,6 +677,9 @@ mod tests {
         /// The new catalog isn't seen yet.
         pub(super) slow: Cell<bool>,
         pub(super) old_build: Cell<bool>,
+        pub(super) documents: RefCell<Vec<Document>>,
+        /// Fail to write keys that start with this.
+        pub(super) refuses: Cell<Option<&'static str>>,
         pub(super) log: RefCell<Vec<String>>,
     }
 
@@ -671,6 +744,9 @@ mod tests {
         }
         fn create(&self, key: &str, value: &str) -> Result<bool, String> {
             assert!(value.is_ascii() && value.len() <= catalog::MAX_PART_LEN);
+            if self.refuses.get().is_some_and(|r| key.starts_with(r)) {
+                return Err("refused".into());
+            }
             if self.get(key).is_some() {
                 return Ok(false);
             }
@@ -705,6 +781,17 @@ mod tests {
                     .cloned()
                     .collect(),
             )
+        }
+        fn documents(&self, of: &Catalog) -> Result<Vec<Document>, Vec<String>> {
+            let all = self.documents.borrow();
+            let wanted = of.artifacts.iter().filter(|a| a.metadata.is_some());
+            wanted
+                .map(|a| {
+                    self.note(format!("document {}", a.path));
+                    let found = all.iter().find(|d| d.path == a.path).cloned();
+                    found.ok_or_else(|| one(format!("{}: no document", a.path)))
+                })
+                .collect()
         }
         fn back_up(&self, settings: &Settings) -> Result<(), String> {
             assert_eq!(self.writes.get(), 0, "changed before the backup");
@@ -1221,19 +1308,20 @@ mod tests {
         let (settings, first) = required();
         let json = tools("0.02");
         let second = extended(&first, &json, 0);
-        // Writes: header, part, `catalog`, manifest, `active`.
+        // Writes: header, part, two for the module index, `catalog`, manifest, `active`.
         for (after, key, value, writes, want) in [
             (1, "catalog_2_0", "x", 1, "catalog_2_0 exists already"),
             // Nothing refers to the catalog that is finished first.
             (1, "active", "3", 2, "active should be 1, but is 3"),
             (2, "catalog", "3", 2, "catalog should be 1, but is 3"),
-            (3, "manifest_2_0", "{}", 3, "manifest_2_0 exists already"),
-            (4, "active", "3", 4, "active should be 1, but is 3"),
+            (3, "catalog", "3", 4, "catalog should be 1, but is 3"),
+            (5, "manifest_2_0", "{}", 5, "manifest_2_0 exists already"),
+            (6, "active", "3", 6, "active should be 1, but is 3"),
             (
-                4,
+                6,
                 "catalog_mode",
                 "legacy",
-                4,
+                6,
                 "catalog_mode should be required",
             ),
         ] {

@@ -1,7 +1,7 @@
 # MetaCPAN-compatible API — Design Proposal
 
 **Issues:** [#18](https://github.com/uperl/rust-cpan-overlay/issues/18), and the module index of [#24](https://github.com/uperl/rust-cpan-overlay/issues/24)  
-**Status:** Accepted; nothing is implemented  
+**Status:** Accepted; the module index of section 7 is implemented, the API is not  
 **Date:** 2026-12-30
 
 ## 1. Problem
@@ -347,17 +347,26 @@ It is stored like the catalog: `modules_<N>` is a header with the number of part
 the SHA-256, and `modules_<N>_0` … are the parts, for catalog N.
 
 - **Written before the switch to catalog N**, so one pointer selects both. A catalog that
-  has none can get one later without a new generation.
+  has none can get one later without a new generation, with `catalog index`. The header is written
+  last, and deleted first when an index is replaced, so that there is none while it is incomplete.
+- **Never in the way.** Archives don't need it, so if it can't be written, or doesn't fit into the
+  Config Store, the catalog is published without it, with a warning. Otherwise it could delay a
+  withdrawal.
 - **Separate keys, not part of the catalog.** Archive requests don't read it. Older builds
   ignore it, and it is safe for them to do so. A new field in the catalog's header would make
   them answer 503.
-- **Made by `catalog publish`** and the other publishing commands, from the previous index, the
-  manifests in the Config Store, and the new one. Nothing has to be uploaded, so an ordinary
-  update still needs only a manifest.
+- **Made by `catalog publish`** and the other publishing commands. Nothing has to be uploaded, so
+  an ordinary update still needs only a manifest. The first of these that has a release counts: a
+  metadata document that is published with this catalog, the new manifest, the active one, earlier
+  indexes from the newest on, and the other manifests in the Config Store.
 - **Complete or absent.** It has every release in the catalog. If the tool doesn't know
   what one provides, or its kind, it says which, publishes the catalog without an index, and
   accepts an older manifest or a metadata document that knows.
-- **It can be corrected**, unlike a metadata document. If a release has both, they must agree.
+- **It can be corrected**, unlike a metadata document, and a correction lasts, because the index
+  comes before manifests that aren't active. A document that contradicts the new or active manifest
+  is refused when it is published, and `catalog index` compares all of them.
+- **A reader has to check that it fits** the catalog, with the same releases. The publishing tool of
+  0.4.0 doesn't know the index, and could leave one behind when it discards a catalog.
 - **Withdrawn releases stay in it**, only so that their names stay private. The catalog says that
   they are withdrawn, and they are never an answer.
 

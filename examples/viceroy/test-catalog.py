@@ -30,8 +30,10 @@ import traceback
 import urllib.parse
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-WASM = ROOT / "target/wasm32-wasip1/release/cpan-overlay-compute.wasm"
-TOOL = ROOT / "target/debug/examples/catalog"
+# Others can be set, such as those of an older version.
+WASM = pathlib.Path(os.environ.get(
+    "OVERLAY_WASM", ROOT / "target/wasm32-wasip1/release/cpan-overlay-compute.wasm"))
+TOOL = pathlib.Path(os.environ.get("CATALOG_TOOL", ROOT / "target/debug/examples/catalog"))
 LOCAL = "/authors/id/L/LO/LOCAL"
 PUBLIC = "/authors/id/A/AU/AUTHOR/Other-1.0.tar.gz"
 PART = 8000
@@ -374,7 +376,7 @@ class Live:
     def tool(self, command, *args, fails=None):
         """Run the tool. `fails` is what it should say if it should fail."""
         common = ["--backup", str(self.path / "backup"), "--yes"]
-        if command not in ("discard", "init"):
+        if command not in ("discard", "init", "index"):
             common += ["--url", self.url, "--wait", "0"]
         env = {**os.environ, "PATH": f"{self.path / 'bin'}:{os.environ['PATH']}"}
         before = self.store.read_text()
@@ -640,6 +642,62 @@ def the_life_of_an_overlay_with_the_tool(w):
         live.now().serves(one)
         live.now().public_works(one)
         live.tool("init", *new, fails="exists already")
+
+
+def module_index(store):
+    """That of the current catalog, or None."""
+    s = json.loads(store.read_text())
+    key = f"modules_{s['catalog']}"
+    if key not in s:
+        return None
+    header = json.loads(s[key])
+    text = "".join(s[f"{key}_{i}"] for i in range(header["parts"]))
+    assert sha256(text) == header["sha256"]
+    index = json.loads(text)
+    return {**index.get("patched", {}), **index.get("personal", {})}
+
+
+@test
+def the_module_index_with_the_tool(w):
+    """It follows the catalog, survives its manifests, and can be made again."""
+    def change(live, f):
+        s = json.loads(live.store.read_text())
+        f(s)
+        live.store.write_text(json.dumps(s))
+
+    releases = [w.put("Foo", f"1.{i}", data=gzip.compress(b"%d" % i, mtime=0)) for i in range(4)]
+    manifests = [w.manifest(r, backends=("cpan", "old")) for r in releases]
+    files = [f"Foo-1.{i}.tar.gz" for i in range(4)]
+    with Live(w, {}) as live:
+        new = [live.file(f"{i}.json", m) for i, m in enumerate(manifests)]
+        live.tool("init", "--manifest", new[0], "--generation", "0")
+        assert list(module_index(live.store)) == files[:1]
+        live.tool("publish", "--manifest", new[1], "--generation", "1")
+        change(live, lambda s: s.pop("manifest_0"))
+        live.tool("publish", "--manifest", new[2], "--generation", "2")
+        whole = module_index(live.store)
+        assert whole == {f: {r["name"]: r["version"]} for f, r in zip(files, releases[:3])}, whole
+        live.now().serves(*releases[:3])
+
+        # Without it, the overlay works as before, and so does publishing.
+        change(live, lambda s: [s.pop(k) for k in list(s) if k.startswith("modules_")])
+        live.now().serves(*releases[:3])
+        said = live.tool("publish", "--manifest", new[3], "--generation", "3")
+        assert f"no module index: it isn't known what these provide: {releases[0]['path']}" in said
+        assert module_index(live.store) is None
+        live.now().serves(*releases)
+        live.tool("index", fails=f"it isn't known what {releases[0]['path']} provides")
+        assert "4 releases, in 2 settings" in live.tool("index", "--manifest", new[0])
+        assert list(module_index(live.store)) == files
+        assert "right already" in live.tool("index")
+
+        # As `withdrawn` has it.
+        text = "withdrawn on 2026-12-01 (security): Use another"
+        live.tool("withdraw", "--path", releases[0]["path"], "--category", "security",
+                  "--date", "2026-12-01", "--note", "Use another", "--public-text", text)
+        assert list(module_index(live.store)) == files
+        live.now().refuses(410, releases[0])
+        live.now().serves(*releases[1:])
 
 
 def below_a_prefix(*tests):

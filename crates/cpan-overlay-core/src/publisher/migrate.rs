@@ -3,11 +3,12 @@
 //! `docs/HISTORICAL-ARTIFACTS.md`.
 
 use super::{
-    Entries, Environment, Pointers, Publication, create, create_all, located, numbered, one,
-    prepare, stored, unfinished, update,
+    Entries, Environment, Pointers, Publication, any_number, create, create_all, located, numbered,
+    one, prepare, stored, unfinished, update,
 };
 use crate::catalog::{self, Catalog};
 use crate::manifest::{self, ACTIVE_KEY, Manifest};
+use crate::modules::Modules;
 use crate::publish::{self, Change, Settings, State, done};
 use crate::published::CatalogMode;
 
@@ -268,10 +269,13 @@ pub fn init(
     let state = State::load(&new, &[])?;
     let catalog = publish::backfill(&state)?.catalog;
     let (_, parts) = prepare(&new, &state, &catalog, false)?;
+    // Everything is from this manifest, so nothing can be missing.
+    let index = Modules::collect(&catalog, &state.sources(None))?;
 
     // Nothing is served before `active` is there.
     let mut entries: Entries = vec![(catalog::MODE_KEY.into(), "required".into())];
     entries.extend(parts);
+    entries.extend(index.entries(1));
     entries.push((catalog::POINTER_KEY.into(), "1".into()));
     entries.extend(manifest);
     entries.push((ACTIVE_KEY.into(), generation.into()));
@@ -279,7 +283,7 @@ pub fn init(
     let settings = env.list().map_err(one)?;
     let other = |k: &&String| {
         (k.starts_with("manifest_")
-            || numbered(k).is_some()
+            || any_number(k).is_some()
             || [ACTIVE_KEY, catalog::MODE_KEY, catalog::POINTER_KEY].contains(&k.as_str()))
             && !entries.iter().any(|(new, _)| new == *k)
     };
