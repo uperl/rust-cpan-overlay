@@ -291,14 +291,27 @@ manifest, and then answer everything with 503. The overlay also needs a catalog 
 [module index](#the-module-index). Without that it can't tell which names are private, so it answers
 503 instead of asking MetaCPAN.
 
-So far there are these two. `version` can be like `1.2`, `==1.2` or `>=1.2,<2`, and `dev=1` allows developer releases:
+These are supported. `version` can be like `1.2`, `==1.2` or `>=1.2,<2`, and `dev=1` allows developer releases:
 
 ```
 https://cpan.example.com/metacpan/v1/download_url/Foo::Bar?version=>=1.2
 https://cpan.example.com/metacpan/v1/download_url/distribution/Foo-Bar
+https://cpan.example.com/metacpan/v1/module/Foo::Bar
+https://cpan.example.com/metacpan/v1/release/Foo-Bar
 ```
 
-Everything else is a 501. `upt` needs more than that, so don't set its `cpan.metacpan-base-url` to the overlay yet.
+`POST release/_search` only knows the searches for releases of perl that `upt perl build` sends, unless the
+overlay has a perl itself. Everything else is a 501.
+
+That is what [`upt`](https://github.com/uperl/rust-upt) needs. Set this in its configuration file, with the
+`path_prefix` before `/metacpan` if there is one:
+
+```toml
+[cpan]
+metacpan-base-url = "https://cpan.example.com/metacpan/v1/"
+```
+
+It keeps answers for an hour, so it can take that long to see a new release.
 
 The active release comes first, then the highest version, of the overlay's older releases and MetaCPAN's
 together. Public releases that the overlay replaces or suppresses are left out. MetaCPAN is never asked

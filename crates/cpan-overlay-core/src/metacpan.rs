@@ -21,6 +21,7 @@ use crate::requirement::Requirement;
 use crate::resolve::{
     Answer, Choice, Hit, Name, Names, Overlay, Plan, Query, Release, Status, Unavailable,
 };
+use crate::version::is_developer;
 use crate::{distname, published, sha256_hex};
 
 /// What is escaped in requests: everything but what always means the same.
@@ -38,6 +39,10 @@ const MAX_HITS: usize = 100;
 pub enum Call {
     /// `download_url/{module}` or `download_url/distribution/{distribution}`.
     DownloadUrl(Name),
+    /// `module/{module}` or `release/{distribution}`.
+    Document(Name),
+    /// `release/_search`. The body says for what: [`PerlSearch::parse`].
+    SearchReleases,
     /// There can't be anything with such a name, so nobody has to be asked.
     NoSuchName,
     /// MetaCPAN may have an answer, but this overlay doesn't.
@@ -49,25 +54,40 @@ pub enum Call {
 impl Call {
     /// `path` is what follows `/metacpan`, and is escaped.
     pub(crate) fn new(method: &str, path: &str) -> Self {
-        let get = method == "GET" || method == "HEAD";
-        let Some(path) = path.strip_prefix("/v1/").filter(|_| get) else {
+        let Some(path) = path.strip_prefix("/v1/") else {
             return Call::Unsupported;
         };
-        let (name, new): (&str, fn(String) -> Name) = match path.split('/').collect::<Vec<_>>()[..]
-        {
-            ["download_url", name] => (name, Name::Module),
-            ["download_url", "distribution", name] => (name, Name::Distribution),
+        if (method, path) == ("POST", "release/_search") {
+            return Call::SearchReleases;
+        }
+        if method != "GET" && method != "HEAD" {
+            return Call::Unsupported;
+        }
+        let parts: Vec<_> = path.split('/').collect();
+        let (is_module, is_document, name) = match parts[..] {
+            // These aren't names on MetaCPAN.
+            ["module" | "release", "_search" | "_mapping"]
+            | ["release", "recent" | "top_uploaders"] => return Call::Unsupported,
+            ["download_url", name] => (true, false, name),
+            ["download_url", "distribution", name] => (false, false, name),
+            ["module", name] => (true, true, name),
+            ["release", name] => (false, true, name),
             _ => return Call::Unsupported,
         };
         let Ok(name) = percent_decode_str(name).decode_utf8() else {
             return Call::NoSuchName;
         };
-        match new(name.into_owned()) {
-            // As on MetaCPAN: there is no such module.
-            Name::Module(name) if name == "perl" => Call::DownloadUrl(Name::Distribution(name)),
-            Name::Module(name) if !valid_package(&name) => Call::NoSuchName,
-            Name::Distribution(name) if !valid_dist_name(&name) => Call::NoSuchName,
-            name => Call::DownloadUrl(name),
+        let name = name.into_owned();
+        // As on MetaCPAN: there is no such module.
+        let is_module = is_module && (is_document || name != "perl");
+        let name = match is_module {
+            true if valid_package(&name) => Name::Module(name),
+            false if valid_dist_name(&name) => Name::Distribution(name),
+            _ => return Call::NoSuchName,
+        };
+        match is_document {
+            true => Call::Document(name),
+            false => Call::DownloadUrl(name),
         }
     }
 }
@@ -266,7 +286,7 @@ pub fn download_url(
     query: &Query,
     mut ask: impl FnMut(&Ask) -> Result<Reply, String>,
 ) -> Result<String, Failure> {
-    let local = |r: &Release| local(r, manifest, stored);
+    let local = |r: &Release| Ok(local(r, manifest, stored)?.to_string());
     let overlay = stored.overlay(manifest);
     let question = match overlay.plan(names, query)? {
         Plan::Known(None) => return Err(Failure::NotFound),
@@ -283,10 +303,8 @@ pub fn download_url(
     let (choice, hits) = match question.after(answer) {
         Some(choice) => (choice, None),
         None => {
-            let reply = ask(&search(query))?;
-            let hits = hits(&reply, &query.name)
-                .map_err(|why| Failure::MetaCpan(format!("search for {query:?}: {why}")))?;
-            let (hits, documents): (Vec<_>, Vec<_>) = hits.into_iter().unzip();
+            let reply = ask(&search(query, json!(FILE_FIELDS)))?;
+            let (hits, documents) = hits(&reply, &query.name)?;
             (question.choose(&hits), Some(documents))
         }
     };
@@ -310,9 +328,164 @@ pub fn download_url(
     }
 }
 
-/// The answer for a release of the overlay, if its archive can be downloaded. The
+/// The JSON for `module/{module}` or `release/{distribution}`: a document about the
+/// release that [`download_url`] gives for the same name without a version. MetaCPAN's own
+/// answers have other rules.
+pub fn document(
+    manifest: &Manifest,
+    stored: &Stored,
+    names: &Names,
+    name: Name,
+    mut ask: impl FnMut(&Ask) -> Result<Reply, String>,
+) -> Result<String, Failure> {
+    let query = Query {
+        name,
+        requirement: None,
+        dev: false,
+    };
+    let local = |r: &Release| Ok(local_document(r, &query.name, manifest, stored)?.to_string());
+    let overlay = stored.overlay(manifest);
+    let question = match overlay.plan(names, &query)? {
+        Plan::Known(None) => return Err(Failure::NotFound),
+        Plan::Known(Some(release)) => return local(&release),
+        Plan::Ask(question) => question,
+    };
+    let left_out = match query.name {
+        Name::Module(_) => json!(["pod"]),
+        Name::Distribution(_) => json!(["metadata", "provides"]),
+    };
+    let reply = ask(&search(&query, json!({"excludes": left_out})));
+    let (hits, documents) = hits(&reply.map_err(Failure::MetaCpan)?, &query.name)?;
+    match question.choose(&hits) {
+        Choice::NotFound => Err(Failure::NotFound),
+        Choice::Local(release) => local(&release),
+        Choice::Public(i) => Ok(documents[i].to_string()),
+    }
+}
+
+/// The searches that `upt perl build` and the `perl-build` crate send, and nothing else:
+/// this has no general query language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PerlSearch {
+    /// Of a version like `5.42.0` or `perl-5.42.0`.
+    Find(String),
+    List,
+}
+
+/// The longest request that can be one of these.
+const MAX_SEARCH_LEN: u64 = 4096;
+/// The most releases of perl that a client asks for.
+const MAX_PERLS: usize = 1000;
+
+impl PerlSearch {
+    /// Read the `body` of a search.
+    pub fn parse(body: impl Read) -> Result<Self, Failure> {
+        let mut bytes = Vec::new();
+        let read = body.take(MAX_SEARCH_LEN + 1).read_to_end(&mut bytes);
+        if read.is_err() || bytes.len() as u64 > MAX_SEARCH_LEN {
+            return Err(Failure::Unsupported);
+        }
+        let Ok(asked) = serde_json::from_slice::<Value>(&bytes) else {
+            return Err(Failure::BadRequest("Invalid JSON".into()));
+        };
+        let version = &asked["query"]["bool"]["should"][1]["term"]["version"];
+        let version = version.as_str().filter(|v| valid_perl(v));
+        [
+            Some(PerlSearch::List),
+            version.map(|v| PerlSearch::Find(v.into())),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|search| search.query() == asked)
+        .ok_or(Failure::Unsupported)
+    }
+
+    /// As clients write it.
+    fn query(&self) -> Value {
+        let perl = json!({"term": {"distribution": "perl"}});
+        let (query, size) = match self {
+            PerlSearch::List => (perl, MAX_PERLS),
+            PerlSearch::Find(version) => {
+                let name = match version.starts_with("perl-") {
+                    true => version.clone(),
+                    false => format!("perl-{version}"),
+                };
+                let query = json!({"bool": {
+                    "must": [perl],
+                    "should": [{"term": {"name": name}}, {"term": {"version": version}}],
+                    "minimum_should_match": 1,
+                }});
+                (query, 5)
+            }
+        };
+        json!({"query": query, "size": size, "sort": [{"date": "desc"}]})
+    }
+}
+
+/// Whether this can be a version of perl, and not something that MetaCPAN shouldn't get.
+fn valid_perl(version: &str) -> bool {
+    let version = version.strip_prefix("perl-").unwrap_or(version);
+    version.len() <= 40
+        && version.starts_with(|c: char| c.is_ascii_digit())
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// The JSON for a search of perl. There is none if the overlay has a perl of its own, or
+/// suppresses it: the client expects all releases, and would get the wrong ones.
+pub fn search_perl(
+    manifest: &Manifest,
+    stored: &Stored,
+    names: &Names,
+    search: &PerlSearch,
+    mut ask: impl FnMut(&Ask) -> Result<Reply, String>,
+) -> Result<String, Failure> {
+    let perl = Name::Distribution("perl".into());
+    if !stored.overlay(manifest).is_only_public(names, perl)? {
+        return Err(Failure::Unsupported);
+    }
+    let mut body = search.query();
+    // What clients use. All of it is a megabyte for a few dozen releases.
+    body["_source"] = json!([
+        "archive",
+        "author",
+        "checksum_md5",
+        "checksum_sha256",
+        "date",
+        "distribution",
+        "download_url",
+        "maturity",
+        "name",
+        "status",
+        "version",
+    ]);
+    let request = Ask {
+        path: "release/_search".into(),
+        body: Some(body.to_string()),
+    };
+    let reply = ask(&request).map_err(Failure::MetaCpan)?;
+    let good = found(&reply).and_then(|hits| {
+        if hits.len() >= MAX_PERLS {
+            return Err(format!("{MAX_PERLS} releases or more"));
+        }
+        hits.iter().try_for_each(|hit| {
+            text(&hit["_source"], "author")?;
+            match check(&hit["_source"], "name")?.distribution.as_str() {
+                "perl" => Ok(()),
+                other => Err(format!("a hit for the distribution {other:?}")),
+            }
+        })
+    });
+    match good {
+        Ok(()) => Ok(reply.body),
+        Err(why) => Err(Failure::MetaCpan(format!("{search:?}: {why}"))),
+    }
+}
+
+/// The answer of `download_url` for a release of the overlay, if its archive can be downloaded. The
 /// manifest alone doesn't know that: it can be older or newer than the catalog.
-fn local(r: &Release, manifest: &Manifest, stored: &Stored) -> Result<String, Failure> {
+fn local(r: &Release, manifest: &Manifest, stored: &Stored) -> Result<Value, Failure> {
     let unavailable = |why: String| Err(Failure::Unavailable(why));
     match published::lookup(manifest, &Source::new(&stored.catalog), r.path) {
         Lookup::Found(d) if d.sha256 == r.sha256 => {}
@@ -339,7 +512,44 @@ fn local(r: &Release, manifest: &Manifest, stored: &Stored) -> Result<String, Fa
     if let Some(date) = r.mtime {
         v["date"] = format!("{date}T00:00:00").into();
     }
-    Ok(v.to_string())
+    Ok(v)
+}
+
+/// The same release as a file with the module `name`, or as a release document. They only
+/// have what clients use, and what is known here.
+fn local_document(
+    r: &Release,
+    name: &Name,
+    manifest: &Manifest,
+    stored: &Stored,
+) -> Result<Value, Failure> {
+    let mut v = local(r, manifest, stored)?;
+    v["author"] = manifest.namespace.as_str().into();
+    v["authorized"] = true.into();
+    let developer = is_developer(r.version);
+    v["maturity"] = if developer { "developer" } else { "released" }.into();
+    match name {
+        Name::Module(name) => {
+            let mut module = json!({"authorized": true, "indexed": true, "name": name});
+            if let Some(Some(version)) = r.provides.and_then(|p| p.get(name)) {
+                module["version"] = version.as_str().into();
+            }
+            v["indexed"] = true.into();
+            v["module"] = json!([module]);
+            // Files don't have them.
+            for field in ["checksum_md5", "checksum_sha256"] {
+                v.as_object_mut().map(|v| v.remove(field));
+            }
+        }
+        Name::Distribution(_) => {
+            v["name"] = v["release"].take();
+            v.as_object_mut().map(|v| v.remove("release"));
+            v["archive"] = published::file_name(r.path).into();
+            // Without this, a missing `dependency` would look like there are none.
+            v["x_overlay"] = json!({"prerequisites": "unknown"});
+        }
+    }
+    Ok(v)
 }
 
 // ---------------------------------------------------------------------------
@@ -363,38 +573,54 @@ fn same_query(query: &Query) -> Ask {
     Ask { path, body: None }
 }
 
-/// The best release of each distribution that has a module, by the rules and in the
-/// order of `find_download_url` in metacpan-api.
-fn search(query: &Query) -> Ask {
-    let Name::Module(name) = &query.name else {
-        unreachable!("a distribution has only one best release, which is the first answer");
+/// What `download_url` needs of a file.
+const FILE_FIELDS: [&str; 7] = [
+    "author",
+    "date",
+    "distribution",
+    "download_url",
+    "release",
+    "status",
+    "version",
+];
+
+/// The best release of each distribution that has a module, or that of a distribution, by
+/// the rules and in the order of `find_download_url` in metacpan-api. `fields` are the ones
+/// that the documents should have.
+fn search(query: &Query, fields: Value) -> Ask {
+    let (prefix, name) = match &query.name {
+        Name::Module(name) => ("module.", name),
+        Name::Distribution(name) => ("", name),
     };
-    let version = "module.version_numified";
+    let is_module = matches!(query.name, Name::Module(_));
+    let version = format!("{prefix}version_numified");
     let (mut must, must_not) = match &query.requirement {
-        Some(r) => r.filters(version),
+        Some(r) => r.filters(&version),
         None => Default::default(),
     };
-    must.extend([
-        json!({"term": {"module.authorized": true}}),
-        json!({"term": {"module.indexed": true}}),
-        json!({"term": {"module.name": name}}),
-    ]);
-    let module = json!({"bool": {"must": must, "must_not": must_not}});
-    let mut filters = vec![json!({"nested": {
-        "path": "module",
-        "query": module,
-        // A file can have the package more than once. The sort below goes by the highest.
-        "inner_hits": {
-            "size": 1,
-            "sort": [{version: {"order": "desc"}}],
-            "_source": ["module.name", "module.version"],
-        },
-    }})];
-    if !query
-        .requirement
-        .as_ref()
-        .is_some_and(Requirement::is_exact)
-    {
+    must.push(json!({"term": {format!("{prefix}authorized"): true}}));
+    if is_module {
+        must.push(json!({"term": {"module.indexed": true}}));
+        must.push(json!({"term": {"module.name": name}}));
+    } else {
+        must.push(json!({"term": {"distribution": name}}));
+    }
+    let entity = json!({"bool": {"must": must, "must_not": must_not}});
+    let mut filters = vec![match is_module {
+        true => json!({"nested": {
+            "path": "module",
+            "query": entity,
+            // A file can have the package more than once. The sort below goes by the highest.
+            "inner_hits": {
+                "size": 1,
+                "sort": [{&version: {"order": "desc"}}],
+                "_source": ["module.name", "module.version"],
+            },
+        }}),
+        false => entity.clone(),
+    }];
+    let exact = query.requirement.as_ref();
+    if !exact.is_some_and(Requirement::is_exact) {
         filters.push(json!({"bool": {"must_not": [{"term": {"status": "backpan"}}]}}));
         if !query.dev {
             filters.push(json!({"term": {"maturity": "released"}}));
@@ -414,23 +640,28 @@ fn search(query: &Query) -> Ask {
             ],
         }});
     }
-    let body = json!({
+    let mut by_version = json!({"order": "desc"});
+    if is_module {
+        by_version["mode"] = "max".into();
+        by_version["nested"] = json!({"path": "module", "filter": entity});
+    }
+    let mut body = json!({
         "query": found,
-        "size": MAX_HITS,
-        "collapse": {"field": "distribution"},
-        "sort": [
-            "_score",
-            {version: {
-                "mode": "max",
-                "order": "desc",
-                "nested": {"path": "module", "filter": module},
-            }},
-            {"date": {"order": "desc"}},
-        ],
-        "_source": ["author", "date", "distribution", "download_url", "release", "status", "version"],
+        "size": 1,
+        "sort": ["_score", {version: by_version}, {"date": {"order": "desc"}}],
+        "_source": fields,
     });
+    if is_module {
+        body["size"] = MAX_HITS.into();
+        body["collapse"] = json!({"field": "distribution"});
+    }
     Ask {
-        path: "file/_search".into(),
+        path: if is_module {
+            "file/_search"
+        } else {
+            "release/_search"
+        }
+        .into(),
         body: Some(body.to_string()),
     }
 }
@@ -487,9 +718,9 @@ fn checksum(v: &Value, field: &str, len: usize) -> Result<Option<String>, String
 
 /// What every answer for a client must have, whether MetaCPAN made it or it is made of
 /// a search result. MetaCPAN has a few old releases that lack some of it, and nobody
-/// could use those.
-fn check(v: &Value) -> Result<Answer, String> {
-    text(v, "release")?;
+/// could use those. `release` is the field with the name of the release.
+fn check(v: &Value, release: &str) -> Result<Answer, String> {
+    text(v, release)?;
     let url = text(v, "download_url")?;
     // Others don't need a host.
     if !Url::parse(&url).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) {
@@ -525,7 +756,7 @@ fn first_answer(query: &Query, reply: &Reply) -> Result<Option<(Answer, String)>
         404 if v["code"] == 404 => return Ok(None),
         other => return Err(format!("status {other}")),
     }
-    let answer = check(&v)?;
+    let answer = check(&v, "release")?;
     if let Name::Distribution(name) = &query.name
         && *name != answer.distribution
     {
@@ -549,31 +780,36 @@ fn found(reply: &Reply) -> Result<Vec<Value>, String> {
     }
 }
 
-fn hits(reply: &Reply, asked: &Name) -> Result<Vec<(Hit, Value)>, String> {
-    let found = found(reply)?;
-    if found.len() >= MAX_HITS {
-        return Err(format!("{MAX_HITS} distributions or more have it"));
-    }
-    let Name::Module(asked) = asked else {
-        return Err("only modules are searched for".into());
-    };
+/// What a [`search`] for this name found, and the documents.
+fn hits(reply: &Reply, asked: &Name) -> Result<(Vec<Hit>, Vec<Value>), Failure> {
     let hit = |mut v: Value| {
-        // The search asked for the highest version only.
-        let version = match v["inner_hits"]["module"]["hits"]["hits"].as_array() {
-            Some(modules) if modules.len() == 1 => {
+        let document = v["_source"].take();
+        text(&document, "author")?;
+        let (answer, version) = match asked {
+            Name::Module(asked) => {
+                // The search asked for the highest version only.
+                let modules = v["inner_hits"]["module"]["hits"]["hits"].as_array();
+                let [module] = modules.map_or(&[][..], Vec::as_slice) else {
+                    return Err("a hit without its module".into());
+                };
                 // Without this check, anything else would be a module without a version.
-                let module = &modules[0]["_source"];
+                let module = &module["_source"];
                 let name = text(module, "name")?;
                 if name != *asked {
                     return Err(format!("a hit for the module {name:?}"));
                 }
-                module_version(module)?
+                (check(&document, "release")?, module_version(module)?)
             }
-            _ => return Err("a hit without its module".into()),
+            Name::Distribution(asked) => {
+                let answer = check(&document, "name")?;
+                if answer.distribution != *asked {
+                    let other = answer.distribution;
+                    return Err(format!("a hit for the distribution {other:?}"));
+                }
+                let version = Some(answer.version.clone());
+                (answer, version)
+            }
         };
-        let document = v["_source"].take();
-        text(&document, "author")?;
-        let answer = check(&document)?;
         let hit = Hit {
             distribution: answer.distribution,
             version,
@@ -581,7 +817,14 @@ fn hits(reply: &Reply, asked: &Name) -> Result<Vec<(Hit, Value)>, String> {
         };
         Ok((hit, document))
     };
-    found.into_iter().map(hit).collect()
+    let all = found(reply).and_then(|found| match asked {
+        Name::Module(_) if found.len() >= MAX_HITS => {
+            Err(format!("{MAX_HITS} distributions or more have it"))
+        }
+        Name::Distribution(_) if found.len() > 1 => Err("more than one release".into()),
+        _ => found.into_iter().map(hit).collect::<Result<_, _>>(),
+    });
+    all.map_err(|why| Failure::MetaCpan(format!("search for {asked:?}: {why}")))
 }
 
 /// `document` as an answer for `download_url`.

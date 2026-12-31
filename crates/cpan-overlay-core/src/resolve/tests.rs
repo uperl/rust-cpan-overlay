@@ -307,7 +307,7 @@ impl World {
         hits: &[Hit],
         releases: &[&str],
     ) -> String {
-        use crate::metacpan::{Ask, Failure, Reply, Stored, download_url};
+        use crate::metacpan::{Ask, Failure, Reply, Stored, document as document_of, download_url};
         let status = |s| match s {
             Status::Latest => "latest",
             Status::Cpan => "cpan",
@@ -321,6 +321,47 @@ impl World {
             })
         };
         let (Name::Module(module) | Name::Distribution(module)) = &query.name;
+        // What a search says.
+        let documents: Vec<Value> = hits
+            .iter()
+            .zip(releases)
+            .map(|(h, release)| {
+                let mut source = document(&h.distribution, release, h.status);
+                source["author"] = "AUTHOR".into();
+                let module = json!({"_source": {"name": module, "version": h.version}});
+                json!({"_source": source, "inner_hits": {"module": {"hits": {"hits": [module]}}}})
+            })
+            .collect();
+        let stored = Stored::new(overlay.catalog.cloned(), overlay.modules.cloned());
+        let whole = (query.requirement.is_none() && !query.dev).then(|| {
+            let name = query.name.clone();
+            let is_module = matches!(name, Name::Module(_));
+            let answer = document_of(overlay.manifest, &stored, names, name, |ask| {
+                let mut hits = documents.clone();
+                if !is_module {
+                    assert_eq!(ask.path, "release/_search");
+                    for hit in &mut hits {
+                        hit["_source"]["name"] = hit["_source"]["release"].take();
+                    }
+                }
+                let hits =
+                    json!({"timed_out": false, "_shards": {"failed": 0}, "hits": {"hits": hits}});
+                Ok(Reply {
+                    status: 200,
+                    body: hits.to_string(),
+                })
+            });
+            match answer {
+                Err(Failure::NotFound) => "404".into(),
+                Err(other) => panic!("{other}"),
+                Ok(text) => {
+                    let v: Value = serde_json::from_str(&text).unwrap();
+                    let release = &v[if is_module { "release" } else { "name" }];
+                    let local = if v["author"] == "LOCAL" { "LOCAL " } else { "" };
+                    format!("{local}{}", release.as_str().unwrap())
+                }
+            }
+        });
         let mut asked = 0;
         let ask = |ask: &Ask| {
             asked += 1;
@@ -339,20 +380,7 @@ impl World {
                         json!({"code": 404, "message": "Not found"})
                     }
                 },
-                (2, "file/_search") => found(json!(
-                    hits.iter()
-                        .zip(releases)
-                        .map(|(h, release)| {
-                            let mut source = document(&h.distribution, release, h.status);
-                            source["author"] = "AUTHOR".into();
-                            let module = json!({"_source": {"name": module, "version": h.version}});
-                            json!({
-                                "_source": source,
-                                "inner_hits": {"module": {"hits": {"hits": [module]}}},
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                )),
+                (2, "file/_search") => found(json!(documents)),
                 (3, "release/_search") => {
                     let body: Value = serde_json::from_str(ask.body.as_ref().unwrap()).unwrap();
                     let terms = &body["query"]["bool"]["must"];
@@ -370,8 +398,7 @@ impl World {
                 body: body.to_string(),
             })
         };
-        let stored = Stored::new(overlay.catalog.cloned(), overlay.modules.cloned());
-        match download_url(overlay.manifest, &stored, names, query, ask) {
+        let release: String = match download_url(overlay.manifest, &stored, names, query, ask) {
             Err(Failure::NotFound) => "404".into(),
             Err(other) => panic!("{other}"),
             Ok(text) => {
@@ -387,7 +414,12 @@ impl World {
                     }
                 }
             }
+        };
+        // Whoever installs what `download_url` says has what `module` and `release` say.
+        if let Some(whole) = whole {
+            assert_eq!(whole, release, "{query:?}");
         }
+        release
     }
 
     /// Ask for a module, or a distribution if it isn't one, like `Foo::Bar <2 dev`.

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""What cpanm, Carton and upt do with an overlay and its historical archives, end to end.
+"""What cpanm, Carton and upt do with an overlay, its historical archives and its API, end to end.
 
     cargo build --release --target wasm32-wasip1 -p cpan-overlay-compute
     examples/viceroy/test-clients.py [test...]
 
-Needs Python 3, Viceroy, make, cpanm, upt, Carton and Module::Signature. The last two
+Needs Python 3, Viceroy, make, cpanm, upt, Carton and Module::Signature. One test only
+runs if upt has `perl build`, as 0.1.9 does. The last two
 can be in a directory of their own:
 
     cpanm -L /some/dir Carton Module::Signature
@@ -15,6 +16,8 @@ back to are answered by a proxy, which also shows what was asked of them.
 """
 
 import gzip
+import http.client
+import http.server
 import importlib.util
 import io
 import json
@@ -25,12 +28,14 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 
 HERE = pathlib.Path(__file__).resolve().parent
-spec = importlib.util.spec_from_file_location("test_catalog", HERE / "test-catalog.py")
-catalog = importlib.util.module_from_spec(spec)
+spec = importlib.util.spec_from_file_location("test_metacpan", HERE / "test-metacpan.py")
+metacpan = importlib.util.module_from_spec(spec)
 sys.dont_write_bytecode = True
-spec.loader.exec_module(catalog)
+spec.loader.exec_module(metacpan)
+catalog = metacpan.catalog
 Origin, Overlay = catalog.Origin, catalog.Overlay
 settings, sha256, withdrawn = catalog.settings, catalog.sha256, catalog.withdrawn
 
@@ -41,16 +46,17 @@ FALLBACK = ["http://cpan.metacpan.org", "http://backpan.perl.org"]
 
 def archive(name, version, note=""):
     """A distribution that can be installed, with one module."""
+    module, file = name.replace("-", "::"), f"lib/{name.replace('-', '/')}.pm"
     files = {
         "Makefile.PL": "use ExtUtils::MakeMaker;\n"
-                       f"WriteMakefile(NAME => '{name}', VERSION_FROM => 'lib/{name}.pm');\n",
-        f"lib/{name}.pm": f"package {name};\nour $VERSION = '{version}';\n# {note}\n1;\n",
-        "MANIFEST": f"MANIFEST\nMakefile.PL\nlib/{name}.pm\n",
+                       f"WriteMakefile(NAME => '{module}', VERSION_FROM => '{file}');\n",
+        file: f"package {module};\nour $VERSION = '{version}';\n# {note}\n1;\n",
+        "MANIFEST": f"MANIFEST\nMakefile.PL\n{file}\n",
     }
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w") as tar:
-        for file, text in files.items():
-            info = tarfile.TarInfo(f"{name}-{version}/{file}")
+        for path, text in files.items():
+            info = tarfile.TarInfo(f"{name}-{version}/{path}")
             info.size, info.mtime = len(text), 1767000000
             tar.addfile(info, io.BytesIO(text.encode()))
     return gzip.compress(out.getvalue(), mtime=0)
@@ -126,7 +132,7 @@ class Client:
 
     def installed(self, name):
         """The text of a module in the project's library."""
-        file = self.project / "local/lib/perl5" / f"{name}.pm"
+        file = self.project / "local/lib/perl5" / f"{name.replace('::', '/')}.pm"
         return file.read_text() if file.exists() else None
 
     def has(self, name, version):
@@ -141,6 +147,12 @@ class Client:
         """Install this module from the index of the mirror."""
         return self.run("upt", "--config", str(self.upt_config), "cpan", "install",
                         "--source", "mirror", "--mirror-base-url", url, name)
+
+    def upt_api(self, url, *names):
+        """Install these through the API below this URL, without what is cached of it."""
+        shutil.rmtree(self.path / "home/cache", ignore_errors=True)
+        return self.run("upt", "--config", str(self.upt_config), "cpan", "install",
+                        "--source", "metacpan", "--metacpan-base-url", url, *names)
 
     # cpanm
 
@@ -192,6 +204,57 @@ class Client:
 
 def o_url(o):
     return f"http://127.0.0.1:{o.port}{o.prefix}"
+
+
+class Front:
+    """Passes requests on to an overlay, at an address that is known before it starts:
+    answers of the API have complete URLs of its archives."""
+
+    def __init__(self):
+        self.seen = []
+        front = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                front.seen.append(self.path)
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                c = http.client.HTTPConnection("127.0.0.1", front.port, timeout=30)
+                c.request(self.command, self.path, body)
+                r = c.getresponse()
+                data = r.read()
+                c.close()
+                self.send_response(r.status)
+                self.send_header("Content-Type", r.getheader("Content-Type") or "")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_POST = do_GET
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def overlay(self, w, all, active):
+        """With the API, these releases, and some of them active."""
+        s = w.settings(all, active, site={"public_url": self.url})
+        o = Overlay(w, s)
+        self.port, self.api = o.port, f"{self.url}{o.prefix}/metacpan/v1/"
+        return o
+
+    def asked(self):
+        seen, self.seen = self.seen, []
+        return seen
 
 
 def overlay(w, manifest, *catalogs):
@@ -410,6 +473,119 @@ def the_users_own_upt_is_left_alone(w):
         files = [f for f in theirs.rglob("*") if not f.is_dir()]
         assert files == [config], files
         assert config.read_text() == upt_config(theirs / "perl")
+
+
+def public(w, name, version, status, module_version=None):
+    """A release on the fake CPAN, and on the stand-in for MetaCPAN."""
+    data = archive(name, version)
+    w.cpan.files[f"{AUTHOR}/{name}-{version}.tar.gz"] = data
+    module = {name.replace("-", "::"): module_version or version}
+    return {**metacpan.release(name, version, status, module, cpan=w.cpan.url), "sha256": sha256(data)}
+
+
+def ours(w, name, version, kind="personal"):
+    new = w.release(name, version, {name.replace("-", "::"): version}, kind)
+    data = archive(name, version)
+    w.old.files["/" + new["object"]] = data
+    return {**new, "sha256": sha256(data)}
+
+
+def upt_and_the_api(w):
+    w.api.releases = [
+        public(w, "Foo-Bar", "1.24", "cpan"), public(w, "Foo-Bar", "1.25", "latest"),
+        public(w, "Try-It", "0.32", "latest"), public(w, "Gone-Away", "3.0", "latest"),
+        # Never latest, which MetaCPAN's own `module` and `release` don't find.
+        public(w, "Quite-Old", "0.5", "cpan"),
+    ]
+    old, new = (ours(w, "Foo-Bar", v, "patched") for v in ("1.2401", "1.2402"))
+    secret, was_secret = ours(w, "Secret-Tools", "1.0"), ours(w, "Was-Secret", "1.0")
+    all = [old, new, secret, was_secret]
+    gone = {"name": "Gone-Away", "kind": "suppressed", "rationale": "x"}
+    want = {"Foo-Bar": "1.2402", "Secret-Tools": "1.0", "Try-It": "0.32", "Quite-Old": "0.5"}
+    with Client() as client, Front() as front, front.overlay(w, all, [new, secret, gone]):
+        for as_module in (True, False):
+            client.clean()
+            for name, version in want.items():
+                module = name.replace("-", "::")
+                spec = module if as_module else name
+                ok, out = client.upt_api(front.api, spec)
+                assert ok and client.has(module, version), (spec, out)
+                asked = front.asked()
+                assert any("/download_url/" in p for p in asked) or not as_module, asked
+                # The second time, it knows that this is what it has.
+                ok, out = client.upt_api(front.api, spec)
+                assert ok and "skipped" in out and f"{name}-{version}" in out, (spec, out)
+                asked = front.asked()
+                assert any(f"/{'module' if as_module else 'release'}/{spec}" in p for p in asked), asked
+                assert not any("/authors/" in p for p in asked), asked
+        for spec in ("Gone::Away", "Gone-Away", "Was::Secret", "Was-Secret"):
+            ok, out = client.upt_api(front.api, spec)
+            assert not ok and "not a known module or distribution" in out, (spec, out)
+            assert client.installed(spec.replace("-", "::")) is None
+        assert client.public.seen == [], client.public.seen
+    for method, path, body, headers in w.api.seen:
+        said = f"{path} {body} {headers}"
+        assert not any(n in said for n in ("Secret", "Gone", "Foo")), said
+
+    # An update of the overlay, and then the end of the patch.
+    with Client() as client, Front() as front:
+        for active, version in (([old], "1.2401"), ([new], "1.2402"), ([], "1.25")):
+            with front.overlay(w, all, active):
+                ok, out = client.upt_api(front.api, "Foo::Bar")
+                assert ok and client.has("Foo::Bar", version), (version, out)
+                ok, out = client.upt_api(front.api, "Foo::Bar")
+                assert ok and "skipped" in out, (version, out)
+
+
+def with_api(prefix):
+    w = metacpan.World()
+    w.prefix = prefix
+    try:
+        return upt_and_the_api(w)
+    finally:
+        w.close()
+
+
+@test
+def upt_installs_through_the_api(_):
+    with_api("")
+
+
+@test
+def upt_installs_through_the_api_below_a_prefix(_):
+    with_api("/perl/cpan")
+
+
+@test
+def upt_builds_perl_through_the_api(_):
+    """Up to the download. What it gets isn't really a perl."""
+    if subprocess.run(["upt", "perl", "build", "--help"], capture_output=True).returncode:
+        return "not run: this upt has no `perl build`"
+    w = metacpan.World()
+    try:
+        data = archive("perl", "5.42.0")
+        w.cpan.files[f"{AUTHOR}/perl-5.42.0.tar.gz"] = data
+        w.api.releases = [
+            {**metacpan.release("perl", v, status, {}, name=f"perl-{n}", cpan=w.cpan.url), "sha256": sha256(data)}
+            for v, n, status in (("5.042000", "5.42.0", "cpan"), ("5.042001", "5.42.1", "latest"))]
+        with Client() as client, Front() as front, front.overlay(w, [], []):
+            with client.upt_config.open("a") as f:
+                f.write(f"[cpan]\nmetacpan-base-url = {json.dumps(front.api)}\n")
+            tarballs = client.path / "tarballs"
+            tarballs.mkdir()
+
+            def build(version):
+                return client.run("upt", "--config", str(client.upt_config), "perl", "build", version,
+                                  "--prefix", str(client.path / "perl"), "--tarball-dir", str(tarballs))
+
+            ok, out = build("5.42.0")
+            assert not ok and (tarballs / "perl-5.42.0.tar.gz").read_bytes() == data, out
+            assert front.asked() == ["/metacpan/v1/release/_search"]
+            ok, out = build("5.42.7")
+            assert not ok and "5.42.7" in out and len(list(tarballs.iterdir())) == 1, out
+            assert client.public.seen == [], client.public.seen
+    finally:
+        w.close()
 
 
 def check_tools():

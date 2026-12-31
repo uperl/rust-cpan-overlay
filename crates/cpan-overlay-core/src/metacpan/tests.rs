@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::index::{Index, merge};
-use crate::manifest::Manifest;
+use crate::manifest::{Entry, Manifest};
 use crate::modules::Source;
 
 const URL: &str = "https://cpan.example.com/perl/";
@@ -256,7 +256,7 @@ fn a_search_decides() {
 fn searches_have_the_rules_of_metacpan() {
     let body = |text: &str| -> Value {
         let query = query(Name::Module("Foo".into()), text).unwrap();
-        serde_json::from_str(&search(&query).body.unwrap()).unwrap()
+        serde_json::from_str(&search(&query, json!(FILE_FIELDS)).body.unwrap()).unwrap()
     };
     let backpan = json!({"bool": {"must_not": [{"term": {"status": "backpan"}}]}});
     let released = json!({"term": {"maturity": "released"}});
@@ -274,6 +274,12 @@ fn searches_have_the_rules_of_metacpan() {
             true => &v["query"]["function_score"]["query"],
             false => &v["query"],
         };
+        if scored {
+            // The first that matches.
+            let functions = v["query"]["function_score"]["functions"].as_array();
+            let weights: Vec<_> = functions.unwrap().iter().map(|f| &f["weight"]).collect();
+            assert_eq!(weights, [3, 2, 1]);
+        }
         let must = found["bool"]["must"].as_array().unwrap();
         assert_eq!(must[1..].iter().collect::<Vec<_>>(), filters, "{text}");
         // Only the highest of several, which the others are sorted by too.
@@ -650,4 +656,233 @@ fn long_answers() {
     // However much there is, no more is read.
     assert!(Reply::read(200, std::io::repeat(b' ')).is_err());
     assert!(read(b"\xff").is_err());
+}
+
+impl World {
+    fn names(&self, stored: &Stored) -> Names {
+        let rows = "Config 5 A/AU/AUTHOR/perl-5.42.0.tar.gz\n\
+                    Old::Public 2.0 A/AU/AUTHOR/Old-Public-2.0.tar.gz\n";
+        let index = format!("Line-Count: 2\n\n{rows}");
+        let upstream = Index::parse(&index).unwrap();
+        let merged = merge(&upstream, &self.manifest).unwrap();
+        Names::new(&stored.overlay(&self.manifest), &upstream, &merged)
+    }
+
+    /// The document of a module, or of a distribution if it has no `::`.
+    fn document(&self, name: &str, reply: Option<Reply>) -> (Result<Value, u16>, Vec<Ask>) {
+        let name = match name.contains("::") {
+            true => Name::Module(name.into()),
+            false => Name::Distribution(name.into()),
+        };
+        let (stored, mut asked) = (self.stored(), Vec::new());
+        let got = document(&self.manifest, &stored, &self.names(&stored), name, |ask| {
+            asked.push(ask.clone());
+            Ok(reply.clone().unwrap())
+        });
+        let got = got.map(|s| serde_json::from_str(&s).unwrap());
+        (got.map_err(|e| e.status()), asked)
+    }
+
+    fn search_perl(&self, search: &PerlSearch, reply: Option<Reply>) -> Result<Value, u16> {
+        let stored = self.stored();
+        let names = self.names(&stored);
+        let got = search_perl(&self.manifest, &stored, &names, search, |ask| {
+            assert_eq!(ask.path, "release/_search");
+            Ok(reply.clone().unwrap())
+        });
+        got.map(|s| serde_json::from_str(&s).unwrap())
+            .map_err(|e| e.status())
+    }
+}
+
+/// A release document.
+fn release_hit(distribution: &str, version: &str) -> Value {
+    let mut source = answer(distribution, version, "latest");
+    source["name"] = source["release"].take();
+    source.as_object_mut().unwrap().remove("release");
+    source["author"] = "AUTHOR".into();
+    json!({"_source": source})
+}
+
+#[test]
+fn public_documents() {
+    let w = World::new();
+    let hit = hit("Old-Public", "2.0", "latest", json!("2.0"));
+    let (got, asked) = w.document("Old::Public", Some(found(vec![hit.clone()])));
+    assert_eq!(got.unwrap(), hit["_source"]);
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].path, "file/_search");
+    let body: Value = serde_json::from_str(asked[0].body.as_ref().unwrap()).unwrap();
+    assert_eq!(body["_source"], json!({"excludes": ["pod"]}));
+
+    let good = release_hit("Old-Public", "2.0");
+    let (got, asked) = w.document("Old-Public", Some(found(vec![good.clone()])));
+    assert_eq!(got.unwrap(), good["_source"]);
+    assert_eq!(asked[0].path, "release/_search");
+    let body: Value = serde_json::from_str(asked[0].body.as_ref().unwrap()).unwrap();
+    let query = &body["query"]["function_score"]["query"]["bool"]["must"];
+    assert_eq!(
+        query[0]["bool"]["must"],
+        json!([{"term": {"authorized": true}}, {"term": {"distribution": "Old-Public"}}])
+    );
+    assert_eq!(query.as_array().unwrap().len(), 3, "{query}");
+    assert_eq!(body["size"], 1);
+    assert!(body.get("collapse").is_none());
+    assert_eq!(
+        body["sort"],
+        json!(["_score", {"version_numified": {"order": "desc"}}, {"date": {"order": "desc"}}])
+    );
+
+    for (name, hits, status) in [
+        ("Old::Public", vec![], 404),
+        ("Old-Public", vec![], 404),
+        // About something else, or more than there can be.
+        ("Old-Public", vec![release_hit("Other", "2.0")], 502),
+        ("Old-Public", vec![good.clone(), good.clone()], 502),
+    ] {
+        let (got, _) = w.document(name, Some(found(hits)));
+        assert_eq!(got, Err(status), "{name}");
+    }
+    for field in ["name", "author", "distribution", "version", "download_url"] {
+        let mut bad = good.clone();
+        bad["_source"][field] = Value::Null;
+        let (got, _) = w.document("Old-Public", Some(found(vec![bad])));
+        assert_eq!(got, Err(502), "{field}");
+    }
+}
+
+#[test]
+fn documents_of_the_overlay() {
+    let w = World::new();
+    let common = json!({
+        "author": "LOCAL",
+        "authorized": true,
+        "distribution": "Foo-Bar",
+        "download_url": "https://cpan.example.com/perl/authors/id/L/LO/LOCAL/Foo-Bar-1.24.1.tar.gz",
+        "maturity": "released",
+        "status": "latest",
+        "version": "1.24.1",
+    });
+    let mut file = common.clone();
+    file["indexed"] = true.into();
+    file["release"] = "Foo-Bar-1.24.1".into();
+    let (got, _) = w.document("Foo::Bar", None);
+    let mut got = got.unwrap();
+    let module = got["module"].take();
+    got.as_object_mut().unwrap().remove("module");
+    // In particular no checksums, as on MetaCPAN.
+    assert_eq!(got, file);
+    assert_eq!(module.as_array().unwrap().len(), 1);
+    assert_eq!(module[0]["name"], "Foo::Bar");
+
+    let mut release = common;
+    release["archive"] = "Foo-Bar-1.24.1.tar.gz".into();
+    release["checksum_sha256"] =
+        "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae".into();
+    release["name"] = "Foo-Bar-1.24.1".into();
+    release["x_overlay"] = json!({"prerequisites": "unknown"});
+    assert_eq!(w.document("Foo-Bar", None).0, Ok(release));
+}
+
+#[test]
+fn documents_of_developer_releases() {
+    let mut w = World::new();
+    for (version, maturity) in [("1.24.1", "released"), ("1.25_01", "developer")] {
+        for d in &mut w.manifest.distributions {
+            if let Entry::Release(d) = d
+                && d.name == "Foo-Bar"
+            {
+                d.version = version.into();
+            }
+        }
+        for name in ["Foo::Bar", "Foo-Bar"] {
+            let (got, asked) = w.document(name, None);
+            assert_eq!(got.unwrap()["maturity"], maturity, "{name} {version}");
+            assert!(asked.is_empty());
+        }
+    }
+}
+
+#[test]
+fn searches_for_perl() {
+    let w = World::new();
+    let list = json!({
+        "query": {"term": {"distribution": "perl"}}, "size": 1000, "sort": [{"date": "desc"}],
+    });
+    let find = |name: &str, version: &str| {
+        json!({
+            "query": {"bool": {
+                "must": [{"term": {"distribution": "perl"}}],
+                "should": [{"term": {"name": name}}, {"term": {"version": version}}],
+                "minimum_should_match": 1,
+            }},
+            "size": 5,
+            "sort": [{"date": "desc"}],
+        })
+    };
+    let parse = |v: &Value| PerlSearch::parse(v.to_string().as_bytes());
+    assert_eq!(parse(&list), Ok(PerlSearch::List));
+    for (name, version) in [
+        ("perl-5.42.0", "5.42.0"),
+        ("perl-5.42.0", "perl-5.42.0"),
+        ("perl-5.42.0-RC1", "5.42.0-RC1"),
+        ("perl-5.005_04", "5.005_04"),
+    ] {
+        let want = PerlSearch::Find(version.into());
+        assert_eq!(parse(&find(name, version)), Ok(want));
+    }
+    for (name, version) in [
+        ("perl-5.42.0", "5.42.1"),
+        ("Secret-1", "5.42.0"),
+        ("perl-", ""),
+        ("perl-Secret", "Secret"),
+        ("perl-5/x", "5/x"),
+        ("perl-5 x", "5 x"),
+        ("perl-5\u{e9}", "5\u{e9}"),
+    ] {
+        let got = parse(&find(name, version));
+        assert_eq!(got, Err(Failure::Unsupported), "{name} {version}");
+    }
+    for (field, value) in [
+        ("size", json!(1001)),
+        ("sort", json!([])),
+        ("from", json!(0)),
+        ("query", json!({"term": {"distribution": "Secret"}})),
+    ] {
+        let mut other = list.clone();
+        other[field] = value;
+        assert_eq!(parse(&other), Err(Failure::Unsupported), "{field}");
+    }
+    let long = format!("{list}{}", " ".repeat(MAX_SEARCH_LEN as usize));
+    assert_eq!(
+        PerlSearch::parse(long.as_bytes()),
+        Err(Failure::Unsupported)
+    );
+    assert_eq!(PerlSearch::parse(&b"{"[..]).unwrap_err().status(), 400);
+
+    let perl = || release_hit("perl", "5.042000");
+    let some = found(vec![perl()]);
+    let got = w.search_perl(&PerlSearch::List, Some(some.clone()));
+    assert_eq!(got.unwrap()["hits"]["hits"], json!([perl()]));
+    let mut no_url = perl();
+    no_url["_source"]["download_url"] = Value::Null;
+    let mut no_author = perl();
+    no_author["_source"]["author"] = Value::Null;
+    for hits in [
+        vec![perl(), release_hit("Other", "1")],
+        vec![no_url],
+        vec![no_author],
+        vec![perl(); MAX_PERLS],
+    ] {
+        let got = w.search_perl(&PerlSearch::List, Some(found(hits)));
+        assert_eq!(got, Err(502));
+    }
+    // One that the overlay has a word in, even if only in the past.
+    let mut covered = World::new();
+    let artifacts = &mut covered.catalog.artifacts;
+    let old = artifacts.iter_mut().find(|a| a.name == "Old-Public");
+    old.unwrap().name = "perl".into();
+    let stored = covered.stored();
+    assert!(stored.modules.is_some());
+    assert_eq!(covered.search_perl(&PerlSearch::List, Some(some)), Err(501));
 }
