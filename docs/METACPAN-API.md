@@ -274,6 +274,8 @@ outlives the manifest that said what they are.
 - The kind of each release is in the module index (section 7), so no old manifest is needed.
 - What was private and is later published on CPAN gets into the upstream index, and is public
   from then on. Nothing has to be configured.
+- For a distribution, the index only has file names. One counts if it leaves no doubt: `Foo-0.6-1`
+  can be a release of `Foo` or of `Foo-0.6`, so it makes neither of them public.
 - Module and distribution names are checked together, with `::` and `-` as the same. After a
   404 for a module, `upt` asks for a distribution, and that may be the same private name.
 - The answer for a private name comes from the catalog alone, whatever version was asked for.

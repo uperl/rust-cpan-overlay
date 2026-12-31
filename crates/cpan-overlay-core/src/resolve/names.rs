@@ -98,10 +98,12 @@ fn private(overlay: &Overlay, upstream: &Index) -> Option<Private> {
         // Most rows have the same release as the one before.
         if row.path != last {
             last = row.path;
-            for reading in distname::readings(row.path) {
-                if known.contains(reading.name) {
-                    public_distributions.insert(reading.name.to_string());
-                }
+            // `Foo-0.6-1` may be a release of `Foo`, which says nothing about a private
+            // `Foo-0.6`, or the other way round. So neither is known to be public.
+            if let Some(name) = distname::certain_name(row.path)
+                && known.contains(name)
+            {
+                public_distributions.insert(name.to_string());
             }
         }
     }

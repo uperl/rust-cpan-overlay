@@ -789,6 +789,37 @@ fn a_private_name_can_become_public() {
 }
 
 #[test]
+fn an_ambiguous_file_name_makes_no_name_public() {
+    let foo = personal("Foo", "3.0", &[("Foo::Own", "3")]);
+    let dotted = personal("Foo-0.6", "2", &[("Foo::Six", "2")]);
+    for (name, version) in [("Foo", "0.6-1"), ("Foo-0.6", "1"), ("Foo", "0.6-1.0")] {
+        let mut w = World {
+            ours: vec![foo.clone(), dotted.clone()],
+            public: vec![public(
+                name,
+                version,
+                Status::Latest,
+                &[("Foo::Public", "1")],
+            )],
+            ..World::default()
+        };
+        ask_everything(&w, &["Foo-0.6", "Foo", "Foo::Six", "Foo::Own"]);
+        assert_eq!(*w.asked.borrow(), [""; 0], "{name}-{version}");
+        // The overlay's own releases are still there.
+        w.check("Foo-0.6", &[("", "404"), ("==2", "LOCAL Foo-0.6-2")]);
+        w.check("Foo", &[("==3.0", "LOCAL Foo-3.0")]);
+
+        // Another file name settles it, but only for the name that it has.
+        w.public
+            .push(public("Foo", "0.7", Status::Latest, &[("Foo::New", "1")]));
+        ask_everything(&w, &["Foo-0.6"]);
+        assert_eq!(*w.asked.borrow(), [""; 0], "{name}-{version}");
+        w.ask("Foo");
+        assert_eq!(w.asked.take(), ["Foo"]);
+    }
+}
+
+#[test]
 fn a_patch_has_a_public_original() {
     // Even if that isn't indexed any more, and a personal release came later.
     let mut w = World {

@@ -18,11 +18,15 @@ pub fn parse(raw: &str) -> Option<Vec<u64>> {
         return None;
     }
     let dotted = s.starts_with('v') || s.matches('.').count() >= 2;
-    let s = s.strip_prefix('v').unwrap_or(s).replace('_', "");
+    let mut s = s.strip_prefix('v').unwrap_or(s).replace('_', "");
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return None;
     }
     if dotted {
+        // Perl reads `.1.2` as `0.1.2`, but doesn't accept `v.1.2`.
+        if s.starts_with('.') && !raw.trim().starts_with('v') {
+            s.insert(0, '0');
+        }
         s.split('.').map(|c| c.parse().ok()).collect()
     } else {
         let (int, frac) = s.split_once('.').unwrap_or((&s, ""));
@@ -110,6 +114,10 @@ mod tests {
         assert_eq!(compare("v1.2", "1.002"), Some(Equal));
         assert_eq!(compare("1.24_01", "1.24"), Some(Greater));
         assert_eq!(compare("1.2.10", "1.2.9"), Some(Greater));
+        assert_eq!(compare(".1.2", "0.001002"), Some(Equal));
+        assert_eq!(compare(".1.2.3", "0.001002003"), Some(Equal));
+        assert_eq!(compare(".1.2_3", "v0.1.23"), Some(Equal));
+        assert_eq!(compare(".1.2", ".1"), Some(Less));
     }
 
     #[test]
@@ -128,6 +136,8 @@ mod tests {
             ("version", "0", Equal),
             ("", "0.0", Equal),
             ("0.001", "0", Greater),
+            (".1.2", "0", Greater),
+            (".1.2", "0.1.2", Equal),
         ] {
             assert_eq!(v(a).cmp(&v(b)), want, "{a} {b}");
         }
@@ -142,6 +152,8 @@ mod tests {
         assert_eq!(compare("undef", "1.0"), None);
         assert_eq!(compare("1.0-TRIAL", "1.0"), None);
         assert_eq!(compare("", "1.0"), None);
-        assert_eq!(compare(".", "1.0"), None);
+        for invalid in [".", "..", "..1", "v.1.2", "1..2", "1.2."] {
+            assert_eq!(compare(invalid, "1.0"), None, "{invalid}");
+        }
     }
 }
