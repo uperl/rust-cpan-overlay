@@ -284,7 +284,7 @@ pub fn download_url(
         Some(choice) => (choice, None),
         None => {
             let reply = ask(&search(query))?;
-            let hits = hits(&reply)
+            let hits = hits(&reply, &query.name)
                 .map_err(|why| Failure::MetaCpan(format!("search for {query:?}: {why}")))?;
             let (hits, documents): (Vec<_>, Vec<_>) = hits.into_iter().unzip();
             (question.choose(&hits), Some(documents))
@@ -443,7 +443,7 @@ fn checksums(document: &Value) -> Ask {
             {"term": {"name": document["release"]}},
         ]}},
         "size": 1,
-        "_source": ["checksum_md5", "checksum_sha256"],
+        "_source": ["author", "checksum_md5", "checksum_sha256", "name"],
     });
     Ask {
         path: "release/_search".into(),
@@ -549,15 +549,26 @@ fn found(reply: &Reply) -> Result<Vec<Value>, String> {
     }
 }
 
-fn hits(reply: &Reply) -> Result<Vec<(Hit, Value)>, String> {
+fn hits(reply: &Reply, asked: &Name) -> Result<Vec<(Hit, Value)>, String> {
     let found = found(reply)?;
     if found.len() >= MAX_HITS {
         return Err(format!("{MAX_HITS} distributions or more have it"));
     }
+    let Name::Module(asked) = asked else {
+        return Err("only modules are searched for".into());
+    };
     let hit = |mut v: Value| {
         // The search asked for the highest version only.
         let version = match v["inner_hits"]["module"]["hits"]["hits"].as_array() {
-            Some(modules) if modules.len() == 1 => module_version(&modules[0]["_source"])?,
+            Some(modules) if modules.len() == 1 => {
+                // Without this check, anything else would be a module without a version.
+                let module = &modules[0]["_source"];
+                let name = text(module, "name")?;
+                if name != *asked {
+                    return Err(format!("a hit for the module {name:?}"));
+                }
+                module_version(module)?
+            }
             _ => return Err("a hit without its module".into()),
         };
         let document = v["_source"].take();
@@ -577,9 +588,13 @@ fn hits(reply: &Reply) -> Result<Vec<(Hit, Value)>, String> {
 fn with_checksums(mut document: Value, reply: &Reply) -> Result<String, String> {
     let release = found(reply)?.into_iter().next();
     let release = release.ok_or("there is no such release")?;
+    let release = &release["_source"];
+    if release["name"] != document["release"] || release["author"] != document["author"] {
+        return Err("these are of another release".into());
+    }
     for (field, len) in [("checksum_md5", 32), ("checksum_sha256", 64)] {
         // MetaCPAN leaves them out too if it doesn't have them.
-        if let Some(checksum) = checksum(&release["_source"], field, len)? {
+        if let Some(checksum) = checksum(release, field, len)? {
             document[field] = checksum.into();
         }
     }

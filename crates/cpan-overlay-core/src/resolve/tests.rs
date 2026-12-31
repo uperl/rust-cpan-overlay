@@ -320,6 +320,7 @@ impl World {
                 "download_url": format!("https://example.com/{release}"),
             })
         };
+        let (Name::Module(module) | Name::Distribution(module)) = &query.name;
         let mut asked = 0;
         let ask = |ask: &Ask| {
             asked += 1;
@@ -344,7 +345,7 @@ impl World {
                         .map(|(h, release)| {
                             let mut source = document(&h.distribution, release, h.status);
                             source["author"] = "AUTHOR".into();
-                            let module = json!({"_source": {"version": h.version}});
+                            let module = json!({"_source": {"name": module, "version": h.version}});
                             json!({
                                 "_source": source,
                                 "inner_hits": {"module": {"hits": {"hits": [module]}}},
@@ -358,7 +359,9 @@ impl World {
                     assert_eq!(terms[0]["term"]["author"], "AUTHOR");
                     let release = terms[1]["term"]["name"].as_str().unwrap();
                     let sha256 = crate::sha256_hex(release.as_bytes());
-                    found(json!([{"_source": {"checksum_sha256": sha256}}]))
+                    found(json!([{"_source": {
+                        "author": "AUTHOR", "name": release, "checksum_sha256": sha256,
+                    }}]))
                 }
                 _ => panic!("{asked}: {ask:?}"),
             };

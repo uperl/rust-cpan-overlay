@@ -195,9 +195,9 @@ fn public_answers_are_unchanged() {
 fn a_search_decides() {
     let w = World::new();
     let old = answer("Old-Public", "0.9", "cpan");
-    let sums = found(vec![
-        json!({"_source": {"checksum_sha256": "a".repeat(64)}}),
-    ]);
+    let sums = found(vec![json!({"_source": {
+        "author": "AUTHOR", "name": "Another-1.5", "checksum_sha256": "a".repeat(64),
+    }})]);
     // Not the active one, so the module's version counts.
     for (hits, want, requests) in [
         (
@@ -324,7 +324,7 @@ fn unexpected_answers_are_errors() {
     modules
         .as_array_mut()
         .unwrap()
-        .push(json!({"_source": {"version": "7"}}));
+        .push(json!({"_source": {"name": "Old::Public", "version": "7"}}));
     let first = reply(200, good.clone());
     let covered = found(vec![hit("Another", "3", "cpan", json!("3"))]);
     let many = (0..MAX_HITS).map(|i| hit(&format!("D{i}"), "3", "cpan", json!("3")));
@@ -339,7 +339,9 @@ fn unexpected_answers_are_errors() {
         vec![
             first.clone(),
             covered.clone(),
-            found(vec![json!({"_source": {"checksum_sha256": "abc"}})]),
+            found(vec![
+                json!({"_source": {"author": "AUTHOR", "name": "Another-3", "checksum_sha256": "abc"}}),
+            ]),
         ],
         vec![first.clone(), html(200)],
         vec![first.clone(), reply(403, json!({"message": "no"}))],
@@ -417,6 +419,54 @@ fn unexpected_answers_are_errors() {
             let failure = got.unwrap_err();
             assert_eq!(failure.status(), 502, "{field} {value}: {failure}");
         }
+    }
+    // What is found has to be what was asked for. Otherwise the module would seem to have
+    // no version, and the overlay's older release would win.
+    for module in [
+        json!({}),
+        json!(null),
+        json!({"_source": null}),
+        json!({"_source": []}),
+        json!({"_source": {}}),
+        json!({"_source": {"version": "0.9"}}),
+        json!({"_source": {"name": "Old::Publi", "version": "0.9"}}),
+        json!({"_source": {"name": ["Old::Public"], "version": "0.9"}}),
+        json!({"_source": {"name": "Old::Public", "version": ["0.9"]}}),
+    ] {
+        let mut hit = good_hit();
+        hit["inner_hits"]["module"]["hits"]["hits"] = json!([module]);
+        let replies = [first.clone(), found(vec![hit])];
+        let (got, _) = w.ask("Old::Public", "version=0.5", &replies);
+        assert_eq!(got.map_err(|e| e.status()), Err(502), "{module}");
+    }
+    // But a module can really have no version.
+    for module in [
+        json!({"name": "Old::Public"}),
+        json!({"name": "Old::Public", "version": null}),
+    ] {
+        let mut hit = good_hit();
+        hit["inner_hits"]["module"]["hits"]["hits"] = json!([{"_source": module}]);
+        let replies = [first.clone(), found(vec![hit])];
+        let (got, _) = w.ask("Old::Public", "version=%3C2", &replies);
+        assert_eq!(got.unwrap()["release"], "Old-Public-1.0");
+    }
+    // The same for checksums.
+    let another = found(vec![hit("Another", "3", "cpan", json!("3"))]);
+    for (release, want) in [
+        (json!({"author": "AUTHOR", "name": "Another-3"}), Ok(())),
+        (json!({}), Err(502)),
+        (json!(null), Err(502)),
+        (json!({"author": "AUTHOR", "name": "Another-4"}), Err(502)),
+        (json!({"author": "OTHER", "name": "Another-3"}), Err(502)),
+        (
+            json!({"author": "AUTHOR", "name": "Another-3", "checksum_sha256": "abc"}),
+            Err(502),
+        ),
+    ] {
+        let sums = found(vec![json!({"_source": release})]);
+        let replies = [first.clone(), another.clone(), sums];
+        let (got, _) = w.ask("Old::Public", "version=0.5", &replies);
+        assert_eq!(got.map(drop).map_err(|e| e.status()), want, "{release}");
     }
     // Checksums and the date can be missing.
     let mut bare = good.clone();
