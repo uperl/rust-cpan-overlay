@@ -83,6 +83,19 @@ impl Version {
         }
         Version(parts)
     }
+
+    /// As a decimal number, like `numify` in `version.pm`.
+    pub fn numify(&self) -> String {
+        let mut parts = self.0.iter();
+        let mut n = format!("{}.", parts.next().unwrap_or(&0));
+        for part in parts {
+            n.push_str(&format!("{part:03}"));
+        }
+        if n.ends_with('.') {
+            n.push_str("000");
+        }
+        n
+    }
 }
 
 /// Whether a release with this version is a developer release.
@@ -144,6 +157,22 @@ mod tests {
         assert_eq!(Version::new(None), v("0"));
         for (release, want) in [("1.0", false), ("1.0_1", true), ("1.0-TRIAL2", true)] {
             assert_eq!(is_developer(release), want);
+        }
+    }
+
+    #[test]
+    fn numbers() {
+        for (version, want) in [
+            ("1.24", "1.240"),
+            ("0.0001", "0.000100"),
+            ("v1.2.3", "1.002003"),
+            (".1.2", "0.001002"),
+            ("1.1_01", "1.101"),
+            ("5.044000", "5.044"),
+            ("2", "2.000"),
+            ("undef", "0.000"),
+        ] {
+            assert_eq!(Version::new(Some(version)).numify(), want, "{version}");
         }
     }
 

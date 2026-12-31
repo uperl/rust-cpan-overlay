@@ -271,6 +271,39 @@ object names if they differ. Keep the old files until the command is done and sa
 ones can be deleted. If you write a catalog with new locations yourself, it needs
 `"moved": true`.
 
+### MetaCPAN-compatible API
+
+A mirror only has the current version of each module. Clients that need another one ask the
+[MetaCPAN API](https://fastapi.metacpan.org/v1), which doesn't know this overlay. The overlay can answer
+such questions itself, in the same format. To turn that on, add a backend and `metacpan` to the
+manifest, which also needs `site.public_url`:
+
+```json
+"site": {"public_url": "https://cpan.example.com"},
+"backends": {
+  "metacpan": {"type": "http", "base_url": "https://fastapi.metacpan.org/v1"}
+},
+"metacpan": {"backend": "metacpan"}
+```
+
+Link the backend to the Fastly service first, and deploy a build that knows the setting: older ones reject the
+manifest, and then answer everything with 503. The overlay also needs a catalog with a
+[module index](#the-module-index). Without that it can't tell which names are private, so it answers
+503 instead of asking MetaCPAN.
+
+So far there are these two. `version` can be like `1.2`, `==1.2` or `>=1.2,<2`, and `dev=1` allows developer releases:
+
+```
+https://cpan.example.com/metacpan/v1/download_url/Foo::Bar?version=>=1.2
+https://cpan.example.com/metacpan/v1/download_url/distribution/Foo-Bar
+```
+
+Everything else is a 501. `upt` needs more than that, so don't set its `cpan.metacpan-base-url` to the overlay yet.
+
+The active release comes first, then the highest version, of the overlay's older releases and MetaCPAN's
+together. Public releases that the overlay replaces or suppresses are left out. MetaCPAN is never asked
+about names that only the overlay has. [docs/METACPAN-API.md](docs/METACPAN-API.md) has the details.
+
 ### Suppressing an upstream distribution
 
 An entry of kind `suppressed` leaves an upstream distribution out of the index
@@ -438,6 +471,9 @@ examples/viceroy/prepare.sh && examples/viceroy/verify.sh
 cargo build --release --target wasm32-wasip1 -p cpan-overlay-compute
 cargo build -p cpan-overlay-core --example catalog
 examples/viceroy/test-catalog.py
+
+# End to end: the MetaCPAN-compatible API (offline; needs Python 3 and Viceroy)
+examples/viceroy/test-metacpan.py
 
 # End to end: cpanm, Carton and upt, also with older releases (offline; needs those and
 # Module::Signature, see the script for how to have them in their own directory)

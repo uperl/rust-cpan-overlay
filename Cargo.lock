@@ -149,6 +149,7 @@ dependencies = [
  "cpan-distribution-meta",
  "flate2",
  "md-5",
+ "percent-encoding",
  "serde",
  "serde_json",
  "serde_norway",

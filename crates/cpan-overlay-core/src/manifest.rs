@@ -40,6 +40,9 @@ pub struct Manifest {
     #[serde(default = "default_namespace")]
     pub namespace: String,
     pub upstream: Upstream,
+    /// Turns on the MetaCPAN-compatible API at `/metacpan/v1/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metacpan: Option<MetaCpan>,
     #[serde(deserialize_with = "unique_names")]
     pub backends: Backends,
     #[serde(default)]
@@ -85,6 +88,14 @@ pub struct Upstream {
     /// How long a merged index stays fresh before the upstream is re-checked.
     #[serde(default = "default_refresh_seconds")]
     pub refresh_seconds: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetaCpan {
+    /// Name of an `http` backend with MetaCPAN's API, such as
+    /// `https://fastapi.metacpan.org/v1`.
+    pub backend: String,
 }
 
 fn default_refresh_seconds() -> u32 {
@@ -396,16 +407,17 @@ impl Manifest {
         check_backends(&self.backends, &mut p);
         origins(&self.backends, &mut p);
 
-        match self.backends.get(&self.upstream.backend) {
-            Some(Backend::Http { .. }) => {}
-            Some(_) => p.push(format!(
-                "upstream backend {:?} must be an http backend",
-                self.upstream.backend
-            )),
-            None => p.push(format!(
-                "upstream backend {:?} is not defined",
-                self.upstream.backend
-            )),
+        let metacpan = self.metacpan.iter().map(|m| ("metacpan", &m.backend));
+        for (what, name) in metacpan.chain([("upstream", &self.upstream.backend)]) {
+            match self.backends.get(name) {
+                Some(Backend::Http { .. }) => {}
+                Some(_) => p.push(format!("{what} backend {name:?} must be an http backend")),
+                None => p.push(format!("{what} backend {name:?} is not defined")),
+            }
+        }
+        // Its answers have complete URLs.
+        if self.metacpan.is_some() && self.site.public_url.is_none() {
+            p.push("metacpan needs site.public_url".into());
         }
 
         let ns_dir = self.namespace_dir();
@@ -956,6 +968,42 @@ mod tests {
         );
         let json = serde_json::to_string(&m).unwrap();
         assert_eq!(Manifest::from_json(&json).unwrap(), m);
+    }
+
+    #[test]
+    fn metacpan_backends() {
+        let with = |f: &dyn Fn(&mut serde_json::Value)| {
+            let mut v: serde_json::Value = serde_json::from_str(sample()).unwrap();
+            v["metacpan"] = serde_json::json!({"backend": "github"});
+            f(&mut v);
+            Manifest::from_json(&v.to_string()).map_err(|e| e.to_string())
+        };
+        let m = with(&|_| {}).unwrap();
+        let json = serde_json::to_string(&m).unwrap();
+        assert_eq!(Manifest::from_json(&json).unwrap(), m);
+        // Older builds don't know the field, so it is only there if it is used.
+        let m = Manifest::from_json(sample()).unwrap();
+        assert!(!serde_json::to_string(&m).unwrap().contains("metacpan\":"));
+
+        for (f, want) in [
+            (
+                &(|v: &mut serde_json::Value| v["metacpan"]["backend"] = "x".into())
+                    as &dyn Fn(&mut serde_json::Value),
+                "metacpan backend \"x\" is not defined",
+            ),
+            (
+                &|v| v["metacpan"]["backend"] = "local-kv".into(),
+                "metacpan backend \"local-kv\" must be an http backend",
+            ),
+            (
+                &|v| v["site"]["public_url"] = serde_json::Value::Null,
+                "metacpan needs site.public_url",
+            ),
+            (&|v| v["metacpan"]["url"] = "x".into(), "unknown field"),
+        ] {
+            let err = with(f).unwrap_err();
+            assert!(err.contains(want), "{err}");
+        }
     }
 
     #[test]

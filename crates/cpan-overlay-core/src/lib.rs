@@ -12,6 +12,7 @@ pub mod distname;
 pub mod home;
 pub mod index;
 pub mod manifest;
+pub mod metacpan;
 pub mod modules;
 pub mod mount;
 pub mod publish;
