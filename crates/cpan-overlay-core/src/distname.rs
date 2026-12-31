@@ -48,16 +48,18 @@ pub fn readings(path: &str) -> impl Iterator<Item = DistInfo<'_>> {
     literal.into_iter().chain(joined)
 }
 
-/// The distribution name in a file name, if there is no doubt about it: what is before
-/// the version has nothing that could be the start of one. This is stricter than having
-/// one of the [`readings`], as `Foo-0.6-1.0` could be Foo 0.6-1.0 too.
+/// The distribution name in a file name, if there is no doubt about it: a version can
+/// only start in one place. This is stricter than having one of the [`readings`], as
+/// `Foo-0.6-1.0` could be Foo 0.6-1.0 too, and `Foo-0.6-.7` could be Foo-0.6 .7.
 pub fn certain_name(path: &str) -> Option<&str> {
-    let name = split_last(path)?.name;
-    let like_version = |part: &str| {
+    let info = split_last(path)?;
+    let like_version = |part: &&str| {
         part.trim_start_matches(['v', 'V'])
             .starts_with(|c: char| c.is_ascii_digit() || c == '.')
     };
-    (!name.split('-').skip(1).any(like_version)).then_some(name)
+    // The version may go on after a '-', like `1.0-TRIAL`.
+    let starts = info.name.split('-').skip(1).chain(info.version.split('-'));
+    (starts.filter(like_version).count() == 1).then_some(info.name)
 }
 
 /// `path` without the extension of an archive, if it has one.
@@ -160,6 +162,11 @@ mod tests {
             ("Foo-V0.6-1.tar.gz", None),
             ("Foo-.6-1.tar.gz", None),
             ("Foo-0.6-TRIAL-1.tar.gz", None),
+            ("Foo-0.6-.7.tar.gz", None),
+            ("Foo-0.6-v.7.tar.gz", None),
+            ("Foo-0.6-TRIAL-.7.tar.gz", None),
+            ("Foo-1.0-TRIAL2.tar.gz", Some("Foo")),
+            ("Foo-1.0-vendor.tar.gz", Some("Foo")),
             ("Foo-89-1.0.tar.gz", None),
             ("Foo.tar.gz", None),
         ] {

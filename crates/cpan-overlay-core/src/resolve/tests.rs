@@ -792,7 +792,12 @@ fn a_private_name_can_become_public() {
 fn an_ambiguous_file_name_makes_no_name_public() {
     let foo = personal("Foo", "3.0", &[("Foo::Own", "3")]);
     let dotted = personal("Foo-0.6", "2", &[("Foo::Six", "2")]);
-    for (name, version) in [("Foo", "0.6-1"), ("Foo-0.6", "1"), ("Foo", "0.6-1.0")] {
+    for (name, version) in [
+        ("Foo", "0.6-1"),
+        ("Foo-0.6", "1"),
+        ("Foo", "0.6-1.0"),
+        ("Foo-0.6", ".7"),
+    ] {
         let mut w = World {
             ours: vec![foo.clone(), dotted.clone()],
             public: vec![public(
