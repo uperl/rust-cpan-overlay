@@ -464,6 +464,10 @@ MetaCPAN.
   the suppressed packages are now, separately for each manifest, catalog and module index: those that were
   read, even if others arrive at the same time. If it isn't
   cached, the index is built first, as it is for a mirror client.
+
+  Measured on Fastly on 2026-12-31, with 4 releases in the catalog: 2 to 2.5 ms for `download_url`, 3.4 ms for
+  `module` and `release`, and 11 ms for the list of all perls. The request that builds the index took about
+  1.65 s, far more than the 50 ms. Fastly allowed that, but doesn't promise to.
 - **Config Store:** 500 entries, and 100 on trial accounts. During a switch, two module
   indexes need at least 4 entries, or 34 with 700 releases.
 - **Load on MetaCPAN:** about as much as if the clients asked it directly. Answers aren't

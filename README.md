@@ -189,8 +189,8 @@ catalog init --manifest manifest.json --generation 2026-12-01.0 \
 #### Release metadata
 
 The catalog can have a metadata document for each release, with what it provides and
-needs. The overlay doesn't use them yet; they are for a
-[MetaCPAN-like API](https://github.com/uperl/rust-cpan-overlay/issues/18), and optional.
+needs. The overlay doesn't use them yet; they are for prerequisites in the
+[MetaCPAN-compatible API](#metacpan-compatible-api), and optional.
 Download the archives to a directory, take the current catalog, and then:
 
 ```sh
@@ -218,8 +218,8 @@ catalog publish --catalog new-catalog.json \
 #### The module index
 
 With each catalog, the tool also writes an index of what every release in it provides, for the
-same planned API. There is nothing to do for that, and archives don't depend on it. The
-overlay doesn't use it yet.
+[MetaCPAN-compatible API](#metacpan-compatible-api). There is nothing to do for that, and archives
+don't depend on it.
 
 If the manifest of an old release is gone, the tool may not know what that provides. Then it says
 which release it is, and publishes the catalog without an index. To add it, or to make one for a
@@ -289,7 +289,8 @@ manifest, which also needs `site.public_url`:
 Link the backend to the Fastly service first, and deploy a build that knows the setting: older ones reject the
 manifest, and then answer everything with 503. The overlay also needs a catalog with a
 [module index](#the-module-index). Without that it can't tell which names are private, so it answers
-503 instead of asking MetaCPAN.
+503 instead of asking MetaCPAN. To go back to an older build, first activate a manifest without `metacpan`,
+and wait 5 minutes.
 
 These are supported. `version` can be like `1.2`, `==1.2` or `>=1.2,<2`, and `dev=1` allows developer releases:
 

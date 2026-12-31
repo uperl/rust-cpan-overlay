@@ -99,7 +99,7 @@ class Client:
         self.dir = tempfile.TemporaryDirectory()
         self.path = pathlib.Path(self.dir.name)
         self.project = self.path / "project"
-        for d in ("home", "gnupg", "project"):
+        for d in ("home", "gnupg", "project", "tmp"):
             (self.path / d).mkdir(mode=0o700)
         # Given explicitly, as the default location depends on the system.
         self.upt_config = self.path / "upt.toml"
@@ -124,7 +124,7 @@ class Client:
                     for d in ("CONFIG", "CACHE", "STATE", "DATA")})
         proxy = {k: self.public.url for k in ("http_proxy", "https_proxy", "all_proxy")}
         env.update(proxy, no_proxy="127.0.0.1", HOME=str(self.path / "home"),
-                   GNUPGHOME=str(self.path / "gnupg"),
+                   GNUPGHOME=str(self.path / "gnupg"), TMPDIR=str(self.path / "tmp"),
                    PERL_CPANM_HOME=str(self.path / "cpanm"), **more)
         r = subprocess.run(command, cwd=self.project, env=env, stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=100)
