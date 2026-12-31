@@ -355,12 +355,46 @@ pub fn document(
         Name::Distribution(_) => json!(["metadata", "provides"]),
     };
     let reply = ask(&search(&query, json!({"excludes": left_out})));
-    let (hits, documents) = hits(&reply.map_err(Failure::MetaCpan)?, &query.name)?;
+    let (hits, mut documents) = hits(&reply.map_err(Failure::MetaCpan)?, &query.name)?;
     match question.choose(&hits) {
         Choice::NotFound => Err(Failure::NotFound),
         Choice::Local(release) => local(&release),
-        Choice::Public(i) => Ok(documents[i].to_string()),
+        Choice::Public(i) => {
+            let mut document = documents.swap_remove(i);
+            if let Name::Module(name) = &query.name {
+                put_module_first(&mut document, name, hits[i].version.as_deref())
+                    .map_err(|why| Failure::MetaCpan(format!("document of {name}: {why}")))?;
+            }
+            Ok(document.to_string())
+        }
     }
+}
+
+/// Make sure that this file has the module with the version that was found, and no higher
+/// one. A file can have a package more than once, and clients take the first.
+fn put_module_first(document: &mut Value, name: &str, version: Option<&str>) -> Result<(), String> {
+    let Some(modules) = document["module"].as_array_mut() else {
+        return Err("it has no modules".into());
+    };
+    // As the search does.
+    let numified = |m: &Value| m["version_numified"].as_f64().unwrap_or(0.0);
+    let mut found: Option<(usize, f64)> = None;
+    let mut highest = 0.0_f64;
+    for (i, m) in modules.iter().enumerate() {
+        if m["name"] != name || m["indexed"] != true || m["authorized"] != true {
+            continue;
+        }
+        highest = highest.max(numified(m));
+        if found.is_none() && module_version(m)?.as_deref() == version {
+            found = Some((i, numified(m)));
+        }
+    }
+    match found {
+        Some((i, v)) if v >= highest => modules[..=i].rotate_right(1),
+        Some(_) => return Err(format!("it has a higher version than {version:?}")),
+        None => return Err(format!("it doesn't have version {version:?}")),
+    }
+    Ok(())
 }
 
 /// The searches that `upt perl build` and the `perl-build` crate send, and nothing else:
@@ -400,16 +434,36 @@ impl PerlSearch {
         .ok_or(Failure::Unsupported)
     }
 
+    /// Whether this release is one that was asked for, by the condition of the query.
+    fn check(&self, release: &Value) -> Result<(), String> {
+        text(release, "author")?;
+        let answer = check(release, "name")?;
+        if answer.distribution != "perl" {
+            let other = answer.distribution;
+            return Err(format!("a hit for the distribution {other:?}"));
+        }
+        // Clients take anything else for a stable release.
+        match text(release, "maturity")?.as_str() {
+            "released" | "developer" => {}
+            other => return Err(format!("unknown maturity {other:?}")),
+        }
+        match self {
+            PerlSearch::Find(version)
+                if release["name"] != perl_name(version) && answer.version != *version =>
+            {
+                Err(format!("a hit for {}", release["name"]))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// As clients write it.
     fn query(&self) -> Value {
         let perl = json!({"term": {"distribution": "perl"}});
         let (query, size) = match self {
             PerlSearch::List => (perl, MAX_PERLS),
             PerlSearch::Find(version) => {
-                let name = match version.starts_with("perl-") {
-                    true => version.clone(),
-                    false => format!("perl-{version}"),
-                };
+                let name = perl_name(version);
                 let query = json!({"bool": {
                     "must": [perl],
                     "should": [{"term": {"name": name}}, {"term": {"version": version}}],
@@ -419,6 +473,14 @@ impl PerlSearch {
             }
         };
         json!({"query": query, "size": size, "sort": [{"date": "desc"}]})
+    }
+}
+
+/// Of the release with this version.
+fn perl_name(version: &str) -> String {
+    match version.starts_with("perl-") {
+        true => version.to_string(),
+        false => format!("perl-{version}"),
     }
 }
 
@@ -469,13 +531,8 @@ pub fn search_perl(
         if hits.len() >= MAX_PERLS {
             return Err(format!("{MAX_PERLS} releases or more"));
         }
-        hits.iter().try_for_each(|hit| {
-            text(&hit["_source"], "author")?;
-            match check(&hit["_source"], "name")?.distribution.as_str() {
-                "perl" => Ok(()),
-                other => Err(format!("a hit for the distribution {other:?}")),
-            }
-        })
+        hits.iter()
+            .try_for_each(|hit| search.check(&hit["_source"]))
     });
     match good {
         Ok(()) => Ok(reply.body),

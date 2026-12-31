@@ -271,7 +271,10 @@ class World(catalog.World):
 
     def index(self):
         """Upstream indexes what is latest on MetaCPAN."""
-        rows = {m: f"{m}  {v or 'undef'}  A/AU/AUTHOR/{r['distribution']}-{r['version']}.tar.gz\n"
+        def highest(v):
+            return (max(v, key=numify) if isinstance(v, list) else v) or "undef"
+
+        rows = {m: f"{m}  {highest(v)}  A/AU/AUTHOR/{r['distribution']}-{r['version']}.tar.gz\n"
                 for r in self.api.releases if r["status"] == "latest" for m, v in r["modules"].items()}
         text = f"File: 02packages.details.txt\nLine-Count: {len(rows)}\n\n" + "".join(
             rows[m] for m in sorted(rows, key=str.lower))
@@ -345,7 +348,9 @@ def whole(o, name, status=200):
         return None
     assert headers["cache-control"] == "private", headers
     if is_module:
-        assert name in [m["name"] for m in v["module"]], v
+        # Clients take the first.
+        found = [m for m in v["module"] if m["name"] == name]
+        assert found and numify(found[0].get("version")) == max(numify(m.get("version")) for m in found), v
     return v
 
 
@@ -484,10 +489,14 @@ def a_file_with_a_module_several_times(w):
     w.api.releases = [
         release("Many", "3.0", "cpan", {"Many::Times": ["0.1", "0.2", "0.3", None, "1.5", "0.4"]}),
         release("Many", "4.0", "latest", {"Many::Other": "4.0", "Many::Times": "9"}),
+        release("Several", "1.0", "latest", {"Several::Times": ["0.1", None, "0.3", "0.2"], "Several::None": None}),
     ]
     old = w.release("Ours", "1.0", {"Many::Times": "1.0"})
     with Overlay(w, w.settings([old])) as o:
         assert which(o, "Many::Times", "version=%3C2") == "Many-3.0"
+        assert agrees(o, "Several::Times", "Several::None") == ["Several-1.0"] * 2
+        assert whole(o, "Several::Times")["module"][0]["version"] == "0.3"
+        assert whole(o, "Several::None")["module"][0].get("version") is None
         # Only those that match.
         assert which(o, "Many::Times", "version=%3C1.5") == "LOCAL Ours-1.0"
         assert which(o, "Many::Times", "version=%3C1.0") == "Many-3.0"

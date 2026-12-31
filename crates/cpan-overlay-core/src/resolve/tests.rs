@@ -328,7 +328,11 @@ impl World {
             .map(|(h, release)| {
                 let mut source = document(&h.distribution, release, h.status);
                 source["author"] = "AUTHOR".into();
-                let module = json!({"_source": {"name": module, "version": h.version}});
+                let module = json!({
+                    "name": module, "version": h.version, "indexed": true, "authorized": true,
+                });
+                source["module"] = json!([module]);
+                let module = json!({"_source": module});
                 json!({"_source": source, "inner_hits": {"module": {"hits": {"hits": [module]}}}})
             })
             .collect();

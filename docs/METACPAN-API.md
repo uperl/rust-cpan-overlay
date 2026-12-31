@@ -239,10 +239,15 @@ documents that it needs. `module/{module}` therefore finds modules only, and no 
 The documents lack the fields that make them too long for the limit in section 8, and that `upt` doesn't use:
 `pod` of files, and `metadata` and `provides` of releases. For Paws, those two are most of 8 MB.
 
+A public file document must have the module, with the version that the search selected, or it is a 502. If
+the file has the package more than once, the selected one is put first in `module[]`: `upt` takes the first.
+
 The searches for `perl` are compared as a whole, and written anew for MetaCPAN: one lists all releases, and
 the other finds one by name or version. The answer has the fields that the client uses. If there is a `LOCAL`
 release of `perl`, active or in the history, or `perl` is suppressed, they are a 501: the client expects
 everything there is, and the overlay would have to merge that. `release/perl` still follows the rules.
+Each release found must have the name or version that was asked for, and `released` or `developer` as its
+`maturity`. Otherwise it is a 502, because the client would build another perl, or take it for a stable one.
 
 ### 5.4 Asking MetaCPAN
 

@@ -695,6 +695,14 @@ impl World {
     }
 }
 
+/// In the document of a file.
+fn package(name: &str, version: Value, numified: f64) -> Value {
+    json!({
+        "name": name, "version": version, "version_numified": numified,
+        "indexed": true, "authorized": true,
+    })
+}
+
 /// A release document.
 fn release_hit(distribution: &str, version: &str) -> Value {
     let mut source = answer(distribution, version, "latest");
@@ -707,7 +715,8 @@ fn release_hit(distribution: &str, version: &str) -> Value {
 #[test]
 fn public_documents() {
     let w = World::new();
-    let hit = hit("Old-Public", "2.0", "latest", json!("2.0"));
+    let mut hit = hit("Old-Public", "2.0", "latest", json!("2.0"));
+    hit["_source"]["module"] = json!([package("Old::Public", json!("2.0"), 2.0)]);
     let (got, asked) = w.document("Old::Public", Some(found(vec![hit.clone()])));
     assert_eq!(got.unwrap(), hit["_source"]);
     assert_eq!(asked.len(), 1);
@@ -748,6 +757,80 @@ fn public_documents() {
         bad["_source"][field] = Value::Null;
         let (got, _) = w.document("Old-Public", Some(found(vec![bad])));
         assert_eq!(got, Err(502), "{field}");
+    }
+}
+
+#[test]
+fn public_documents_have_the_module() {
+    let w = World::new();
+    let ask = |selected: Value, modules: Value| {
+        let mut hit = hit("Old-Public", "2.0", "latest", selected);
+        hit["_source"]["module"] = modules;
+        let got = w.document("Old::Public", Some(found(vec![hit]))).0;
+        got.map(|v| v["module"].clone())
+    };
+    let old = |version, numified| package("Old::Public", version, numified);
+    let other = || package("Old::Other", json!("9"), 9.0);
+    let one = || old(json!("1.0"), 1.0);
+    let two = || old(json!("2.0"), 2.0);
+    let none = || old(Value::Null, 0.0);
+    let mut absent = none();
+    absent.as_object_mut().unwrap().remove("version");
+    let not = |field: &str| {
+        let mut v = old(json!("3.0"), 3.0);
+        v[field] = false.into();
+        v
+    };
+    for (selected, modules, want) in [
+        (
+            json!("2.0"),
+            json!([other(), two()]),
+            json!([two(), other()]),
+        ),
+        // Clients take the first, and that must be the one that was selected.
+        (
+            json!("2.0"),
+            json!([one(), other(), two(), none()]),
+            json!([two(), one(), other(), none()]),
+        ),
+        (
+            json!("2.0"),
+            json!([not("indexed"), not("authorized"), two()]),
+            json!([two(), not("indexed"), not("authorized")]),
+        ),
+        // Really without a version.
+        (
+            Value::Null,
+            json!([other(), none()]),
+            json!([none(), other()]),
+        ),
+        (Value::Null, json!([absent]), json!([absent])),
+    ] {
+        assert_eq!(ask(selected, modules.clone()), Ok(want), "{modules}");
+    }
+    let mut no_name = two();
+    no_name["name"] = Value::Null;
+    for (selected, modules) in [
+        (json!("2.0"), Value::Null),
+        (json!("2.0"), json!([])),
+        (json!("2.0"), json!({})),
+        (json!("2.0"), json!([other()])),
+        (json!("2.0"), json!([one()])),
+        (json!("2.0"), json!([none()])),
+        (json!("2.0"), json!([no_name])),
+        (json!("3.0"), json!([not("indexed")])),
+        (json!("3.0"), json!([not("authorized")])),
+        (json!("2.0"), json!([old(json!(["2.0"]), 2.0)])),
+        (Value::Null, json!([two()])),
+        // Not the highest one.
+        (json!("1.0"), json!([one(), two()])),
+        (Value::Null, json!([none(), two()])),
+    ] {
+        assert_eq!(
+            ask(selected.clone(), modules.clone()),
+            Err(502),
+            "{selected} {modules}"
+        );
     }
 }
 
@@ -860,16 +943,56 @@ fn searches_for_perl() {
     );
     assert_eq!(PerlSearch::parse(&b"{"[..]).unwrap_err().status(), 400);
 
-    let perl = || release_hit("perl", "5.042000");
+    let perl = || {
+        let mut hit = release_hit("perl", "5.042000");
+        hit["_source"]["maturity"] = "released".into();
+        hit
+    };
+    let named = |name: &str| {
+        let mut hit = perl();
+        hit["_source"]["name"] = name.into();
+        hit
+    };
+    // By the name or the version, and nothing else.
+    for (version, names, want) in [
+        ("5.42.0", vec!["perl-5.42.0"], Ok(())),
+        ("perl-5.42.0", vec!["perl-5.42.0"], Ok(())),
+        ("5.042000", vec!["perl-5.42.0-RC1", "perl-5.42.0"], Ok(())),
+        ("5.42.0", vec![], Ok(())),
+        ("5.42.1", vec!["perl-5.42.0"], Err(502)),
+        ("5.42.0", vec!["perl-5.42.0", "perl-5.42.1"], Err(502)),
+        ("5.42", vec!["perl-5.42.0"], Err(502)),
+        ("perl-5.042000", vec!["perl-5.42.0"], Err(502)),
+    ] {
+        let hits = names.iter().map(|n| named(n)).collect();
+        let got = w.search_perl(&PerlSearch::Find(version.into()), Some(found(hits)));
+        assert_eq!(got.map(drop), want, "{version} {names:?}");
+    }
+    for (maturity, want) in [
+        (json!("developer"), Ok(())),
+        (Value::Null, Err(502)),
+        (json!(""), Err(502)),
+        (json!("stable"), Err(502)),
+        (json!(1), Err(502)),
+    ] {
+        let mut hit = named("perl-5.42.0");
+        hit["_source"]["maturity"] = maturity.clone();
+        for search in [PerlSearch::List, PerlSearch::Find("5.42.0".into())] {
+            let got = w.search_perl(&search, Some(found(vec![hit.clone()])));
+            assert_eq!(got.map(drop), want, "{search:?} {maturity}");
+        }
+    }
     let some = found(vec![perl()]);
     let got = w.search_perl(&PerlSearch::List, Some(some.clone()));
     assert_eq!(got.unwrap()["hits"]["hits"], json!([perl()]));
+    let mut other = perl();
+    other["_source"]["distribution"] = "Other".into();
     let mut no_url = perl();
     no_url["_source"]["download_url"] = Value::Null;
     let mut no_author = perl();
     no_author["_source"]["author"] = Value::Null;
     for hits in [
-        vec![perl(), release_hit("Other", "1")],
+        vec![perl(), other],
         vec![no_url],
         vec![no_author],
         vec![perl(); MAX_PERLS],
