@@ -1,6 +1,7 @@
 //! Classify an incoming request path.
 
 use crate::manifest::{Manifest, valid_file_name};
+use crate::metacpan::Call;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Route<'a> {
@@ -21,6 +22,8 @@ pub enum Route<'a> {
     /// `<archive>.sha256`: the checksum, in `sha256sum -c` format, of the
     /// archive with this path.
     Sha256(String),
+    /// The MetaCPAN-compatible API, if the manifest turns it on.
+    MetaCpan(Call),
     /// Delegate to the upstream mirror (path as requested, with its leading `/`;
     /// see [`origin_url`]).
     Upstream(&'a str),
@@ -33,6 +36,16 @@ pub enum Route<'a> {
 /// Route a request. `path` is the URL path without query string, and without the
 /// prefix; see [`Prefix::route`](crate::Prefix::route).
 pub fn route<'a>(manifest: &'a Manifest, method: &str, path: &'a str) -> Route<'a> {
+    if manifest.metacpan.is_some()
+        && let Some(rest) = path.strip_prefix("/metacpan")
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return Route::MetaCpan(if is_safe_path(path) {
+            Call::new(method, rest)
+        } else {
+            Call::BadPath
+        });
+    }
     if !is_safe_path(path) {
         return Route::BadRequest;
     }
@@ -176,6 +189,56 @@ mod tests {
         assert_eq!(
             route(&m, "GET", "/authors/id/A/AU/AUTHOR/CHECKSUMS"),
             Route::Upstream("/authors/id/A/AU/AUTHOR/CHECKSUMS")
+        );
+    }
+
+    #[test]
+    fn metacpan() {
+        use crate::resolve::Name;
+        let mut m = m();
+        let path = "/metacpan/v1/download_url/Foo::Bar";
+        assert_eq!(route(&m, "GET", path), Route::Upstream(path));
+        assert_eq!(route(&m, "POST", path), Route::MethodNotAllowed);
+
+        m.metacpan = Some(crate::manifest::MetaCpan {
+            backend: "github".into(),
+        });
+        let module = |name: &str| Call::DownloadUrl(Name::Module(name.into()));
+        let distribution = |name: &str| Call::DownloadUrl(Name::Distribution(name.into()));
+        for (path, want) in [
+            ("/v1/download_url/Foo::Bar", module("Foo::Bar")),
+            ("/v1/download_url/Foo%3A%3aBar", module("Foo::Bar")),
+            ("/v1/download_url/perl", distribution("perl")),
+            (
+                "/v1/download_url/distribution/Foo-Bar",
+                distribution("Foo-Bar"),
+            ),
+            (
+                "/v1/download_url/distribution/Foo%2BBar",
+                distribution("Foo+Bar"),
+            ),
+            ("/v1/download_url/Foo-Bar", Call::NoSuchName),
+            ("/v1/download_url/Foo%20Bar", Call::NoSuchName),
+            ("/v1/download_url/%ff", Call::NoSuchName),
+            ("/v1/download_url/distribution/Foo::Bar", Call::NoSuchName),
+            ("/v1/download_url", Call::Unsupported),
+            ("/v1/download_url/a/b", Call::Unsupported),
+            ("/v1/download_url/distribution/a/b", Call::Unsupported),
+            ("/v1/module/Foo::Bar", Call::Unsupported),
+            ("/v1/", Call::Unsupported),
+            ("/v2/download_url/Foo", Call::Unsupported),
+            ("/", Call::Unsupported),
+            ("", Call::Unsupported),
+            ("/v1/../x", Call::BadPath),
+            ("/v1//download_url/Foo", Call::BadPath),
+        ] {
+            let path = format!("/metacpan{path}");
+            assert_eq!(route(&m, "GET", &path), Route::MetaCpan(want), "{path}");
+        }
+        assert_eq!(route(&m, "POST", path), Route::MetaCpan(Call::Unsupported));
+        assert_eq!(
+            route(&m, "GET", "/metacpan-other"),
+            Route::Upstream("/metacpan-other")
         );
     }
 

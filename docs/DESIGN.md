@@ -102,6 +102,7 @@ The service is an overlay on the conventional CPAN mirror namespace, not a packa
 | Other conventional mirror paths | Delegate upstream, except reserved local API/UI paths |
 | `/` and documented UI routes | Human-readable website |
 | `/api/v1/...` | Read-only inspection API |
+| `/metacpan/v1/...` | MetaCPAN-compatible API, if the manifest turns it on; see [METACPAN-API.md](METACPAN-API.md) |
 
 GET and HEAD are supported on mirror resources. Preserve meaningful status codes, content lengths/types, conditional requests and range requests where supported; document exceptions. Do not turn missing resources into HTML success responses. Reject unsafe paths and unsupported methods. A `+` in a path means the same as `%2B`: accept both for overlay artifacts, and always send `%2B` to origins, since some (S3, and so `cpan.metacpan.org`) take a literal `+` for a space. Paths are not decoded otherwise, and query strings are passed on as they are. Unknown paths within a reserved local author namespace should return 404 rather than falling through unexpectedly.
 

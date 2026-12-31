@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use serde_json::{Value, json};
+
 use crate::release;
 use crate::version::Version;
 
@@ -88,24 +90,47 @@ impl Requirement {
         self.exact().is_some_and(|c| !self.allows(&c.version))
     }
 
-    fn exact(&self) -> Option<&Clause> {
-        self.clauses.iter().find(|c| c.op == Op::Exactly)
-    }
-}
-
-/// For MetaCPAN, which only understands `==` alone, and of several clauses with the
-/// same operator only considers the last.
-impl fmt::Display for Requirement {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    /// Clauses with the same meaning, for MetaCPAN: that only understands `==` alone, and
+    /// of several with the same operator only considers the last.
+    fn reduced(&self) -> Vec<&Clause> {
         if let Some(exact) = self.exact() {
-            return write!(f, "=={}", exact.text);
+            return vec![exact];
         }
         let of = |ops: [Op; 2]| self.clauses.iter().filter(move |c| ops.contains(&c.op));
         // Of those with the same version, the one that excludes it is stricter.
         let lower = of([Op::AtLeast, Op::More]).max_by_key(|c| (&c.version, c.op == Op::More));
         let upper = of([Op::AtMost, Op::Less]).min_by_key(|c| (&c.version, c.op == Op::AtMost));
         let not = self.clauses.iter().filter(|c| c.op == Op::Not);
-        for (i, c) in lower.into_iter().chain(upper).chain(not).enumerate() {
+        lower.into_iter().chain(upper).chain(not).collect()
+    }
+
+    /// The same for a search: what `field` must be, and what it must not be.
+    pub(crate) fn filters(&self, field: &str) -> (Vec<Value>, Vec<Value>) {
+        let (mut must, mut must_not) = (Vec::new(), Vec::new());
+        for c in self.reduced() {
+            let version = c.version.numify();
+            let range = |op: &str| json!({"range": {field: {op: version}}});
+            match c.op {
+                Op::Less => must.push(range("lt")),
+                Op::AtMost => must.push(range("lte")),
+                Op::AtLeast => must.push(range("gte")),
+                Op::More => must.push(range("gt")),
+                Op::Exactly => must.push(json!({"term": {field: version}})),
+                Op::Not => must_not.push(json!({"term": {field: version}})),
+            }
+        }
+        (must, must_not)
+    }
+
+    fn exact(&self) -> Option<&Clause> {
+        self.clauses.iter().find(|c| c.op == Op::Exactly)
+    }
+}
+
+/// For MetaCPAN, which has the same syntax.
+impl fmt::Display for Requirement {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        for (i, c) in self.reduced().into_iter().enumerate() {
             let op = match c.op {
                 Op::Less => "<",
                 Op::AtMost => "<=",
@@ -218,5 +243,18 @@ mod tests {
         ] {
             assert_eq!(parse(text).to_string(), want);
         }
+        let (must, must_not) = parse(">=1.2,>1,<v2.0.1,!=1.5").filters("v");
+        assert_eq!(
+            json!([must, must_not]),
+            json!([
+                [{"range": {"v": {"gte": "1.200"}}}, {"range": {"v": {"lt": "2.000001"}}}],
+                [{"term": {"v": "1.500"}}],
+            ])
+        );
+        let (must, must_not) = parse("==.1.2,<3").filters("v");
+        assert_eq!(
+            json!([must, must_not]),
+            json!([[{"term": {"v": "0.001002"}}], []])
+        );
     }
 }

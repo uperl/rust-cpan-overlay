@@ -1,7 +1,7 @@
 # MetaCPAN-compatible API — Design Proposal
 
 **Issues:** [#18](https://github.com/uperl/rust-cpan-overlay/issues/18), and the module index of [#24](https://github.com/uperl/rust-cpan-overlay/issues/24)  
-**Status:** Accepted; the module index of section 7 is implemented, and the rules of section 5, but nothing uses them yet  
+**Status:** Accepted; implemented are the module index of section 7, the rules of section 5, and `download_url`  
 **Date:** 2026-12-30
 
 ## 1. Problem
@@ -213,7 +213,11 @@ A module without a version (`undef`) counts as 0. Versions are compared as Perl 
 and ranges are parsed by the rules that metadata documents already use, after
 undoing the `===` problem. An invalid one is a 400. An empty one and `0` are no version, as on
 MetaCPAN. Several clauses are combined before MetaCPAN gets them: it doesn't understand `==` together
-with others, and only considers the last of several with the same operator.
+with others, and only considers the last of several with the same operator. A parameter that is there
+twice is a 400 too, and unknown ones are ignored.
+
+What can't be the name of a module, such as `Foo-Bar`, is a 404, and MetaCPAN isn't asked. `upt` then asks for a
+distribution. As on MetaCPAN, `download_url/perl` is about the distribution.
 
 ### 5.3 The others
 
@@ -253,7 +257,10 @@ releases, `indexed` and `authorized`, and the same order. If there are more dist
 in one answer, that is an error, because the right one could be missing. For a distribution, the
 same search goes to `release/_search`, and can only have one hit.
 
-So one request needs at most two queries to MetaCPAN. The overlay writes them itself, from
+The documents of modules have no checksums. MetaCPAN looks them up by the name of the release, and so
+does the overlay, by author and name, if a search has chosen another release than MetaCPAN's own answer.
+
+So one request needs at most three queries to MetaCPAN. The overlay writes them itself, from
 the parts of the request that it understands. It passes on no client headers, such as
 `Authorization`.
 
@@ -428,7 +435,7 @@ MetaCPAN.
 
 - **Backend requests:** Fastly allows [32 for each request, and 10 on trial
   accounts](https://docs.fastly.com/products/compute-resource-limits). An answer needs at most
-  one for the upstream index, unless it is cached, one for a metadata document, and two for
+  one for the upstream index, unless it is cached, one for a metadata document, and three for
   MetaCPAN, plus any redirects.
 - **CPU:** 50 ms for each request. The merged index is far too large to read every time. What
   the API needs from it is small: the active `LOCAL` packages, the gone ones, the covered
@@ -502,7 +509,7 @@ limits them:
 
 1. **Module index** in core and the publishing tool. Closes #24. No new build has to be
    deployed.
-2. **Resolution:** `download_url`, `release/{distribution}`, `module/{module}`, and the `perl`
+2. **Resolution:** first `download_url`, then `release/{distribution}`, `module/{module}`, and the `perl`
    queries. After this, `upt cpan` and `upt perl build` work with the overlay as their API.
    Needs no metadata documents.
 3. **One release:** `release/{author}/{release}` with prerequisites. Useful once documents

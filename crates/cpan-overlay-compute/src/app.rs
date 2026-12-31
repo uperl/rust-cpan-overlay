@@ -7,8 +7,10 @@ use std::time::Duration;
 use cpan_overlay_core::catalog::Catalog;
 use cpan_overlay_core::index::SuppressedPackages;
 use cpan_overlay_core::manifest::{ACTIVE_KEY, Backend, Backends, Delivery, Manifest};
+use cpan_overlay_core::metacpan::{self, Call, Failure};
 use cpan_overlay_core::mount::PREFIX_KEY;
 use cpan_overlay_core::redirect::{self, FollowError, Followed, Hop, Reply, Target, Url};
+use cpan_overlay_core::resolve::{self, Names, Overlay};
 use cpan_overlay_core::{
     Lookup, Prefix, Route, Source, Stored, checksums, home, index, load_catalog, lookup,
     origin_url, sha256_hex,
@@ -97,6 +99,7 @@ pub fn handle(req: Request) -> Response {
         Route::Sha256(path) => serve_published(&config.manifest, &path, |d| {
             text(StatusCode::OK, &d.sha256_line())
         }),
+        Route::MetaCpan(call) => serve_metacpan(&config, call, &req),
         Route::Upstream(p) => serve_upstream(&config.manifest, p, &req),
         Route::NotFound => text(StatusCode::NOT_FOUND, "not found\n"),
         Route::MethodNotAllowed => text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n")
@@ -168,22 +171,56 @@ fn suppressed_key(index_key: &str) -> String {
     format!("{index_key}:suppressed")
 }
 
+/// Where the [`Names`] are, for the catalog and module index in `stored`.
+fn names_key(index_key: &str, stored: &metacpan::Stored) -> String {
+    format!("{index_key}:names:{}", stored.id)
+}
+
+fn last_known_good(key: &str) -> String {
+    format!("{key}:last-known-good")
+}
+
+fn refresh(config: &Config) -> Duration {
+    Duration::from_secs(config.manifest.upstream.refresh_seconds.into())
+}
+
 /// A new index, and what goes with it.
 struct Built {
     /// `<etag>\n<gzip bytes>`, as it is cached.
     blob: Vec<u8>,
     suppressed: SuppressedPackages,
+    /// Their key, and the JSON. Only for the MetaCPAN-compatible API.
+    names: Option<(String, Vec<u8>)>,
+}
+
+/// Keep what goes with a new index, and all of it for when upstream has an outage.
+fn store_built(index_key: &str, built: Built, ttl: Duration) {
+    // Kept as long as the index that it is about can be served.
+    if !built.suppressed.is_empty() {
+        match serde_json::to_vec(&built.suppressed) {
+            Ok(json) => store(&suppressed_key(index_key), &json, LAST_KNOWN_GOOD_TTL),
+            Err(e) => eprintln!("cannot encode suppressed packages: {e}"),
+        }
+    }
+    if let Some((key, json)) = built.names {
+        store(&key, &json, ttl);
+        store(&last_known_good(&key), &json, LAST_KNOWN_GOOD_TTL);
+    }
+    store(
+        &last_known_good(index_key),
+        &built.blob,
+        LAST_KNOWN_GOOD_TTL,
+    );
 }
 
 fn serve_index(config: &Config, req: &Request, compressed: bool) -> Response {
     let key = index_key(config);
-    let suppressed_key = suppressed_key(&key);
-    let lkg_key = format!("{key}:last-known-good");
-    let ttl = Duration::from_secs(config.manifest.upstream.refresh_seconds.into());
+    let ttl = refresh(config);
 
     let mut rebuilt = None;
-    let cached = cache::get_or_set_with(key, || {
-        let built = build_index(&config.manifest)?;
+    let cached = cache::get_or_set_with(key.clone(), || {
+        let stored = config.manifest.metacpan.as_ref().map(|_| read_stored());
+        let built = build_index(config, stored.as_ref())?;
         let blob = built.blob.clone();
         rebuilt = Some(built);
         Ok(cache::CacheEntry {
@@ -196,7 +233,7 @@ fn serve_index(config: &Config, req: &Request, compressed: bool) -> Response {
         Ok(None) => unreachable!("closure returns a value"),
         Err(e) => {
             eprintln!("merged index unavailable: {e}");
-            match cache::get(lkg_key.clone()) {
+            match cache::get(last_known_good(&key)) {
                 Ok(Some(body)) => {
                     eprintln!("serving last-known-good index");
                     body.into_bytes()
@@ -212,14 +249,7 @@ fn serve_index(config: &Config, req: &Request, compressed: bool) -> Response {
         }
     };
     if let Some(fresh) = rebuilt {
-        // Kept as long as the index that it is about can be served.
-        if !fresh.suppressed.is_empty() {
-            match serde_json::to_vec(&fresh.suppressed) {
-                Ok(json) => store(&suppressed_key, json),
-                Err(e) => eprintln!("cannot encode suppressed packages: {e}"),
-            }
-        }
-        store(&lkg_key, fresh.blob);
+        store_built(&key, fresh, ttl);
     }
 
     let Some(nl) = blob.iter().position(|&b| b == b'\n') else {
@@ -263,13 +293,21 @@ fn serve_index(config: &Config, req: &Request, compressed: bool) -> Response {
         .with_body(body)
 }
 
-fn build_index(manifest: &Manifest) -> Result<Built, fastly::Error> {
+/// With `stored`, this also makes the [`Names`] that belong to it.
+fn build_index(config: &Config, stored: Option<&metacpan::Stored>) -> Result<Built, fastly::Error> {
+    let manifest = &config.manifest;
     let name = &manifest.upstream.backend;
     let (_, base_url) = http_backend(manifest, name)
         .ok_or_else(|| fastly::Error::msg("upstream backend is not http"))?;
     let url = format!("{base_url}/modules/02packages.details.txt.gz");
-    let resp = fetch(&manifest.backends, name, &Method::GET, &url, None)
-        .map_err(|e| fastly::Error::msg(format!("upstream index: {e}")))?;
+    let resp = fetch(
+        &manifest.backends,
+        name,
+        &Method::GET,
+        &url,
+        Sent::default(),
+    )
+    .map_err(|e| fastly::Error::msg(format!("upstream index: {e}")))?;
     if resp.status != 200 {
         return Err(fastly::Error::msg(format!(
             "upstream index {} returned {}",
@@ -284,6 +322,11 @@ fn build_index(manifest: &Manifest) -> Result<Built, fastly::Error> {
     };
     let upstream = index::Index::parse(&text)?;
     let merged = index::merge(&upstream, manifest)?;
+    let names = stored.map(|stored| {
+        let names = Names::new(&overlay(manifest, stored), &upstream, &merged);
+        serde_json::to_vec(&names).map(|json| (names_key(&index_key(config), stored), json))
+    });
+    let names = names.transpose()?;
     drop(upstream);
     for w in &merged.warnings {
         eprintln!("warning: {w}");
@@ -295,19 +338,138 @@ fn build_index(manifest: &Manifest) -> Result<Built, fastly::Error> {
     Ok(Built {
         blob,
         suppressed: merged.suppressed_packages,
+        names,
     })
 }
 
-fn store(key: &str, blob: Vec<u8>) {
+fn store(key: &str, blob: &[u8], ttl: Duration) {
     let result: Result<(), fastly::Error> = (|| {
-        let mut body = cache_core::insert(key.to_string().into(), LAST_KNOWN_GOOD_TTL).execute()?;
-        body.write_all(&blob)?;
+        let mut body = cache_core::insert(key.to_string().into(), ttl).execute()?;
+        body.write_all(blob)?;
         body.finish()?;
         Ok(())
     })();
     if let Err(e) = result {
         eprintln!("cannot store {key}: {e}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// MetaCPAN-compatible API
+// ---------------------------------------------------------------------------
+
+/// The catalog and its module index. Whatever is missing is in `problems`.
+fn read_stored() -> metacpan::Stored {
+    let store = ConfigStore::try_open(CONFIG_STORE);
+    metacpan::Stored::load(|key| match &store {
+        Ok(store) => store.try_get(key).map_err(|e| format!("{e:?}")),
+        Err(e) => Err(format!("open {CONFIG_STORE}: {e:?}")),
+    })
+}
+
+fn overlay<'a>(manifest: &'a Manifest, stored: &'a metacpan::Stored) -> Overlay<'a> {
+    Overlay::new(manifest, stored.catalog.as_ref(), stored.modules.as_ref())
+}
+
+fn serve_metacpan(config: &Config, call: Call, req: &Request) -> Response {
+    let answer = match call {
+        Call::DownloadUrl(name) => metacpan::query(name, req.get_query_str().unwrap_or_default())
+            .and_then(|query| download_url(config, &query)),
+        Call::NoSuchName => Err(Failure::NotFound),
+        Call::Unsupported => Err(Failure::Unsupported),
+        Call::BadPath => Err(Failure::BadRequest("Invalid path".into())),
+    };
+    let failure = match answer {
+        // As MetaCPAN says it.
+        Ok(body) => return json(200, &body).with_header(header::CACHE_CONTROL, "private"),
+        Err(failure) => failure,
+    };
+    if failure.status() >= 502 {
+        eprintln!("no answer for {}: {failure}", req.get_path());
+    }
+    let resp = no_store(json(failure.status(), &failure.json()));
+    match failure {
+        Failure::Unavailable(_) => resp.with_header(header::RETRY_AFTER, "60"),
+        _ => resp,
+    }
+}
+
+fn download_url(config: &Config, query: &resolve::Query) -> Result<String, Failure> {
+    let unavailable = |why: &str| Err(Failure::Unavailable(why.to_string()));
+    let manifest = &config.manifest;
+    let (Some(api), Some(public_url)) = (&manifest.metacpan, &manifest.site.public_url) else {
+        return unavailable("the manifest is incomplete");
+    };
+    let Some((backend, base_url)) = http_backend(manifest, &api.backend) else {
+        return unavailable("the metacpan backend is not http");
+    };
+    let stored = read_stored();
+    let names = names(config, &stored)?;
+    let ask = |ask: &metacpan::Ask| {
+        let sent = Sent {
+            client: None,
+            json: Some(ask.body.as_deref()),
+        };
+        let method = if ask.body.is_some() {
+            Method::POST
+        } else {
+            Method::GET
+        };
+        let url = format!("{base_url}/{}", ask.path);
+        let got = fetch(&manifest.backends, backend, &method, &url, sent);
+        let got = got.map_err(|e| e.to_string())?;
+        let body = String::from_utf8(got.response.into_body_bytes());
+        Ok(metacpan::Reply {
+            status: got.status,
+            body: body.map_err(|e| format!("{url}: {e}"))?,
+        })
+    };
+    let overlay = overlay(manifest, &stored);
+    metacpan::download_url(&overlay, &names, query, public_url, ask).map_err(|e| match e {
+        Failure::Unavailable(why) => {
+            Failure::Unavailable([&[why], &stored.problems[..]].concat().join("; "))
+        }
+        other => other,
+    })
+}
+
+/// The names that go with the index, which is built if they aren't cached.
+fn names(config: &Config, stored: &metacpan::Stored) -> Result<Names, Failure> {
+    let index_key = index_key(config);
+    let key = names_key(&index_key, stored);
+    let ttl = refresh(config);
+    let mut rebuilt = None;
+    let cached = cache::get_or_set_with(key.clone(), || {
+        let built = build_index(config, Some(stored))?;
+        let (_, json) = built.names.clone().unwrap_or_default();
+        rebuilt = Some(built);
+        Ok(cache::CacheEntry {
+            value: json.into(),
+            ttl,
+        })
+    });
+    if let Some(built) = rebuilt {
+        // A mirror client can use it too.
+        store(&index_key, &built.blob, ttl);
+        store_built(&index_key, built, ttl);
+    }
+    let body = match cached {
+        Ok(body) => body,
+        Err(e) => {
+            eprintln!("merged index unavailable: {e}");
+            cache::get(last_known_good(&key)).ok().flatten()
+        }
+    };
+    let Some(body) = body else {
+        return Err(Failure::Unavailable("there is no merged index".into()));
+    };
+    serde_json::from_slice(&body.into_bytes())
+        .map_err(|e| Failure::Unavailable(format!("cached names: {e}")))
+}
+
+fn json(status: u16, body: &str) -> Response {
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    text(status, body).with_header(header::CONTENT_TYPE, "application/json; charset=utf-8")
 }
 
 // ---------------------------------------------------------------------------
@@ -425,7 +587,11 @@ fn serve_upstream(manifest: &Manifest, path: &str, req: &Request) -> Response {
 /// (`custom`), any failure is a 502: an indexed custom artifact that cannot
 /// be fetched is a fault, not a "not found".
 fn proxy(backends: &Backends, backend: &str, url: &str, req: &Request, custom: bool) -> Response {
-    let fetched = match fetch(backends, backend, req.get_method(), url, Some(req)) {
+    let sent = Sent {
+        client: Some(req),
+        json: None,
+    };
+    let fetched = match fetch(backends, backend, req.get_method(), url, sent) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("backend {backend}: {e}");
@@ -467,6 +633,15 @@ fn proxy(backends: &Backends, backend: &str, url: &str, req: &Request, custom: b
     client
 }
 
+/// What a request to a backend has, besides its URL.
+#[derive(Default, Clone, Copy)]
+struct Sent<'a> {
+    /// For [`FORWARD_REQUEST_HEADERS`].
+    client: Option<&'a Request>,
+    /// For an API: that the answer should be JSON, and maybe a body.
+    json: Option<Option<&'a str>>,
+}
+
 /// Request `url` from the HTTP backend `name`, following redirects only as
 /// that backend's `redirects` policy allows. Every hop gets the same method
 /// and the same client-safe headers (range and conditionals included, never
@@ -477,7 +652,7 @@ fn fetch(
     name: &str,
     method: &Method,
     url: &str,
-    client: Option<&Request>,
+    sent: Sent,
 ) -> Result<Followed<Response>, FollowError<fastly::Error>> {
     let (base_url, policy) = match backends.get(name) {
         Some(Backend::Http {
@@ -495,11 +670,23 @@ fn fetch(
     };
     redirect::follow(&base, policy, start, |hop: &Hop| {
         let mut out = Request::new(method.clone(), hop.url.as_str());
-        if let Some(client) = client {
+        if let Some(client) = sent.client {
             for h in FORWARD_REQUEST_HEADERS {
                 if let Some(v) = client.get_header(*h) {
                     out.set_header(*h, v.clone());
                 }
+            }
+        }
+        if let Some(body) = sent.json {
+            // What asks, but not whose overlay this is.
+            let agent = concat!("cpan-overlay/", env!("CARGO_PKG_VERSION"));
+            out.set_header(header::USER_AGENT, agent);
+            out.set_header(header::ACCEPT, "application/json");
+            // Fastly would keep some answers, such as a 404 for a new release.
+            out.set_pass(true);
+            if let Some(body) = body {
+                out.set_header(header::CONTENT_TYPE, "application/json");
+                out.set_body(body);
             }
         }
         // Origin-specific credentials, when backends gain them, may only be

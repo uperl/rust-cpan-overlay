@@ -279,6 +279,7 @@ impl World {
                 version: release.into(),
                 status: h.status,
             });
+        let answer_first = answer.clone();
         let by_answer = match question.after(answer.as_ref()) {
             None => by_search.clone(),
             Some(Choice::NotFound) => "404".into(),
@@ -290,7 +291,95 @@ impl World {
         };
         // `download_url` and `module` must agree.
         assert_eq!(by_answer, by_search, "{query:?}");
+        let served = self.serve(overlay, names, query, answer_first, &hits, &releases);
+        assert_eq!(served, by_search, "{query:?}");
         Ok(by_search)
+    }
+
+    /// The same through the API, with MetaCPAN's answers as JSON.
+    fn serve(
+        &self,
+        overlay: &Overlay,
+        names: &Names,
+        query: &Query,
+        answer: Option<Answer>,
+        hits: &[Hit],
+        releases: &[&str],
+    ) -> String {
+        use crate::metacpan::{Ask, Failure, Reply, download_url};
+        let status = |s| match s {
+            Status::Latest => "latest",
+            Status::Cpan => "cpan",
+            Status::Backpan => "backpan",
+        };
+        let document = |d: &str, v: &str, s| {
+            let release = format!("{d}-{v}");
+            json!({
+                "distribution": d, "version": v, "status": status(s), "release": release,
+                "download_url": format!("https://example.com/{release}"),
+            })
+        };
+        let mut asked = 0;
+        let ask = |ask: &Ask| {
+            asked += 1;
+            let mut code = 200;
+            let found = |hits| json!({"timed_out": false, "_shards": {"failed": 0}, "hits": {"hits": hits}});
+            let body = match (asked, ask.path.as_str()) {
+                (1, path) if path.starts_with("download_url/") => match &answer {
+                    Some(a) => {
+                        let mut v = document(&a.distribution, &a.version, a.status);
+                        v["checksum_sha256"] = v["release"].clone();
+                        v
+                    }
+                    None => {
+                        code = 404;
+                        json!({"code": 404, "message": "Not found"})
+                    }
+                },
+                (2, "file/_search") => found(json!(
+                    hits.iter()
+                        .zip(releases)
+                        .map(|(h, release)| {
+                            let mut source = document(&h.distribution, release, h.status);
+                            source["author"] = "AUTHOR".into();
+                            let module = json!({"_source": {"version": h.version}});
+                            json!({
+                                "_source": source,
+                                "inner_hits": {"module": {"hits": {"hits": [module]}}},
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                )),
+                (3, "release/_search") => {
+                    let body: Value = serde_json::from_str(ask.body.as_ref().unwrap()).unwrap();
+                    let terms = &body["query"]["bool"]["must"];
+                    assert_eq!(terms[0]["term"]["author"], "AUTHOR");
+                    let sha256 = &terms[1]["term"]["name"];
+                    found(json!([{"_source": {"checksum_sha256": sha256}}]))
+                }
+                _ => panic!("{asked}: {ask:?}"),
+            };
+            Ok(Reply {
+                status: code,
+                body: body.to_string(),
+            })
+        };
+        match download_url(overlay, names, query, "https://cpan.example.com", ask) {
+            Err(Failure::NotFound) => "404".into(),
+            Err(other) => panic!("{other}"),
+            Ok(text) => {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                assert!(v.get("author").is_none(), "{v}");
+                let release = v["release"].as_str().unwrap();
+                match v["download_url"].as_str().unwrap() {
+                    url if url.contains("/L/LO/LOCAL/") => format!("LOCAL {release}"),
+                    _ => {
+                        assert_eq!(v["checksum_sha256"], release);
+                        release.into()
+                    }
+                }
+            }
+        }
     }
 
     /// Ask for a module, or a distribution if it isn't one, like `Foo::Bar <2 dev`.

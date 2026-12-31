@@ -1,0 +1,551 @@
+#!/usr/bin/env python3
+"""End-to-end tests of the MetaCPAN-compatible API under Viceroy.
+
+    cargo build --release --target wasm32-wasip1 -p cpan-overlay-compute
+    examples/viceroy/test-metacpan.py [test...]
+
+This is offline: MetaCPAN is a stand-in that knows a few releases, and records all that
+it is asked. It evaluates the searches that the overlay sends, so that a wrong one
+gives a wrong answer. See docs/METACPAN-API.md.
+"""
+
+import functools
+import http.server
+import importlib.util
+import json
+import pathlib
+import re
+import sys
+import threading
+import time
+import urllib.parse
+
+HERE = pathlib.Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("test_catalog", HERE / "test-catalog.py")
+catalog = importlib.util.module_from_spec(spec)
+sys.dont_write_bytecode = True
+spec.loader.exec_module(catalog)
+Overlay, settings, sha256, withdrawn = (
+    catalog.Overlay, catalog.settings, catalog.sha256, catalog.withdrawn)
+
+SITE = "https://cpan.example.com"
+
+
+def numify(version):
+    """Like `numify_version` in metacpan-api, for the versions used here."""
+    v = (version or "0").replace("_", "")
+    if v.startswith("v") or v.count(".") > 1:
+        first, *rest = v.lstrip("v").split(".")
+        v = f"{first}.{''.join(f'{int(p):03}' for p in rest)}"
+    return float(v)
+
+
+def release(distribution, version, status, modules, date="2020-01-01"):
+    """A public release, and each module with its version."""
+    return {"distribution": distribution, "version": version, "status": status,
+            "modules": modules, "date": f"{date}T00:00:00", "author": "AUTHOR"}
+
+
+def documents(r, kind):
+    """What MetaCPAN's index has for a release: itself, or a file for each module."""
+    name = f"{r['distribution']}-{r['version']}"
+    common = {
+        "author": r["author"], "date": r["date"], "distribution": r["distribution"],
+        "status": r["status"], "version": r["version"], "version_numified": numify(r["version"]),
+        "maturity": "developer" if "_" in r["version"] else "released", "authorized": True,
+        "download_url": f"https://cpan.metacpan.org/authors/id/A/AU/AUTHOR/{name}.tar.gz",
+    }
+    if kind == "release":
+        return [{**common, "name": name, "checksum_md5": "0" * 32, "checksum_sha256": sha256(name)}]
+    return [{**common, "name": "X.pm", "release": name, "module": [{
+        "name": m, "version": v, "version_numified": numify(v), "indexed": True, "authorized": True,
+    }]} for m, v in r["modules"].items()]
+
+
+def matches(query, doc):
+    """Whether a document matches, and its score. Only what is needed is known."""
+    (kind, q), = query.items()
+    if kind == "match_all":
+        return True, 1
+    if kind == "term":
+        (field, want), = q.items()
+        have = doc[field.removeprefix("module.")]
+        return (float(want) == have if isinstance(have, float) else want == have), 1
+    if kind == "range":
+        (field, limits), = q.items()
+        have = doc[field.removeprefix("module.")]
+        ops = {"lt": have.__lt__, "lte": have.__le__, "gt": have.__gt__, "gte": have.__ge__}
+        return all(ops[op](float(v)) for op, v in limits.items()), 1
+    if kind == "bool":
+        assert set(q) <= {"must", "must_not"}, q
+        return (all(matches(x, doc)[0] for x in q.get("must", []))
+                and not any(matches(x, doc)[0] for x in q.get("must_not", []))), 1
+    if kind == "nested":
+        assert q["path"] == "module", q
+        return any(matches(q["query"], m)[0] for m in doc["module"]), 1
+    if kind == "function_score":
+        assert (q["score_mode"], q["boost_mode"]) == ("first", "replace"), q
+        score = next((f["weight"] for f in q["functions"] if matches(f["filter"], doc)[0]), 1)
+        return matches(q["query"], doc)[0], score
+    raise AssertionError(f"unknown query {kind}")
+
+
+def search(docs, body):
+    found = [(score, d) for d in docs for ok, score in [matches(body["query"], d)] if ok]
+
+    def key(hit):
+        score, d = hit
+        keys = []
+        for sort in body.get("sort", []):
+            if sort == "_score":
+                keys.append(score)
+                continue
+            (field, options), = sort.items()
+            assert options["order"] == "desc", options
+            if "nested" in options:
+                name = field.removeprefix("module.")
+                keys.append(max(m[name] for m in d["module"]
+                                if matches(options["nested"]["filter"], m)[0]))
+            else:
+                keys.append(d[field])
+        return keys
+
+    found.sort(key=key, reverse=True)
+    if "collapse" in body:
+        field, seen = body["collapse"]["field"], set()
+        found = [(s, d) for s, d in found if not (d[field] in seen or seen.add(d[field]))]
+    hits = []
+    for score, d in found[:body["size"]]:
+        hit = {"_score": score, "_source": {k: d[k] for k in body["_source"] if k in d}}
+        if "module" in d:
+            modules = [{"_source": {k: m[k] for k in ("name", "version") if m[k]}} for m in d["module"]]
+            hit["inner_hits"] = {"module": {"hits": {"hits": modules}}}
+        hits.append(hit)
+    return {"timed_out": False, "_shards": {"failed": 0}, "hits": {"total": len(found), "hits": hits}}
+
+
+def find_download_url(docs, kind, name, version, dev):
+    """Written after `find_download_url` in metacpan-api."""
+    prefix = "module." if kind == "module" else ""
+    field, must, must_not = prefix + "version_numified", [], []
+    if version and version.startswith("="):
+        must.append({"term": {field: numify(version.lstrip("="))}})
+    elif version:
+        if version[0] not in "<>!":
+            version = ">=" + version
+        ops = {"<": "lt", "<=": "lte", ">": "gt", ">=": "gte"}
+        limits = {}
+        for op, v in re.findall(r"([<>!]=?)\s*([^,]+)", version):
+            if op == "!=":
+                must_not.append({"term": {field: numify(v)}})
+            else:
+                limits[ops[op]] = numify(v)
+        must.append({"range": {field: limits}})
+    must.append({"term": {f"{prefix}name" if prefix else "distribution": name}})
+    entity = {"bool": {"must": must, "must_not": must_not}}
+    filters = [{"nested": {"path": "module", "query": entity}} if prefix else entity]
+    if not (version and version.startswith("=")):
+        filters.append({"bool": {"must_not": [{"term": {"status": "backpan"}}]}})
+        if not dev:
+            filters.append({"term": {"maturity": "released"}})
+    query = {"bool": {"must": filters}}
+    if not dev:
+        weights = [{"filter": {"term": {"status": s}}, "weight": w} for s, w in (("latest", 3), ("cpan", 2))]
+        query = {"function_score": {"query": query, "score_mode": "first", "boost_mode": "replace",
+                                    "functions": weights}}
+    order = {"order": "desc"}
+    by_version = {**order, "nested": {"path": "module", "filter": entity}} if prefix else order
+    fields = ["date", "distribution", "download_url", "status", "version", "release", "name",
+              "checksum_md5", "checksum_sha256"]
+    hits = search(docs, {"query": query, "size": 1, "_source": fields,
+                         "sort": ["_score", {field: by_version}, {"date": order}]})["hits"]["hits"]
+    if not hits:
+        return None
+    found = hits[0]["_source"]
+    name = found.pop("name")
+    found.setdefault("release", name)
+    return {**found, "checksum_md5": "0" * 32, "checksum_sha256": sha256(found["release"])}
+
+
+class MetaCpan:
+    """The stand-in, at `/v1` like the real one."""
+
+    def __init__(self, releases):
+        self.releases, self.seen, self.replace = releases, [], {}
+        api = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/":  # Viceroy asks for that when it starts.
+                    return self.reply(200, {})
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+                api.seen.append((self.command, self.path, body, dict(self.headers)))
+                self.reply(*api.answer(self.command, self.path, body))
+
+            do_POST = do_GET
+
+            def reply(self, status, value):
+                data = value if isinstance(value, bytes) else json.dumps(value, indent=3).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Location", "/v1/elsewhere")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}/v1"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def documents(self, kind):
+        return [d for r in self.releases for d in documents(r, kind)]
+
+    def answer(self, method, path, body):
+        url = urllib.parse.urlsplit(path)
+        parts = [urllib.parse.unquote(p) for p in url.path.split("/")[1:]]
+        for what, reply in self.replace.items():
+            if what in url.path:
+                return reply
+        match (method, parts):
+            case ("POST", ["v1", ("file" | "release") as kind, "_search"]):
+                return 200, search(self.documents(kind), json.loads(body))
+            case ("GET", ["v1", "download_url", *kind, name]) if kind in ([], ["distribution"]):
+                q = dict(urllib.parse.parse_qsl(url.query, strict_parsing=bool(url.query)))
+                assert set(q) <= {"version", "dev"}, q
+                kind = "release" if kind else "module"
+                docs = self.documents("file" if kind == "module" else "release")
+                found = find_download_url(docs, kind, name, q.get("version"), q.get("dev"))
+                return (200, found) if found else (404, {"code": 404, "message": "Not found"})
+        return 404, b"<html>Not here</html>"
+
+    def asked(self):
+        """The paths since the last time."""
+        seen, self.seen = [s[1] for s in self.seen], []
+        return seen
+
+
+class World(catalog.World):
+    """An overlay with the API, and what it needs."""
+
+    def __init__(self):
+        super().__init__()
+        self.api = MetaCpan([])
+        self.backends["metacpan"] = {"type": "http", "base_url": self.api.url}
+
+    def close(self):
+        super().close()
+        self.api.close()
+
+    def index(self):
+        """Upstream indexes what is latest on MetaCPAN."""
+        rows = {m: f"{m}  {v or 'undef'}  A/AU/AUTHOR/{r['distribution']}-{r['version']}.tar.gz\n"
+                for r in self.api.releases if r["status"] == "latest" for m, v in r["modules"].items()}
+        text = f"File: 02packages.details.txt\nLine-Count: {len(rows)}\n\n" + "".join(
+            rows[m] for m in sorted(rows, key=str.lower))
+        self.cpan.files["/modules/02packages.details.txt.gz"] = catalog.gzip.compress(text.encode())
+
+    def release(self, name, version, modules, kind="personal"):
+        """A release of the overlay, for the manifest. Everything else takes it from there."""
+        new = {**self.put(name, version), "kind": kind, "provides": modules,
+               "mtime": "2026-11-26", "md5": "1" * 32}
+        if kind == "patched":
+            new["upstream"] = {"version": "1.0", "path": f"A/AU/AUTHOR/{name}-1.0.tar.gz"}
+        return new
+
+    def settings(self, all, active=(), index=True, metacpan=True, **more):
+        """With all of these releases in the catalog. `active` can have suppressions."""
+        self.index()
+        records = [{k: v for k, v in r.items() if k not in ("kind", "provides", "upstream", "gone")}
+                   for r in all]
+        records = [withdrawn(r) if full.get("gone") else r for r, full in zip(records, all)]
+        api = {"metacpan": {"backend": "metacpan"}, "site": {"public_url": SITE}} if metacpan else {}
+        m = self.manifest(backends=("cpan", "old") + (("metacpan",) if metacpan else ()), **api, **more)
+        m["distributions"] = list(active)
+        s = settings(m, self.catalog(*records))
+        if index:
+            modules = {"modules_version": 1, "patched": {}, "personal": {}}
+            for r in all:
+                modules[r["kind"]][r["object"]] = {"sha256": r["sha256"], "provides": r["provides"]}
+            text = json.dumps(modules)
+            s["modules_1"] = json.dumps({"first": 0, "parts": 1, "sha256": sha256(text)})
+            s["modules_1_0"] = text
+        return s
+
+
+def ask(o, name, query="", status=200):
+    """The answer for a module, or a distribution if it has no `::`."""
+    path = name if "::" in name else f"distribution/{name}"
+    path = f"/metacpan/v1/download_url/{path}" + (f"?{query}" if query else "")
+    got, data, headers = o.request(path)
+    value = json.loads(data)
+    assert got == status, (path, got, value, o.log()[-1500:])
+    assert headers["content-type"] == "application/json; charset=utf-8", headers
+    if status == 200:
+        assert headers["cache-control"] == "private", headers
+        return value
+    assert value["code"] == status and value["message"], value
+    assert headers["cache-control"] == "no-store", headers
+    assert headers.get("retry-after") == ("60" if status == 503 else None), headers
+
+
+def which(o, name, query=""):
+    path = name if "::" in name else f"distribution/{name}"
+    status, data, _ = o.request(f"/metacpan/v1/download_url/{path}" + (f"?{query}" if query else ""))
+    if status != 200:
+        return status
+    v = json.loads(data)
+    if "LOCAL" not in v["download_url"]:
+        assert v["checksum_sha256"] == sha256(v["release"]), v
+        return v["release"]
+    return "LOCAL " + v["release"]
+
+
+def foo_bar(w):
+    """That of section 5.2, a private release, and some that are only public."""
+    w.api.releases = [
+        release("Foo-Bar", "1.24", "cpan", {"Foo::Bar": "1.24", "Foo::Legacy": "1.24"}),
+        release("Foo-Bar", "1.25", "latest", {"Foo::Bar": "1.25"}),
+        release("Old-Foo", "0.9", "cpan", {"Foo::Bar": "0.9"}),
+        release("Try-It", "0.30", "backpan", {"Try::It": "0.30"}),
+        release("Try-It", "0.31", "cpan", {"Try::It": "0.31"}),
+        release("Try-It", "0.32", "latest", {"Try::It": "0.32"}),
+        release("Try-It", "0.33_01", "cpan", {"Try::It": "0.33_01"}),
+    ]
+    return [w.release("Foo-Bar", v, {"Foo::Bar": v, "Foo::Bar::Internal": None}, "patched")
+            for v in ("1.2401", "1.2402")] + [w.release("Secret-Tools", "1.0", {"Secret::Tools": "1.0"})]
+
+
+SUPPRESSED = {"name": "Foo-Bar", "kind": "suppressed", "rationale": "x"}
+TESTS = []
+
+
+def test(f):
+    @functools.wraps(f)
+    def with_api(_):
+        w = World()
+        try:
+            return f(w)
+        finally:
+            w.close()
+    TESTS.append(with_api)
+    return with_api
+
+
+@test
+def the_examples_of_the_design(w):
+    all = foo_bar(w)
+    queries = ("", "version=%3C1.2402", "version===1.24", "version=%3E=1.25", "dev=1")
+    for active, table in (
+        ([all[1]], {
+            "Foo::Bar": ("LOCAL Foo-Bar-1.2402", "LOCAL Foo-Bar-1.2401", 404, 404, "LOCAL Foo-Bar-1.2402"),
+            "Foo-Bar": ("LOCAL Foo-Bar-1.2402", "LOCAL Foo-Bar-1.2401", 404, 404, "LOCAL Foo-Bar-1.2402"),
+        }),
+        ([], {
+            "Foo::Bar": ("Foo-Bar-1.25", "LOCAL Foo-Bar-1.2401", "Foo-Bar-1.24", "Foo-Bar-1.25", "Foo-Bar-1.25"),
+            "Foo-Bar": ("Foo-Bar-1.25", "LOCAL Foo-Bar-1.2401", "Foo-Bar-1.24", "Foo-Bar-1.25", "Foo-Bar-1.25"),
+        }),
+        ([SUPPRESSED], {
+            "Foo::Bar": (404, "LOCAL Foo-Bar-1.2401", 404, 404, 404),
+            "Foo-Bar": (404, "LOCAL Foo-Bar-1.2401", 404, 404, 404),
+        }),
+    ):
+        with Overlay(w, w.settings(all, active)) as o:
+            for name, want in table.items():
+                assert tuple(which(o, name, q) for q in queries) == want, (name, active)
+            for name in ("Try::It", "Try-It"):
+                got = [which(o, name, q) for q in (
+                    "", "version=0.30", "version=%3C0.32", "version=%3E=0.1,%3C0.31", "version===0.30",
+                    "dev=1", "version=%3E0.32", "version=%3E0.32&dev=1", "version=%3E0.3,!=0.32")]
+                assert got == ["Try-It-0.32", "Try-It-0.32", "Try-It-0.31", 404, "Try-It-0.30",
+                               "Try-It-0.33_01", 404, "Try-It-0.33_01", "Try-It-0.31"], got
+
+
+@test
+def another_distribution_has_the_module(w):
+    """MetaCPAN's first answer is covered. The next one needs a search and checksums."""
+    w.api.releases = [
+        release("Foo-Bar", "2.0", "latest", {"Foo::Bar": "2.0"}),
+        release("Foo-Bar", "1.0", "cpan", {"Foo::Bar": "1.0", "Foo::Util": "3"}),
+        release("Foo-Util", "0.5", "cpan", {"Foo::Util": "0.5"}),
+        release("Foo-Util", "0.4", "cpan", {"Foo::Util": "0.6"}),
+    ]
+    with Overlay(w, w.settings([], [SUPPRESSED])) as o:
+        got = ask(o, "Foo::Util")
+        assert got["release"] == "Foo-Util-0.4", got
+        assert set(got) == {"checksum_md5", "checksum_sha256", "date", "distribution", "download_url",
+                            "release", "status", "version"}, got
+        assert w.api.asked() == ["/v1/download_url/Foo::Util", "/v1/file/_search", "/v1/release/_search"]
+        assert which(o, "Foo::Util", "version=%3C0.6") == "Foo-Util-0.5"
+        assert which(o, "Foo::Util", "version=1") == 404
+        assert which(o, "Foo::Bar") == 404
+        w.api.asked()
+        assert which(o, "Foo-Bar") == 404
+        assert w.api.asked() == []
+
+
+@test
+def what_an_answer_looks_like(w):
+    all = foo_bar(w)
+    for w.prefix in ("", "/perl/cpan"):
+        with Overlay(w, w.settings(all, all[1:2])) as o:
+            url = f"{SITE}{w.prefix}/authors/id/L/LO/LOCAL/Foo-Bar-1.2402.tar.gz"
+            want = {
+                "checksum_md5": "1" * 32, "checksum_sha256": all[1]["sha256"],
+                "date": "2026-11-26T00:00:00", "distribution": "Foo-Bar", "download_url": url,
+                "release": "Foo-Bar-1.2402", "status": "latest", "version": "1.2402",
+            }
+            assert ask(o, "Foo::Bar") == want
+            status, data, _ = o.request(url.removeprefix(SITE + w.prefix))
+            assert (status, sha256(data)) == (200, want["checksum_sha256"])
+            old = ask(o, "Foo-Bar", "version===1.2401")
+            assert (old["status"], old["version"]) == ("cpan", "1.2401"), old
+            # MetaCPAN's is passed on as it is.
+            path = "/metacpan/v1/download_url/Try::It"
+            _, data, headers = o.request(path)
+            assert data == json.dumps(json.loads(data), indent=3).encode(), data
+            assert o.request(path, "HEAD")[:2] == (200, b"")
+
+            w.api.asked()
+            for query in ("version=x", "version=1&version=2", "version=%3E=1,,"):
+                ask(o, "Try::It", query, 400)
+            for name in ("Foo%20Bar", "Foo-Bar", "%C3%A9"):
+                status, data, _ = o.request(f"/metacpan/v1/download_url/{name}")
+                assert (status, json.loads(data)["code"]) == (404, 404), name
+            for path in ("", "/", "/v1", "/v1/module/Foo::Bar", "/v1/release/Foo-Bar", "/v1/author/X",
+                         "/v1/file/_search", "/v0/download_url/Try::It"):
+                for method in ("GET", "POST"):
+                    status, data, headers = o.request("/metacpan" + path, method)
+                    assert (status, json.loads(data)["code"]) == (501, 501), (path, method, status)
+            assert w.api.asked() == []
+
+
+@test
+def without_the_setting(w):
+    """Nothing changes, and nothing more is read."""
+    all = foo_bar(w)
+    with Overlay(w, w.settings(all, all[1:2], metacpan=False)) as o:
+        w.cpan.seen.clear()
+        assert o.request("/metacpan/v1/download_url/Foo::Bar")[0] == 404
+        assert w.cpan.seen == ["/metacpan/v1/download_url/Foo::Bar"], w.cpan.seen
+        assert o.request("/metacpan/v1/download_url/Foo::Bar", "POST")[0] == 405
+    assert w.api.asked() == []
+
+
+@test
+def private_names(w):
+    """However they are asked for, and whatever became of their releases."""
+    all = foo_bar(w)
+    all += [w.release("Hidden", "2.0", {"Hidden::Plan": "2"}), w.release("Foo-0.6", "2", {"Foo::Six": "2"})]
+    all[3]["gone"] = True
+    # Whether this is Foo or Foo-0.6, nobody knows.
+    w.api.releases.append(release("Foo-0.6", "1", "latest", {"Foo::Public": "1"}))
+    secret = ["Secret::Tools", "Secret-Tools", "Hidden::Plan", "Hidden-Plan", "Hidden", "Foo-0.6",
+              "Foo::Six", "Foo::Bar::Internal", "Foo-Bar-Internal"]
+    queries = ["", "version=0.1", "version===9", "dev=1", "version=%3C1&dev=1"]
+    for active in ([], [all[1]], [all[2]], [SUPPRESSED]):
+        with Overlay(w, w.settings(all, active)) as o:
+            for name in secret:
+                for query in queries:
+                    got = which(o, name, query)
+                    assert got == 404 or got.startswith("LOCAL "), (name, query, got)
+            for name in ("secret", "Secret%3A%3ATools", "Secret-Tools"):
+                o.request(f"/metacpan/v1/module/{name}")
+            assert w.api.asked() == [], active
+            assert which(o, "Hidden") == 404 and which(o, "Hidden::Plan", "version===2") == 404
+
+            # Public ones are asked about, without anything else.
+            c = catalog.http.client.HTTPConnection("127.0.0.1", o.port, timeout=30)
+            c.request("GET", "/metacpan/v1/download_url/Foo::Bar?version=%3C1.2403&x=Secret::Tools", headers={
+                "Authorization": "Basic secret", "Cookie": "secret=1", "User-Agent": "secret",
+                "Referer": "https://secret.example.com/", "X-Forwarded-For": "192.0.2.1"})
+            assert c.getresponse().status == 200
+            c.close()
+            which(o, "Try::It")
+            seen, w.api.seen = w.api.seen, []
+            # The other is known here if it is active or suppressed.
+            assert len(seen) == 1 if active in ([all[1]], [SUPPRESSED]) else len(seen) >= 2, seen
+            for method, path, body, headers in seen:
+                said = f"{path} {body} {headers}"
+                for word in ("ecret", "Hidden", "192.0.2.1", "LOCAL", "Authorization", "Cookie", SITE, "Foo-Bar"):
+                    assert word not in said, said
+                agent = {k.lower(): v for k, v in headers.items()}["user-agent"]
+                assert re.fullmatch(r"cpan-overlay/[\d.]+", agent), headers
+
+
+@test
+def when_something_is_missing(w):
+    all = foo_bar(w)
+    # MetaCPAN, only if it is needed.
+    with Overlay(w, w.settings(all, all[1:2])) as o:
+        for reply in ((500, {"code": 500}), (404, b"<html>"), (200, b"nonsense"), (302, {}), (200, {})):
+            w.api.replace = {"/": reply}
+            assert which(o, "Foo::Bar") == "LOCAL Foo-Bar-1.2402"
+            assert which(o, "Secret::Tools", "version=1") == "LOCAL Secret-Tools-1.0"
+            ask(o, "Try::It", status=502)
+        w.api.replace = {}
+        assert which(o, "Try::It") == "Try-It-0.32"
+    with Overlay(w, w.settings(all)) as o:
+        w.api.replace = {"file/_search": (500, {})}
+        ask(o, "Foo::Bar", "version=%3C1.25", 502)
+        w.api.replace = {}
+        assert which(o, "Foo::Bar", "version=%3C1.25") == "LOCAL Foo-Bar-1.2402"
+    w.api.asked()
+
+    # The module index: nobody knows what is private.
+    for change in ({"modules_1": None}, {"modules_1_0": "{}"}):
+        s = {k: v for k, v in {**w.settings(all, all[1:2]), **change}.items() if v is not None}
+        with Overlay(w, s) as o:
+            assert which(o, "Foo::Bar") == "LOCAL Foo-Bar-1.2402"
+            assert which(o, "Foo-Bar", "version===1.2401") == "LOCAL Foo-Bar-1.2401"
+            for name in ("Try::It", "Try-It", "Secret::Tools"):
+                ask(o, name, status=503)
+            assert "module index" in o.log(), o.log()
+    # The catalog.
+    s = w.settings(all, all[1:2])
+    del s["catalog"]
+    with Overlay(w, s) as o:
+        assert which(o, "Foo::Bar") == "LOCAL Foo-Bar-1.2402"
+        ask(o, "Foo::Bar", "version===1.2401", 503)
+        ask(o, "Try::It", status=503)
+        assert "catalog is missing" in o.log(), o.log()
+        assert o.request("/modules/02packages.details.txt.gz")[0] == 200
+    # The upstream index.
+    s = w.settings(all, all[1:2])
+    w.cpan.files.clear()
+    with Overlay(w, s) as o:
+        ask(o, "Foo::Bar", status=503)
+    assert w.api.asked() == []
+
+
+@test
+def the_index_is_made_once(w):
+    """For mirror clients and for the API, whoever comes first."""
+    all, index = foo_bar(w), "/modules/02packages.details.txt.gz"
+    for first in ("api", "mirror"):
+        with Overlay(w, w.settings(all, all[1:2])) as o:
+            w.cpan.seen.clear()
+            for who in (first, "mirror", "api"):
+                if who == "mirror":
+                    assert o.request(index)[0] == 200
+                else:
+                    assert which(o, "Foo::Bar") == "LOCAL Foo-Bar-1.2402"
+            assert w.cpan.seen == [index], (first, w.cpan.seen)
+
+    # An outage later on.
+    s = w.settings(all, all[1:2], upstream={"backend": "cpan", "refresh_seconds": 1})
+    with Overlay(w, s) as o:
+        assert which(o, "Try::It") == "Try-It-0.32"
+        w.cpan.files.clear()
+        time.sleep(1.2)
+        assert which(o, "Try::It") == "Try-It-0.32"
+        assert "merged index unavailable" in o.log(), o.log()
+
+
+if __name__ == "__main__":
+    catalog.main(TESTS, [catalog.WASM])
