@@ -7,10 +7,10 @@ use std::time::Duration;
 use cpan_overlay_core::catalog::Catalog;
 use cpan_overlay_core::index::SuppressedPackages;
 use cpan_overlay_core::manifest::{ACTIVE_KEY, Backend, Backends, Delivery, Manifest};
-use cpan_overlay_core::metacpan::{self, Call, Failure};
+use cpan_overlay_core::metacpan::{self, Call, Failure, PerlSearch};
 use cpan_overlay_core::mount::PREFIX_KEY;
 use cpan_overlay_core::redirect::{self, FollowError, Followed, Hop, Reply, Target, Url};
-use cpan_overlay_core::resolve::{self, Names};
+use cpan_overlay_core::resolve::Names;
 use cpan_overlay_core::{
     Lookup, Prefix, Route, Source, Stored, checksums, home, index, load_catalog, lookup,
     origin_url, sha256_hex,
@@ -58,7 +58,7 @@ struct Config {
     digest: String,
 }
 
-pub fn handle(req: Request) -> Response {
+pub fn handle(mut req: Request) -> Response {
     let config = match load_config() {
         Ok(c) => c,
         Err(e) => {
@@ -99,7 +99,7 @@ pub fn handle(req: Request) -> Response {
         Route::Sha256(path) => serve_published(&config.manifest, &path, |d| {
             text(StatusCode::OK, &d.sha256_line())
         }),
-        Route::MetaCpan(call) => serve_metacpan(&config, call, &req),
+        Route::MetaCpan(call) => serve_metacpan(&config, call, &mut req),
         Route::Upstream(p) => serve_upstream(&config.manifest, p, &req),
         Route::NotFound => text(StatusCode::NOT_FOUND, "not found\n"),
         Route::MethodNotAllowed => text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n")
@@ -367,10 +367,22 @@ fn read_stored() -> metacpan::Stored {
     })
 }
 
-fn serve_metacpan(config: &Config, call: Call, req: &Request) -> Response {
+fn serve_metacpan(config: &Config, call: Call, req: &mut Request) -> Response {
     let answer = match call {
         Call::DownloadUrl(name) => metacpan::query(name, req.get_query_str().unwrap_or_default())
-            .and_then(|query| download_url(config, &query)),
+            .and_then(|query| {
+                ask_metacpan(config, |manifest, stored, names, ask| {
+                    metacpan::download_url(manifest, stored, names, &query, ask)
+                })
+            }),
+        Call::Document(name) => ask_metacpan(config, |manifest, stored, names, ask| {
+            metacpan::document(manifest, stored, names, name, ask)
+        }),
+        Call::SearchReleases => PerlSearch::parse(req.take_body()).and_then(|search| {
+            ask_metacpan(config, |manifest, stored, names, ask| {
+                metacpan::search_perl(manifest, stored, names, &search, ask)
+            })
+        }),
         Call::NoSuchName => Err(Failure::NotFound),
         Call::Unsupported => Err(Failure::Unsupported),
         Call::BadPath => Err(Failure::BadRequest("Invalid path".into())),
@@ -390,7 +402,16 @@ fn serve_metacpan(config: &Config, call: Call, req: &Request) -> Response {
     }
 }
 
-fn download_url(config: &Config, query: &resolve::Query) -> Result<String, Failure> {
+/// Get an answer with what the overlay knows, and a way to ask MetaCPAN.
+fn ask_metacpan(
+    config: &Config,
+    answer: impl FnOnce(
+        &Manifest,
+        &metacpan::Stored,
+        &Names,
+        &mut dyn FnMut(&metacpan::Ask) -> Result<metacpan::Reply, String>,
+    ) -> Result<String, Failure>,
+) -> Result<String, Failure> {
     let unavailable = |why: &str| Err(Failure::Unavailable(why.to_string()));
     let manifest = &config.manifest;
     let Some(api) = &manifest.metacpan else {
@@ -401,7 +422,7 @@ fn download_url(config: &Config, query: &resolve::Query) -> Result<String, Failu
     };
     let stored = read_stored();
     let names = names(config, &stored)?;
-    let ask = |ask: &metacpan::Ask| {
+    let mut ask = |ask: &metacpan::Ask| {
         let sent = Sent {
             client: None,
             json: Some(ask.body.as_deref()),
@@ -417,7 +438,7 @@ fn download_url(config: &Config, query: &resolve::Query) -> Result<String, Failu
         metacpan::Reply::read(got.status, got.response.into_body())
             .map_err(|e| format!("{url}: {e}"))
     };
-    metacpan::download_url(manifest, &stored, &names, query, ask).map_err(|e| match e {
+    answer(manifest, &stored, &names, &mut ask).map_err(|e| match e {
         Failure::Unavailable(why) => {
             Failure::Unavailable([&[why], &stored.problems[..]].concat().join("; "))
         }

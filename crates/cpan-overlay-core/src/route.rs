@@ -224,7 +224,25 @@ mod tests {
             ("/v1/download_url", Call::Unsupported),
             ("/v1/download_url/a/b", Call::Unsupported),
             ("/v1/download_url/distribution/a/b", Call::Unsupported),
-            ("/v1/module/Foo::Bar", Call::Unsupported),
+            (
+                "/v1/module/Foo::Bar",
+                Call::Document(Name::Module("Foo::Bar".into())),
+            ),
+            // It is no module, and so MetaCPAN won't have it.
+            (
+                "/v1/module/perl",
+                Call::Document(Name::Module("perl".into())),
+            ),
+            (
+                "/v1/release/perl",
+                Call::Document(Name::Distribution("perl".into())),
+            ),
+            ("/v1/module/Foo-Bar", Call::NoSuchName),
+            ("/v1/release/Foo::Bar", Call::NoSuchName),
+            ("/v1/release/AUTHOR/Foo-Bar-1.0", Call::Unsupported),
+            ("/v1/release/recent", Call::Unsupported),
+            ("/v1/release/_search", Call::Unsupported),
+            ("/v1/module/_search", Call::Unsupported),
             ("/v1/", Call::Unsupported),
             ("/v2/download_url/Foo", Call::Unsupported),
             ("/", Call::Unsupported),
@@ -236,6 +254,15 @@ mod tests {
             assert_eq!(route(&m, "GET", &path), Route::MetaCpan(want), "{path}");
         }
         assert_eq!(route(&m, "POST", path), Route::MetaCpan(Call::Unsupported));
+        for (path, want) in [
+            ("/v1/release/_search", Call::SearchReleases),
+            ("/v1/file/_search", Call::Unsupported),
+            ("/v1/module/_search", Call::Unsupported),
+            ("/v1/release/Foo-Bar", Call::Unsupported),
+        ] {
+            let path = format!("/metacpan{path}");
+            assert_eq!(route(&m, "POST", &path), Route::MetaCpan(want), "{path}");
+        }
         assert_eq!(
             route(&m, "GET", "/metacpan-other"),
             Route::Upstream("/metacpan-other")

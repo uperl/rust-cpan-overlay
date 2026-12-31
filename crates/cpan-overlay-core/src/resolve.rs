@@ -222,6 +222,18 @@ impl<'a> Overlay<'a> {
         }))
     }
 
+    /// Whether MetaCPAN alone knows about the releases with this name.
+    pub fn is_only_public(&self, names: &'a Names, name: Name) -> Result<bool, Unavailable> {
+        // Every release counts with `dev`.
+        let query = Query {
+            name,
+            requirement: None,
+            dev: true,
+        };
+        let plan = self.plan(names, &query)?;
+        Ok(matches!(plan, Plan::Ask(question) if question.history.is_none()))
+    }
+
     fn missing(&self) -> Unavailable {
         match self.catalog {
             Some(_) => Unavailable::Modules,

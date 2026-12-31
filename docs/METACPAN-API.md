@@ -1,7 +1,7 @@
 # MetaCPAN-compatible API — Design Proposal
 
 **Issues:** [#18](https://github.com/uperl/rust-cpan-overlay/issues/18), and the module index of [#24](https://github.com/uperl/rust-cpan-overlay/issues/24)  
-**Status:** Accepted; implemented are the module index of section 7, the rules of section 5, and `download_url`  
+**Status:** Accepted; implemented are steps 1 and 2 of section 12  
 **Date:** 2026-12-30
 
 ## 1. Problem
@@ -236,6 +236,19 @@ another release. So `module` and `release` don't use MetaCPAN's endpoints of the
 have other rules. The overlay sends the search of section 5.4 instead, whose hits are the
 documents that it needs. `module/{module}` therefore finds modules only, and no documentation.
 
+The documents lack the fields that make them too long for the limit in section 8, and that `upt` doesn't use:
+`pod` of files, and `metadata` and `provides` of releases. For Paws, those two are most of 8 MB.
+
+A public file document must have the module, with the version that the search selected, or it is a 502. If
+the file has the package more than once, the selected one is put first in `module[]`: `upt` takes the first.
+
+The searches for `perl` are compared as a whole, and written anew for MetaCPAN: one lists all releases, and
+the other finds one by name or version. The answer has the fields that the client uses. If there is a `LOCAL`
+release of `perl`, active or in the history, or `perl` is suppressed, they are a 501: the client expects
+everything there is, and the overlay would have to merge that. `release/perl` still follows the rules.
+Each release found must have the name or version that was asked for, and `released` or `developer` as its
+`maturity`. Otherwise it is a 502, because the client would build another perl, or take it for a stable one.
+
 ### 5.4 Asking MetaCPAN
 
 For `download_url`, MetaCPAN usually gets the same query, and its answer is returned
@@ -431,6 +444,7 @@ Alternatives considered:
 | Legacy mode, and the active `LOCAL` release isn't the answer | 503 |
 | There is no module index, and neither the active `LOCAL` release nor the catalog alone gives the answer | 503, and the log says why. MetaCPAN isn't asked. |
 | MetaCPAN's search has more distributions than fit in one answer | 502 |
+| A search that isn't one of those for `perl`, or `perl` is covered | 501, and 400 if it isn't JSON |
 | The merged index can't be built, and there is no last known good one | 503 |
 
 All errors are JSON, like MetaCPAN's: `{"code": 502, "message": "…"}`. None is cached.
