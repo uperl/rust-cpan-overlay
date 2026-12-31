@@ -500,9 +500,10 @@ fn run(args: &[String]) -> Result<String, Problems> {
     };
     let checked = publish::check(&state, &change);
     notes(&checked.notes);
-    for a in publish::documents_needed(&state, &change).must_agree {
+    let needed = publish::documents_needed(&state, &change);
+    for a in needed.must_agree.iter().chain(&needed.for_index) {
         eprintln!(
-            "note: {}: only publish compares its metadata document with the manifest",
+            "note: {}: only publish reads its metadata document, and compares it",
             a.path
         );
     }

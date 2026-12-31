@@ -707,9 +707,86 @@ mod tests {
         let unread = Fake::new(start);
         run(&unread, &publication(Some(&new), None)).unwrap();
         assert!(unread.logged("warning: module index: L/LO/LOCAL/Personal-Tools-0.02.tar.gz: no"));
+        assert!(unread.logged("no module index: it isn't certain"));
+        assert_eq!(unread.server().2, Some(new));
+        assert_eq!(index_of(&unread), None);
+        // It is still noticed the next time, also if no index is left.
+        add_other(&unread, "5");
+        assert_eq!(index_of(&unread), None);
+        forget(&unread, "modules_");
+        add_other(&unread, "6");
+        assert_eq!(index_of(&unread), None);
+        unread.documents.replace(env.documents.borrow().clone());
+        add_other(&unread, "7");
+        assert_eq!(version(&unread, "0.02"), "0.02");
         try_manifest(&env, &with_version("0.02", "0.02")).unwrap();
         make(&env, Given::default()).unwrap();
         assert_eq!(version(&env, "0.02"), "0.02");
+    }
+
+    /// Publish a catalog with one more release, that no manifest selects, and leave
+    /// the manifest alone.
+    fn add_other(env: &Fake, version: &str) {
+        let mut c = env.server().2.unwrap();
+        let mut a = c.artifact_by_path(&path("0.02")).unwrap().clone();
+        (a.version, a.path, a.metadata) = (version.into(), path(version), None);
+        a.sha256 = crate::sha256_hex(version.as_bytes());
+        a.object = Some(format!("Personal-Tools-{version}.tar.gz"));
+        c.artifacts.push(a);
+        // What it provides is in a generation that isn't active.
+        let mut s = env.settings.borrow_mut();
+        let json = with_version(version, version);
+        s.0.insert(crate::manifest::generation_key(version), json);
+        drop(s);
+        env.writes.set(0);
+        run(env, &publication(Some(&c), None)).unwrap();
+    }
+
+    /// Version 0.4.0 has published documents without comparing them, and made no
+    /// index.
+    #[test]
+    fn the_first_index_is_checked_against_documents() {
+        for wrong in ["9", "0.02"] {
+            let env = with_document();
+            forget(&env, "modules_");
+            let mut s = env.settings.borrow_mut();
+            s.0.insert("manifest_2".into(), with_version("0.02", wrong));
+            drop(s);
+            let start = env.settings.borrow().clone();
+            add_other(&env, "0.03");
+            assert_eq!(version(&env, "0.02"), "0.02");
+
+            // Without the document, nobody can tell. The catalog is there anyway.
+            let unread = Fake::new(start);
+            add_other(&unread, "0.03");
+            assert_eq!(unread.get("catalog"), env.get("catalog"));
+            assert!(unread.logged("no module index: it isn't certain"));
+            assert_eq!(index_of(&unread), None);
+            add_other(&unread, "0.04");
+            assert_eq!(index_of(&unread), None);
+        }
+    }
+
+    /// An index from before the document, which an older tool added, proves nothing.
+    #[test]
+    fn a_document_that_an_index_does_not_know() {
+        let env = with_document();
+        let doc = Document::from_json(
+            &document("0.02", "9"),
+            env.server()
+                .2
+                .unwrap()
+                .artifact_by_path(&path("0.02"))
+                .unwrap(),
+        );
+        env.documents.replace(vec![doc.unwrap()]);
+        forget(&env, "modules_3");
+        assert!(env.get("modules_2").is_some());
+        let unread = Fake::new(env.settings.borrow().clone());
+        add_other(&env, "0.03");
+        assert_eq!(version(&env, "0.02"), "9");
+        add_other(&unread, "0.03");
+        assert_eq!(index_of(&unread), None);
     }
 
     #[test]

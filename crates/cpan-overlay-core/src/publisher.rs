@@ -155,7 +155,7 @@ pub fn publish(env: &impl Environment, new: &Publication) -> Result<(), Vec<Stri
     let mut documents = read_documents(env, of, needed.must_agree)?;
     match read_documents(env, of, needed.for_index) {
         Ok(more) => documents.extend(more),
-        // A withdrawal must not depend on that.
+        // A withdrawal must not depend on that, so there is just no index.
         Err(problems) => {
             for p in problems {
                 env.say(&format!("warning: module index: {p}"));

@@ -278,6 +278,15 @@ impl State {
             .find_map(|s| s.get(a))
     }
 
+    /// Whether that is known to agree with the release's metadata document. An older
+    /// tool doesn't compare them, neither for a manifest nor for a new document.
+    fn is_checked(&self, a: &Artifact) -> bool {
+        let mut indexes = self.modules.values().rev();
+        indexes
+            .find(|m| m.get(a).is_some())
+            .is_some_and(|m| m.is_checked(a) && m.get(a) == self.known(a))
+    }
+
     /// Whether the catalog doesn't have this metadata document yet.
     fn is_new_document(&self, a: &Artifact) -> bool {
         let old = self.catalog.as_ref();
@@ -611,7 +620,8 @@ pub struct DocumentsNeeded {
     /// With a new document, or one that the new manifest may contradict. They have
     /// to agree, because a document can't be corrected.
     pub must_agree: Vec<Artifact>,
-    /// That nothing else describes reliably. Only the module index needs these.
+    /// That may not agree with what is known. Only the module index needs these, and
+    /// there is none without them.
     pub for_index: Vec<Artifact>,
 }
 
@@ -620,12 +630,9 @@ pub fn documents_needed(state: &State, change: &Change) -> DocumentsNeeded {
     let artifacts = catalog.map_or(&[][..], |c| &c.artifacts);
     let mut needed = DocumentsNeeded::default();
     for a in artifacts.iter().filter(|a| a.metadata.is_some()) {
-        let known = state.known(a);
-        // An older tool may have activated a manifest that contradicts it.
-        let doubtful = || state.index().is_some_and(|i| i.get(a) != known);
         if state.is_new_document(a) || state.is_redescribed(a, change.manifest) {
             needed.must_agree.push(a.clone());
-        } else if change.catalog.is_some() && (known.is_none() || doubtful()) {
+        } else if change.catalog.is_some() && !state.is_checked(a) {
             needed.for_index.push(a.clone());
         }
     }
@@ -660,6 +667,22 @@ pub(crate) fn against_documents<'a>(
 /// not to publish: only lookups by module need it.
 fn new_index(state: &State, change: &Change) -> Option<Result<Modules, String>> {
     let catalog = change.catalog?;
+    // An index without these could be wrong, and then the next one would be too.
+    let needed = documents_needed(state, change);
+    let needed = needed.must_agree.iter().chain(&needed.for_index);
+    let unread: Vec<String> = needed
+        .filter(|a| {
+            let read = |d: &Document| d.path == a.path && d.sha256 == a.sha256;
+            !change.documents.iter().any(read)
+        })
+        .map(|a| a.path.clone())
+        .collect();
+    if !unread.is_empty() {
+        return Some(Err(format!(
+            "it isn't certain without their metadata documents what these provide: {}",
+            some_of(&unread)
+        )));
+    }
     let documents = change.documents.iter().map(modules::Source::Document);
     let sources: Vec<_> = documents.chain(state.sources(change.manifest)).collect();
     let why = match Modules::collect(catalog, &sources) {
@@ -669,17 +692,18 @@ fn new_index(state: &State, change: &Change) -> Option<Result<Modules, String>> 
             }
             "it doesn't fit into the Config Store".to_string()
         }
-        Err(missing) => {
-            let more = missing.len().saturating_sub(5);
-            let more = (more > 0).then(|| format!(" and {more} more"));
-            format!(
-                "it isn't known what these provide: {}{}",
-                missing[..missing.len().min(5)].join(", "),
-                more.unwrap_or_default()
-            )
-        }
+        Err(missing) => format!("it isn't known what these provide: {}", some_of(&missing)),
     };
     Some(Err(why))
+}
+
+/// The first few, for a message.
+fn some_of(paths: &[String]) -> String {
+    let some = paths[..paths.len().min(5)].join(", ");
+    match paths.len().saturating_sub(5) {
+        0 => some,
+        more => format!("{some} and {more} more"),
+    }
 }
 
 /// Everything but whether it fits.

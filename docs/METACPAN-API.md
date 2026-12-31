@@ -349,6 +349,9 @@ it is personal or patched. The catalog doesn't say, and the manifests that did m
 }
 ```
 
+A release with a published metadata document also has the SHA-256 of that, as `metadata`. This says
+that they were compared, and agree.
+
 It is stored like the catalog: `modules_<N>` is a header with the first part, the number of parts
 and the SHA-256, and `modules_<N>_<i>` are the parts, for catalog N.
 
@@ -374,10 +377,14 @@ and the SHA-256, and `modules_<N>_<i>` are the parts, for catalog N.
   comes before manifests that aren't active. A document that contradicts the new or active manifest
   is refused when it is published. So is a manifest, new or old, that says something else about a
   release than what is known, if its published document doesn't agree or can't be read. Documents
-  of releases that stay the same are not read, so they can't stop a withdrawal. `catalog index`
-  compares all of them.
-- **A reader has to check that it fits** the catalog, with the same releases and the same SHA-256 for
-  each. The publishing tool of 0.4.0 doesn't know the index, and could leave one behind when it
+  of releases that stay the same can't stop a withdrawal. `catalog index` compares all of them.
+- **Not made from what may be wrong.** Version 0.4.0 doesn't compare documents with manifests. So
+  a new index only repeats what the active manifest or an earlier index says about a release with a
+  document, if the latest index that has it says the same, and was compared with this document.
+  Otherwise the document is read, and counts. If it can't be read, the catalog is published
+  without an index.
+- **A reader has to check that it fits** the catalog, with the same releases, and the same SHA-256 of
+  each archive and document. The publishing tool of 0.4.0 doesn't know the index, and could leave one behind when it
   discards a catalog, and then use the number for other archives. For the same reason, an earlier
   index only counts for an archive with the same SHA-256.
 - **Withdrawn releases stay in it**, only so that their names stay private. The catalog says that
@@ -386,6 +393,7 @@ and the SHA-256, and `modules_<N>_<i>` are the parts, for catalog N.
 **Size:** the 11 releases with 27 packages of a real overlay take about 2 kB, or 180 bytes for
 each release, of which the SHA-256 is almost half. 700 releases, the most that a catalog is meant
 for, would take about 126 kB, or 16 values and a header, and twice that while it is corrected.
+A metadata document adds 78 bytes to its release.
 
 Alternatives considered:
 

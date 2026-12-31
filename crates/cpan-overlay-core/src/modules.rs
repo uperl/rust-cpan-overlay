@@ -29,7 +29,15 @@ pub type Provides = BTreeMap<String, Option<String>>;
 struct Release {
     /// That of the archive, as in the catalog.
     sha256: String,
+    /// The SHA-256 of the metadata document that this agrees with, if the release has
+    /// one. Without it, a manifest may have said something else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metadata: Option<String>,
     provides: Provides,
+}
+
+fn document_of(a: &Artifact) -> Option<&String> {
+    a.metadata.as_ref().map(|m| &m.sha256)
 }
 
 /// What the releases of a catalog provide, by path below the author directory.
@@ -80,7 +88,8 @@ impl<'a> Source<'a> {
 
 impl Modules {
     /// The index of `catalog`, for each release from the first source that has it.
-    /// Otherwise the paths that none of them has.
+    /// Otherwise the paths that none of them has. The caller makes sure that these
+    /// agree with the metadata documents in the catalog.
     pub(crate) fn collect(catalog: &Catalog, sources: &[Source]) -> Result<Self, Vec<String>> {
         let mut new = Modules {
             modules_version: MODULES_VERSION,
@@ -99,6 +108,7 @@ impl Modules {
             };
             let release = Release {
                 sha256: a.sha256.clone(),
+                metadata: document_of(a).cloned(),
                 provides: provides.clone(),
             };
             releases.insert(file(&a.path).to_string(), release);
@@ -112,21 +122,31 @@ impl Modules {
 
     /// What this release is and provides, if the index is about the same bytes.
     pub fn get(&self, a: &Artifact) -> Option<(Kind, &Provides)> {
+        self.release(a).map(|(kind, r)| (kind, &r.provides))
+    }
+
+    /// Whether what this says agrees with the current metadata document, if there is
+    /// one.
+    pub(crate) fn is_checked(&self, a: &Artifact) -> bool {
+        self.release(a)
+            .is_some_and(|(_, r)| r.metadata.as_ref() == document_of(a))
+    }
+
+    fn release(&self, a: &Artifact) -> Option<(Kind, &Release)> {
         let file = file(&a.path);
         let patched = self.patched.get(file).map(|r| (Kind::Patched, r));
         patched
             .or_else(|| self.personal.get(file).map(|r| (Kind::Personal, r)))
             .filter(|(_, r)| r.sha256 == a.sha256)
-            .map(|(kind, r)| (kind, &r.provides))
     }
 
     /// Check that this has the releases of `catalog`, withdrawn ones too, with the
-    /// same bytes, and no others. Otherwise it belongs to another one, and must not be used.
+    /// same bytes and metadata documents, and no others. Otherwise it belongs to another one, and must not be used.
     pub fn check_complete(&self, catalog: &Catalog) -> Result<(), String> {
         for a in &catalog.artifacts {
-            if self.get(a).is_none() {
+            if !self.is_checked(a) {
                 return Err(format!(
-                    "the module index lacks {}, or has another archive",
+                    "the module index lacks {}, or has another archive or metadata document",
                     a.path
                 ));
             }
@@ -156,6 +176,11 @@ impl Modules {
         for (file, release) in new.patched.iter().chain(&new.personal) {
             if !manifest::valid_hex(&release.sha256, 64) {
                 p.push(format!("{file}: sha256 must be 64 lowercase hex digits"));
+            }
+            if let Some(m) = &release.metadata
+                && !manifest::valid_hex(m, 64)
+            {
+                p.push(format!("{file}: metadata must be 64 lowercase hex digits"));
             }
             manifest::check_provides(file, &release.provides, &mut p);
         }
@@ -356,6 +381,17 @@ mod tests {
                 .unwrap_err()
                 .contains("another archive")
         );
+        // Or another document, which it may contradict.
+        let mut c = catalog();
+        c.artifacts[1].metadata = Some(catalog::Metadata {
+            object: "x.json".into(),
+            sha256: "0".repeat(64),
+        });
+        assert!(!index.is_checked(&c.artifacts[1]));
+        index.check_complete(&c).unwrap_err();
+        let index = Modules::collect(&c, &[Source::Index(&index)]).unwrap();
+        index.check_complete(&c).unwrap();
+        assert_eq!(load(&index.entries(7, 0..0)).unwrap(), Some(index));
     }
 
     #[test]
@@ -372,6 +408,7 @@ mod tests {
             let provides = [(format!("Foo::Bar{i}"), Some("1.0".to_string()))].into();
             let release = Release {
                 sha256: "a".repeat(64),
+                metadata: None,
                 provides,
             };
             index
