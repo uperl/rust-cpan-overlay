@@ -7,6 +7,7 @@
 //! [`Modules::check_complete`].
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
@@ -21,21 +22,34 @@ pub const MODULES_VERSION: u32 = 1;
 /// Package name to version (`null` for `undef`), as in the manifest.
 pub type Provides = BTreeMap<String, Option<String>>;
 
+/// What one release provides. Its path isn't enough to know it by: the number of a
+/// catalog that was never finished can be used again, for other archives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Release {
+    /// That of the archive, as in the catalog.
+    sha256: String,
+    provides: Provides,
+}
+
 /// What the releases of a catalog provide, by path below the author directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Modules {
     modules_version: u32,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    patched: BTreeMap<String, Provides>,
+    patched: BTreeMap<String, Release>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    personal: BTreeMap<String, Provides>,
+    personal: BTreeMap<String, Release>,
 }
 
 /// Describes the parts, so that missing or mixed ones are noticed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Header {
+    /// The number of the first part. An index is replaced by one with other parts,
+    /// so that the old one can be read until the header changes.
+    first: usize,
     parts: usize,
     /// SHA-256 of the joined parts.
     sha256: String,
@@ -59,7 +73,7 @@ impl<'a> Source<'a> {
             Source::Document(d) => {
                 (d.path == a.path && d.sha256 == a.sha256).then_some((d.kind, &d.provides))
             }
-            Source::Index(m) => m.get(&a.path),
+            Source::Index(m) => m.get(a),
         }
     }
 }
@@ -83,7 +97,11 @@ impl Modules {
                 Kind::Patched => &mut new.patched,
                 Kind::Personal => &mut new.personal,
             };
-            releases.insert(file(&a.path).to_string(), provides.clone());
+            let release = Release {
+                sha256: a.sha256.clone(),
+                provides: provides.clone(),
+            };
+            releases.insert(file(&a.path).to_string(), release);
         }
         if missing.is_empty() {
             Ok(new)
@@ -92,20 +110,25 @@ impl Modules {
         }
     }
 
-    /// What the release at this path, relative to `authors/id/`, is and provides.
-    /// The path must be from the catalog that this index belongs to.
-    pub fn get(&self, path: &str) -> Option<(Kind, &Provides)> {
-        let file = file(path);
-        let patched = self.patched.get(file).map(|p| (Kind::Patched, p));
-        patched.or_else(|| self.personal.get(file).map(|p| (Kind::Personal, p)))
+    /// What this release is and provides, if the index is about the same bytes.
+    pub fn get(&self, a: &Artifact) -> Option<(Kind, &Provides)> {
+        let file = file(&a.path);
+        let patched = self.patched.get(file).map(|r| (Kind::Patched, r));
+        patched
+            .or_else(|| self.personal.get(file).map(|r| (Kind::Personal, r)))
+            .filter(|(_, r)| r.sha256 == a.sha256)
+            .map(|(kind, r)| (kind, &r.provides))
     }
 
-    /// Check that this has the releases of `catalog`, withdrawn ones too, and no
-    /// others. Otherwise it belongs to another one, and must not be used.
+    /// Check that this has the releases of `catalog`, withdrawn ones too, with the
+    /// same bytes, and no others. Otherwise it belongs to another one, and must not be used.
     pub fn check_complete(&self, catalog: &Catalog) -> Result<(), String> {
         for a in &catalog.artifacts {
-            if self.get(&a.path).is_none() {
-                return Err(format!("the module index lacks {}", a.path));
+            if self.get(a).is_none() {
+                return Err(format!(
+                    "the module index lacks {}, or has another archive",
+                    a.path
+                ));
             }
         }
         // Each has a place of its own, so if there are as many, these are the same.
@@ -130,8 +153,11 @@ impl Modules {
         }
         let new: Modules = serde_json::from_value(raw).map_err(|e| e.to_string())?;
         let mut p = Vec::new();
-        for (file, provides) in new.patched.iter().chain(&new.personal) {
-            manifest::check_provides(file, provides, &mut p);
+        for (file, release) in new.patched.iter().chain(&new.personal) {
+            if !manifest::valid_hex(&release.sha256, 64) {
+                p.push(format!("{file}: sha256 must be 64 lowercase hex digits"));
+            }
+            manifest::check_provides(file, &release.provides, &mut p);
         }
         if let Some(both) = new.patched.keys().find(|f| new.personal.contains_key(*f)) {
             p.push(format!("{both} is both patched and personal"));
@@ -143,20 +169,27 @@ impl Modules {
         }
     }
 
-    /// The settings that store this as the index of catalog `number`. The header is
-    /// the last one, so that there is an index only when it is complete.
-    pub(crate) fn entries(&self, number: u32) -> Vec<(String, String)> {
+    /// The settings that store this as the index of catalog `number`, with parts that
+    /// are not in `used`. The header is the last one, so that it only refers to an
+    /// index that is complete.
+    pub(crate) fn entries(&self, number: u32, used: Range<usize>) -> Vec<(String, String)> {
         let json = serde_json::to_string(self).expect("only strings as keys");
         let json = catalog::to_ascii(&json);
         let parts = catalog::split(&json);
+        let first = if parts.len() <= used.start {
+            0
+        } else {
+            used.end
+        };
         let header = Header {
+            first,
             parts: parts.len(),
             sha256: sha256_hex(json.as_bytes()),
         };
         let header = serde_json::to_string(&header).expect("no maps");
         let parts = parts.into_iter().enumerate();
         parts
-            .map(|(i, part)| (part_key(number, i), part))
+            .map(|(i, part)| (part_key(number, first + i), part))
             .chain([(header_key(number), header)])
             .collect()
     }
@@ -167,6 +200,14 @@ impl Modules {
         number: u32,
         get: impl Fn(&str) -> Result<Option<String>, E>,
     ) -> Result<Option<Self>, String> {
+        Ok(Self::load_stored(number, get)?.map(|(index, _)| index))
+    }
+
+    /// The same, and which parts it has.
+    pub(crate) fn load_stored<E: std::fmt::Display>(
+        number: u32,
+        get: impl Fn(&str) -> Result<Option<String>, E>,
+    ) -> Result<Option<(Self, Range<usize>)>, String> {
         let read = |key: &str| get(key).map_err(|e| format!("can't read {key}: {e}"));
         let key = header_key(number);
         let Some(header) = read(&key)? else {
@@ -177,7 +218,10 @@ impl Modules {
         if !(1..=MAX_PARTS).contains(&header.parts) {
             return Err(format!("{key}: there can't be {} parts", header.parts));
         }
-        let parts = (0..header.parts)
+        let end = header.first.checked_add(header.parts);
+        let range = header.first..end.ok_or_else(|| format!("{key}: invalid first part"))?;
+        let parts = range
+            .clone()
             .map(|i| {
                 let key = part_key(number, i);
                 read(&key)?.ok_or_else(|| format!("{key} is missing"))
@@ -185,7 +229,7 @@ impl Modules {
             .collect::<Result<Vec<_>, _>>()?;
         catalog::join(&parts, header.parts, &header.sha256)
             .and_then(|json| Self::from_json(&json))
-            .map(Some)
+            .map(|index| Some((index, range)))
             .map_err(|e| format!("{key}: {e}"))
     }
 
@@ -208,7 +252,7 @@ pub fn header_key(number: u32) -> String {
     format!("modules_{number}")
 }
 
-/// The key of part `index`, from 0.
+/// The key of part `index`. The header says which ones there are.
 pub fn part_key(number: u32, index: usize) -> String {
     format!("modules_{number}_{index}")
 }
@@ -250,17 +294,20 @@ mod tests {
         index.check_complete(&catalog()).unwrap();
         assert_eq!(index.len(), 2);
         for d in manifest.releases() {
-            assert_eq!(index.get(&d.path), Some((d.kind, &d.provides)));
+            let a = catalog().artifact_by_path(&d.path).unwrap().clone();
+            assert_eq!(index.get(&a), Some((d.kind, &d.provides)));
         }
-        assert_eq!(index.get("L/LO/LOCAL/Nope-1.0.tar.gz"), None);
+        let mut a = catalog().artifacts[0].clone();
+        a.path = "L/LO/LOCAL/Nope-1.0.tar.gz".into();
+        assert_eq!(index.get(&a), None);
     }
 
     #[test]
     fn the_first_source_counts() {
         let (c, m) = (catalog(), manifest());
         let mut other = sample();
-        for provides in other.personal.values_mut() {
-            provides.insert("Other".into(), None);
+        for release in other.personal.values_mut() {
+            release.provides.insert("Other".into(), None);
         }
         let of = |sources: &[Source]| Modules::collect(&c, sources).unwrap();
         assert_eq!(of(&[Source::Index(&other), Source::Manifest(&m)]), other);
@@ -282,6 +329,8 @@ mod tests {
         c.artifacts.pop();
         c.artifacts[1].sha256 = "0".repeat(64);
         Modules::collect(&c, &[Source::Manifest(&m)]).unwrap_err();
+        let missing = Modules::collect(&c, &[Source::Index(&sample())]).unwrap_err();
+        assert_eq!(missing, [c.artifacts[1].path.clone()]);
     }
 
     #[test]
@@ -298,27 +347,51 @@ mod tests {
         let mut c = catalog();
         c.artifacts[0].path = "L/LO/LOCAL/Old-1.0.tar.gz".into();
         assert!(index.check_complete(&c).unwrap_err().contains("lacks L/LO"));
+        // The same names, but other archives.
+        let mut c = catalog();
+        c.artifacts[1].sha256 = "0".repeat(64);
+        assert!(
+            index
+                .check_complete(&c)
+                .unwrap_err()
+                .contains("another archive")
+        );
     }
 
     #[test]
     fn is_stored_and_loaded() {
         let mut index = sample();
-        assert_eq!(load(&index.entries(7)).unwrap().as_ref(), Some(&index));
+        assert_eq!(
+            load(&index.entries(7, 0..0)).unwrap().as_ref(),
+            Some(&index)
+        );
         // Another catalog's.
-        assert_eq!(load(&index.entries(8)).unwrap(), None);
+        assert_eq!(load(&index.entries(8, 0..0)).unwrap(), None);
 
         for i in 0..400 {
             let provides = [(format!("Foo::Bar{i}"), Some("1.0".to_string()))].into();
+            let release = Release {
+                sha256: "a".repeat(64),
+                provides,
+            };
             index
                 .patched
-                .insert(format!("Foo-Bar{i}-1.0.tar.gz"), provides);
+                .insert(format!("Foo-Bar{i}-1.0.tar.gz"), release);
         }
-        let entries = index.entries(7);
+        let entries = index.entries(7, 0..0);
         assert!(entries.len() > 3);
         assert_eq!(entries.last().unwrap().0, "modules_7");
         assert!(entries.iter().all(|e| numbered(&e.0) == Some(7)));
         assert!(entries.iter().all(|e| e.1.len() <= catalog::MAX_PART_LEN));
-        assert_eq!(load(&entries).unwrap(), Some(index));
+        assert_eq!(load(&entries).unwrap().as_ref(), Some(&index));
+
+        // Next to another one, before or after that.
+        let parts = entries.len() - 1;
+        for (used, first) in [(0..2, 2), (1..3, 3), (parts..parts + 1, 0)] {
+            let beside = index.entries(7, used);
+            assert_eq!(beside[0].0, part_key(7, first));
+            assert_eq!(load(&beside).unwrap().as_ref(), Some(&index));
+        }
 
         // Without the header, it was interrupted.
         assert_eq!(load(&entries[..entries.len() - 1]).unwrap(), None);
@@ -331,14 +404,19 @@ mod tests {
         mixed[0].1 = mixed[1].1.clone();
         assert!(load(&mixed).unwrap_err().contains("the header says"));
         let mut many = entries;
-        many.last_mut().unwrap().1 = json!({"parts": 1_000_000, "sha256": "x"}).to_string();
+        many.last_mut().unwrap().1 =
+            json!({"first": 0, "parts": 1_000_000, "sha256": "x"}).to_string();
         assert!(load(&many).unwrap_err().contains("can't be 1000000 parts"));
+        many.last_mut().unwrap().1 =
+            json!({"first": usize::MAX, "parts": 1, "sha256": "x"}).to_string();
+        assert!(load(&many).unwrap_err().contains("invalid first part"));
     }
 
     #[test]
     fn invalid_ones_are_rejected() {
         let valid = serde_json::to_value(sample()).unwrap();
         Modules::from_json(&valid.to_string()).unwrap();
+        let release = |provides| json!({"sha256": "0".repeat(64), "provides": provides});
         let change = |f: &dyn Fn(&mut Value)| {
             let mut v = valid.clone();
             f(&mut v);
@@ -347,10 +425,23 @@ mod tests {
         for (err, want) in [
             (change(&|v| v["modules_version"] = 2.into()), "unsupported"),
             (change(&|v| v["surprise"] = 2.into()), "unknown field"),
-            (change(&|v| v["patched"]["X"] = json!({})), "at least one"),
             (
-                change(&|v| v["patched"]["X"] = json!({"no good": null})),
+                change(&|v| v["patched"]["X"] = release(json!({}))),
+                "at least one",
+            ),
+            (
+                change(&|v| v["patched"]["X"] = release(json!({"no good": null}))),
                 "invalid package name",
+            ),
+            (
+                change(&|v| {
+                    v["patched"]["X"] = json!({"sha256": "A", "provides": {"A": null}});
+                }),
+                "64 lowercase hex",
+            ),
+            (
+                change(&|v| v["patched"]["X"] = json!({"provides": {"A": null}})),
+                "missing field `sha256`",
             ),
             (
                 change(&|v| v["patched"] = v["personal"].clone()),

@@ -151,8 +151,9 @@ pub fn publish(env: &impl Environment, new: &Publication) -> Result<(), Vec<Stri
         documents: &[],
     };
     let needed = publish::documents_needed(&state, &change);
-    let mut documents = read_documents(env, catalog, needed.new)?;
-    match read_documents(env, catalog, needed.only_record) {
+    let of = catalog.or(state.catalog.as_ref());
+    let mut documents = read_documents(env, of, needed.must_agree)?;
+    match read_documents(env, of, needed.for_index) {
         Ok(more) => documents.extend(more),
         // A withdrawal must not depend on that.
         Err(problems) => {
@@ -237,14 +238,7 @@ pub fn publish(env: &impl Environment, new: &Publication) -> Result<(), Vec<Stri
         if stored(&now, *number)? != *catalog {
             return Err(one(format!("catalog {number} is not what was written")));
         }
-        // What archives need must not wait for this, such as a withdrawal, so a
-        // failure is no reason to stop.
-        if let Err(problems) = modules::write(env, *number, checked.modules.as_ref()) {
-            for p in problems {
-                env.say(&format!("warning: module index: {p}"));
-            }
-            env.say("the catalog has no module index; use the index command afterwards");
-        }
+        modules::write_if_possible(env, *number, checked.modules.as_ref());
         pointers.check(&env.list().map_err(one)?)?;
         let value = number.to_string();
         if state.number == 0 {

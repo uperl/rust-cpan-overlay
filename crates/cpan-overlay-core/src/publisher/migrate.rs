@@ -3,8 +3,8 @@
 //! `docs/HISTORICAL-ARTIFACTS.md`.
 
 use super::{
-    Entries, Environment, Pointers, Publication, any_number, create, create_all, located, numbered,
-    one, prepare, stored, unfinished, update,
+    Entries, Environment, Pointers, Publication, any_number, create, create_all, located, modules,
+    numbered, one, prepare, stored, unfinished, update,
 };
 use crate::catalog::{self, Catalog};
 use crate::manifest::{self, ACTIVE_KEY, Manifest};
@@ -275,38 +275,54 @@ pub fn init(
     // Nothing is served before `active` is there.
     let mut entries: Entries = vec![(catalog::MODE_KEY.into(), "required".into())];
     entries.extend(parts);
-    entries.extend(index.entries(1));
     entries.push((catalog::POINTER_KEY.into(), "1".into()));
     entries.extend(manifest);
-    entries.push((ACTIVE_KEY.into(), generation.into()));
+    let active = (ACTIVE_KEY.to_string(), generation.to_string());
+    let mut all = entries.clone();
+    all.extend(index.entries(1, 0..0));
+    all.push(active.clone());
 
     let settings = env.list().map_err(one)?;
     let other = |k: &&String| {
         (k.starts_with("manifest_")
             || any_number(k).is_some()
             || [ACTIVE_KEY, catalog::MODE_KEY, catalog::POINTER_KEY].contains(&k.as_str()))
-            && !entries.iter().any(|(new, _)| new == *k)
+            && !all.iter().any(|(new, _)| new == *k)
     };
     if let Some(key) = settings.0.keys().find(other) {
         return Err(one(format!(
             "this is not a new overlay: there is {key} already"
         )));
     }
-    unfinished(&settings, &entries, false, resume).map_err(one)?;
-    let mut keys = settings.clone();
-    keys.0.extend(entries.iter().cloned());
-    if keys.0.len() > catalog::MAX_ENTRIES {
+    unfinished(&settings, &all, false, resume).map_err(one)?;
+    let count = |new: &Entries| {
+        let mut keys = settings.clone();
+        keys.0.extend(new.iter().cloned());
+        keys.0.len()
+    };
+    // Only the index can be left out.
+    let fits = count(&all) <= catalog::MAX_ENTRIES;
+    let needed: Entries = entries.iter().cloned().chain([active.clone()]).collect();
+    if count(&needed) > catalog::MAX_ENTRIES {
         return Err(one(format!(
             "this needs {} Config Store entries, but the limit is {}",
-            keys.0.len(),
+            count(&needed),
             catalog::MAX_ENTRIES
         )));
+    }
+
+    if !fits {
+        env.say(
+            "note: the catalog gets no module index: it doesn't fit into the Config Store; make \
+             space and use the index command afterwards",
+        );
     }
 
     env.say(&format!("verifying {} artifacts", catalog.artifacts.len()));
     env.verify(&catalog)?;
     if !confirmed {
-        env.say(&format!("would write {} settings", entries.len()));
+        let number = if fits { all.len() } else { needed.len() };
+        env.say(&format!("would write {number} settings"));
         return Ok(());
     }
     env.back_up(&settings).map_err(one)?;
@@ -315,6 +331,14 @@ pub fn init(
     let written = Manifest::load(generation, |key| now.get(key)).map_err(one)?;
     if stored(&now, 1)? != catalog || written.1 != json {
         return Err(one("the settings are not what was written"));
+    }
+    if fits {
+        modules::write_if_possible(env, 1, Some(&index));
+    }
+    create_all(env, &settings, &vec![active], resume)?;
+    let now = env.list().map_err(one)?;
+    if now.0.get(ACTIVE_KEY).map(String::as_str) != Some(generation) {
+        return Err(one(format!("{ACTIVE_KEY} is not what was written")));
     }
     env.say(&format!("generation {generation} is active"));
     Ok(())

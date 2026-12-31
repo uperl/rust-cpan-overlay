@@ -335,23 +335,31 @@ it is personal or patched. The catalog doesn't say, and the manifests that did m
 {
   "modules_version": 1,
   "patched": {
-    "Foo-Bar-1.2401.tar.gz": {"Foo::Bar": "1.2401", "Foo::Bar::Util": null}
+    "Foo-Bar-1.2401.tar.gz": {
+      "sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+      "provides": {"Foo::Bar": "1.2401", "Foo::Bar::Util": null}
+    }
   },
   "personal": {
-    "Personal-Tools-0.01.tar.gz": {"Personal::Tools": "0.01"}
+    "Personal-Tools-0.01.tar.gz": {
+      "sha256": "fcde2b2edba56bf408601fb721fe9b5c338d10ee429ea04fae5511b68fbf8fb9",
+      "provides": {"Personal::Tools": "0.01"}
+    }
   }
 }
 ```
 
-It is stored like the catalog: `modules_<N>` is a header with the number of parts and
-the SHA-256, and `modules_<N>_0` … are the parts, for catalog N.
+It is stored like the catalog: `modules_<N>` is a header with the first part, the number of parts
+and the SHA-256, and `modules_<N>_<i>` are the parts, for catalog N.
 
 - **Written before the switch to catalog N**, so one pointer selects both. A catalog that
   has none can get one later without a new generation, with `catalog index`. The header is written
-  last, and deleted first when an index is replaced, so that there is none while it is incomplete.
+  last, so that there is none while it is incomplete. A correction is written to other parts, and
+  then the header changes: the old index may be the only record of some release, so it stays until
+  the new one is complete.
 - **Never in the way.** Archives don't need it, so if it can't be written, or doesn't fit into the
   Config Store, the catalog is published without it, with a warning. Otherwise it could delay a
-  withdrawal.
+  withdrawal. A new overlay can also be set up without it.
 - **Separate keys, not part of the catalog.** Archive requests don't read it. Older builds
   ignore it, and it is safe for them to do so. A new field in the catalog's header would make
   them answer 503.
@@ -364,15 +372,20 @@ the SHA-256, and `modules_<N>_0` … are the parts, for catalog N.
   accepts an older manifest or a metadata document that knows.
 - **It can be corrected**, unlike a metadata document, and a correction lasts, because the index
   comes before manifests that aren't active. A document that contradicts the new or active manifest
-  is refused when it is published, and `catalog index` compares all of them.
-- **A reader has to check that it fits** the catalog, with the same releases. The publishing tool of
-  0.4.0 doesn't know the index, and could leave one behind when it discards a catalog.
+  is refused when it is published. So is a manifest, new or old, that says something else about a
+  release than what is known, if its published document doesn't agree or can't be read. Documents
+  of releases that stay the same are not read, so they can't stop a withdrawal. `catalog index`
+  compares all of them.
+- **A reader has to check that it fits** the catalog, with the same releases and the same SHA-256 for
+  each. The publishing tool of 0.4.0 doesn't know the index, and could leave one behind when it
+  discards a catalog, and then use the number for other archives. For the same reason, an earlier
+  index only counts for an archive with the same SHA-256.
 - **Withdrawn releases stay in it**, only so that their names stay private. The catalog says that
   they are withdrawn, and they are never an answer.
 
-**Size:** the 11 releases with 27 packages of a real overlay take 995 bytes, or about 90 for
-each release. 700 releases, the most that a catalog is meant for, would take about 63 kB, or 8
-values and a header.
+**Size:** the 11 releases with 27 packages of a real overlay take about 2 kB, or 180 bytes for
+each release, of which the SHA-256 is almost half. 700 releases, the most that a catalog is meant
+for, would take about 126 kB, or 16 values and a header, and twice that while it is corrected.
 
 Alternatives considered:
 

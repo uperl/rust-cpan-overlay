@@ -11,7 +11,7 @@ use std::convert::Infallible;
 use serde::Deserialize;
 
 use crate::catalog::{self, Artifact, CATALOG_VERSION, Catalog};
-use crate::manifest::{self, ACTIVE_KEY, Backend, Backends, Distribution, Manifest, Origins};
+use crate::manifest::{self, ACTIVE_KEY, Backend, Backends, Distribution, Kind, Manifest, Origins};
 use crate::modules::{self, Modules};
 use crate::mount::{self, Prefix};
 use crate::published::{self, CatalogMode};
@@ -232,7 +232,7 @@ impl State {
             keys.extend((0..packed.parts.len()).map(|i| catalog::part_key(number, i)));
         }
         if let Some(modules) = modules {
-            let entries = modules.entries(self.number.saturating_add(1));
+            let entries = modules.entries(self.number.saturating_add(1), 0..0);
             keys.extend(entries.into_iter().map(|(key, _)| key));
         }
         // As if the name were new, even if some of it is there already.
@@ -264,6 +264,31 @@ impl State {
             .chain(self.modules.values().rev().map(modules::Source::Index))
             .chain(generations.map(modules::Source::Manifest))
             .collect()
+    }
+
+    /// What is known about a release. The other generations don't count: these may
+    /// have been corrected since.
+    fn known(&self, a: &Artifact) -> Option<(Kind, &modules::Provides)> {
+        let active = self.manifests.get(&self.active);
+        let indexes = self.modules.values().rev().map(modules::Source::Index);
+        active
+            .map(modules::Source::Manifest)
+            .into_iter()
+            .chain(indexes)
+            .find_map(|s| s.get(a))
+    }
+
+    /// Whether the catalog doesn't have this metadata document yet.
+    fn is_new_document(&self, a: &Artifact) -> bool {
+        let old = self.catalog.as_ref();
+        let old = old.and_then(|c| c.artifact_by_path(&a.path));
+        a.metadata.is_some() && old.is_none_or(|old| old.metadata != a.metadata)
+    }
+
+    /// Whether `manifest` says something else about a release than what is known.
+    fn is_redescribed(&self, a: &Artifact, manifest: Option<&Manifest>) -> bool {
+        let says = manifest.and_then(|m| modules::Source::Manifest(m).get(a));
+        says.is_some() && says != self.known(a)
     }
 
     /// All generations, the active one first and then the newest, as far as
@@ -580,26 +605,28 @@ fn check_entries(entries: usize, state: &State) -> Option<String> {
     })
 }
 
-/// The artifacts of a new catalog whose metadata documents have to be read.
+/// The artifacts whose metadata documents have to be read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DocumentsNeeded {
-    /// With a new document, which has to agree with the manifest.
-    pub new: Vec<Artifact>,
-    /// That nothing else describes. Only the module index needs these.
-    pub only_record: Vec<Artifact>,
+    /// With a new document, or one that the new manifest may contradict. They have
+    /// to agree, because a document can't be corrected.
+    pub must_agree: Vec<Artifact>,
+    /// That nothing else describes reliably. Only the module index needs these.
+    pub for_index: Vec<Artifact>,
 }
 
 pub fn documents_needed(state: &State, change: &Change) -> DocumentsNeeded {
-    let sources = state.sources(change.manifest);
-    let artifacts = change.catalog.map_or(&[][..], |c| &c.artifacts);
+    let catalog = change.catalog.or(state.catalog.as_ref());
+    let artifacts = catalog.map_or(&[][..], |c| &c.artifacts);
     let mut needed = DocumentsNeeded::default();
     for a in artifacts.iter().filter(|a| a.metadata.is_some()) {
-        let old = state.catalog.as_ref();
-        let old = old.and_then(|c| c.artifact_by_path(&a.path));
-        if old.is_none_or(|old| old.metadata != a.metadata) {
-            needed.new.push(a.clone());
-        } else if sources.iter().all(|s| s.get(a).is_none()) {
-            needed.only_record.push(a.clone());
+        let known = state.known(a);
+        // An older tool may have activated a manifest that contradicts it.
+        let doubtful = || state.index().is_some_and(|i| i.get(a) != known);
+        if state.is_new_document(a) || state.is_redescribed(a, change.manifest) {
+            needed.must_agree.push(a.clone());
+        } else if change.catalog.is_some() && (known.is_none() || doubtful()) {
+            needed.for_index.push(a.clone());
         }
     }
     needed
@@ -607,7 +634,7 @@ pub fn documents_needed(state: &State, change: &Change) -> DocumentsNeeded {
 
 /// Whether documents describe releases as these manifests do.
 pub(crate) fn against_documents<'a>(
-    documents: &[Document],
+    documents: &[&Document],
     manifests: impl IntoIterator<Item = &'a Manifest>,
 ) -> Vec<String> {
     let mut p = Vec::new();
@@ -685,13 +712,22 @@ fn check_rules(state: &State, change: &Change) -> Checked {
         }
         // Whether it can be stored at all. The number doesn't matter for that.
         p.extend(new.pack(1, None).err().map(problems).unwrap_or_default());
-        let active = state.manifests.get(&state.active);
-        p.extend(against_documents(
-            change.documents,
-            active.into_iter().chain(change.manifest),
-        ));
     }
     let catalog = change.catalog.or(state.catalog.as_ref());
+    let documents = |which: &dyn Fn(&Artifact) -> bool| -> Vec<&Document> {
+        let artifact = |d: &Document| catalog.and_then(|c| c.artifact_by_path(&d.path));
+        let all = change.documents.iter();
+        all.filter(|d| artifact(d).is_some_and(which)).collect()
+    };
+    let new = documents(&|a| state.is_new_document(a));
+    // The active manifest may be what the new one corrects.
+    let old = documents(&|a| !state.is_new_document(a) && state.is_redescribed(a, change.manifest));
+    let active = state.manifests.get(&state.active);
+    p.extend(against_documents(
+        &new,
+        active.into_iter().chain(change.manifest),
+    ));
+    p.extend(against_documents(&old, change.manifest));
     match (state.mode, catalog) {
         (CatalogMode::Required, None) => p.push(format!(
             "there is no catalog, but {} is not legacy",
@@ -765,7 +801,7 @@ fn index_note(state: &State, manifest: Option<&Manifest>) -> Option<String> {
     };
     let manifest = manifest.or_else(|| state.manifests.get(&state.active))?;
     let source = modules::Source::Manifest(manifest);
-    let differs = |a: &&Artifact| source.get(a).is_some_and(|m| index.get(&a.path) != Some(m));
+    let differs = |a: &&Artifact| source.get(a).is_some_and(|m| index.get(a) != Some(m));
     let a = catalog.artifacts.iter().find(differs)?;
     Some(format!(
         "the module index doesn't have what the manifest says about {}; the index command \
@@ -1007,7 +1043,7 @@ mod tests {
         }
         let state = State::load(s, &[]).unwrap();
         if let Ok(index) = Modules::collect(catalog, &state.sources(None)) {
-            s.0.extend(index.entries(1));
+            s.0.extend(index.entries(1, 0..0));
         }
     }
 

@@ -500,6 +500,12 @@ fn run(args: &[String]) -> Result<String, Problems> {
     };
     let checked = publish::check(&state, &change);
     notes(&checked.notes);
+    for a in publish::documents_needed(&state, &change).must_agree {
+        eprintln!(
+            "note: {}: only publish compares its metadata document with the manifest",
+            a.path
+        );
+    }
     if !checked.problems.is_empty() {
         return Err(checked.problems);
     }

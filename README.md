@@ -230,7 +230,10 @@ manifests, for example from a backup, or metadata documents:
 catalog index --manifest old-manifest.json --backup backups --yes <store-id>
 ```
 
-This also corrects the index, if it is wrong about a release that isn't active any more.
+This also corrects the index, if it is wrong about a release that isn't active any more. The old
+index stays until the new one is complete, so this can be interrupted and repeated.
+
+If a release has a metadata document, a later manifest can't give it another kind or other packages.
 
 #### Withdrawing an archive
 

@@ -651,10 +651,11 @@ def module_index(store):
     if key not in s:
         return None
     header = json.loads(s[key])
-    text = "".join(s[f"{key}_{i}"] for i in range(header["parts"]))
+    text = "".join(s[f"{key}_{i}"] for i in range(header["first"], header["first"] + header["parts"]))
     assert sha256(text) == header["sha256"]
     index = json.loads(text)
-    return {**index.get("patched", {}), **index.get("personal", {})}
+    all = {**index.get("patched", {}), **index.get("personal", {})}
+    return {file: release["provides"] for file, release in all.items()}
 
 
 @test
