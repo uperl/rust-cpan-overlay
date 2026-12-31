@@ -196,17 +196,29 @@ impl Document {
 /// with an operator and a version each, separated by commas. Whatever this accepts,
 /// `CPAN::Meta::Requirements` does too.
 pub fn valid_range(range: &str) -> bool {
+    clauses(range).is_some()
+}
+
+/// The clauses of a [valid](valid_range) range, each with its operator, or `""`.
+pub(crate) fn clauses(range: &str) -> Option<Vec<(&'static str, &str)>> {
     // Perl allows white space everywhere but there.
-    let end = !range.ends_with(char::is_whitespace);
-    end && range.split(',').all(|clause| {
-        let clause = clause.trim();
-        let version = ["<=", ">=", "==", "!=", "<", ">"]
-            .iter()
-            .find_map(|op| clause.strip_prefix(op))
-            .unwrap_or(clause)
-            .trim_start();
-        valid_version(version)
-    })
+    if range.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let clause = |clause: &'_ str| -> (&'static str, usize) {
+        let ops = ["<=", ">=", "==", "!=", "<", ">"];
+        let op = ops.into_iter().find(|op| clause.starts_with(op));
+        (op.unwrap_or(""), op.map_or(0, str::len))
+    };
+    range
+        .split(',')
+        .map(|text| {
+            let text = text.trim();
+            let (op, len) = clause(text);
+            let version = text[len..].trim_start();
+            valid_version(version).then_some((op, version))
+        })
+        .collect()
 }
 
 /// Whether Perl accepts this version, as the "lax" rules of `version.pm` say.

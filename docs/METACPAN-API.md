@@ -1,7 +1,7 @@
 # MetaCPAN-compatible API — Design Proposal
 
 **Issues:** [#18](https://github.com/uperl/rust-cpan-overlay/issues/18), and the module index of [#24](https://github.com/uperl/rust-cpan-overlay/issues/24)  
-**Status:** Accepted; the module index of section 7 is implemented, the API is not  
+**Status:** Accepted; the module index of section 7 is implemented, and the rules of section 5, but nothing uses them yet  
 **Date:** 2026-12-30
 
 ## 1. Problem
@@ -146,7 +146,8 @@ release or MetaCPAN has the module too. A module that is gone, or that only the 
 a 404.
 
 "Highest" is about the version *of the module*. If those are equal, a `LOCAL` release wins over a
-public one, the active one over the history, and then the higher release version.
+public one, the active one over the history, and then the higher release version. Between public
+ones, MetaCPAN's order decides, so that all queries give the same.
 
 **Examples.** Public Foo-Bar 1.24 and 1.25; `LOCAL` 1.2401 and 1.2402. All have `Foo::Bar`, with
 the version of the release:
@@ -210,7 +211,9 @@ MetaCPAN does the same.
 
 A module without a version (`undef`) counts as 0. Versions are compared as Perl does,
 and ranges are parsed by the rules that metadata documents already use, after
-undoing the `===` problem. An invalid one is a 400.
+undoing the `===` problem. An invalid one is a 400. An empty one and `0` are no version, as on
+MetaCPAN. Several clauses are combined before MetaCPAN gets them: it doesn't understand `==` together
+with others, and only considers the last of several with the same operator.
 
 ### 5.3 The others
 
@@ -431,7 +434,7 @@ MetaCPAN.
   the suppressed packages are now, separately for each manifest and module index. If it isn't
   cached, the index is built first, as it is for a mirror client.
 - **Config Store:** 500 entries, and 100 on trial accounts. During a switch, two module
-  indexes need at least 4 entries, or 18 with 700 releases.
+  indexes need at least 4 entries, or 34 with 700 releases.
 - **Load on MetaCPAN:** about as much as if the clients asked it directly. Answers aren't
   cached at first. The overlay says who it is in `User-Agent`, but not whose.
 
