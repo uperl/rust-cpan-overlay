@@ -287,10 +287,18 @@ manifest, which also needs `site.public_url`:
 ```
 
 Link the backend to the Fastly service first, and deploy a build that knows the setting: older ones reject the
-manifest, and then answer everything with 503. The overlay also needs a catalog with a
-[module index](#the-module-index). Without that it can't tell which names are private, so it answers
-503 instead of asking MetaCPAN. To go back to an older build, first activate a manifest without `metacpan`,
-and wait 5 minutes.
+manifest, and then answer everything with 503.
+
+The overlay also needs a catalog, with `catalog_mode` set to `required`
+(see [Starting to use the catalog](#starting-to-use-the-catalog)), and a usable [module index](#the-module-index).
+Without the index it can't tell which names are private, so it answers 503 instead of asking MetaCPAN. To check
+that before you publish the manifest, run `catalog index <store-id>`. Without `--yes` it changes nothing, and says
+whether the index is right already.
+
+To go back to a build that knows the catalog, but not `metacpan` (0.3.0 or 0.4.0), first activate a manifest without
+`metacpan`, and wait 5 minutes. That isn't enough for older builds, which don't know the catalog: never go back to
+those after a [withdrawal](#withdrawing-an-archive) or [storage move](#moving-archives-to-other-storage), because
+they ignore both.
 
 These are supported. `version` can be like `1.2`, `==1.2` or `>=1.2,<2`, and `dev=1` allows developer releases:
 
