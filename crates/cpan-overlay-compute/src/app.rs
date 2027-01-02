@@ -1,6 +1,8 @@
 //! Fastly Compute adapter: configuration from Config Store, artifacts from
 //! HTTP backends or KV, merged index cached in the Fastly cache.
 
+#![deny(clippy::print_stderr)] // See `log!`.
+
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -20,6 +22,19 @@ use fastly::backend::{Backend as FastlyBackend, BackendCreationError};
 use fastly::cache::{core as cache_core, simple as cache};
 use fastly::http::{Method, StatusCode, header};
 use fastly::{Body, ConfigStore, KVStore, Request, Response};
+
+/// Like `eprintln!`, which writes each piece on its own. Fastly makes a message of each.
+macro_rules! log {
+    ($($arg:tt)*) => {
+        log_line(format!($($arg)*))
+    };
+}
+
+fn log_line(mut line: String) {
+    line.push('\n');
+    // There is nowhere else to report a failure.
+    let _ = std::io::stderr().write_all(line.as_bytes());
+}
 
 /// Config Store holding the manifest and catalog generations.
 const CONFIG_STORE: &str = "cpan_overlay";
@@ -77,7 +92,7 @@ pub fn handle(mut req: Request) -> Response {
     let config = match load_config() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("configuration unavailable: {e}");
+            log!("configuration unavailable: {e}");
             return text(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "overlay configuration is unavailable\n",
@@ -135,7 +150,7 @@ pub fn handle(mut req: Request) -> Response {
     if INDEX_NEEDED.load(Ordering::Relaxed) {
         // It is never given back, so this is the most that the request used.
         let used = core::arch::wasm32::memory_size(0) / 16;
-        eprintln!("this request, with a new index, used {used} MiB of memory");
+        log!("this request, with a new index, used {used} MiB of memory");
     }
     resp
 }
@@ -219,7 +234,7 @@ fn store_built(index_key: &str, built: Built, ttl: Duration) {
     if !built.suppressed.is_empty() {
         match serde_json::to_vec(&built.suppressed) {
             Ok(json) => store(&suppressed_key(index_key), &json, LAST_KNOWN_GOOD_TTL),
-            Err(e) => eprintln!("cannot encode suppressed packages: {e}"),
+            Err(e) => log!("cannot encode suppressed packages: {e}"),
         }
     }
     if let Some((key, json)) = built.names {
@@ -252,10 +267,10 @@ fn serve_index(config: &Config, req: &Request, compressed: bool) -> Response {
         Ok(Some(body)) => body.into_bytes(),
         Ok(None) => unreachable!("closure returns a value"),
         Err(e) => {
-            eprintln!("merged index unavailable: {e}");
+            log!("merged index unavailable: {e}");
             match cache::get(last_known_good(&key)) {
                 Ok(Some(body)) => {
-                    eprintln!("serving last-known-good index");
+                    log!("serving last-known-good index");
                     body.into_bytes()
                 }
                 _ => {
@@ -300,7 +315,7 @@ fn serve_index(config: &Config, req: &Request, compressed: bool) -> Response {
     let len = match len {
         Ok(len) => len,
         Err(e) => {
-            eprintln!("cannot read cached index: {e}");
+            log!("cannot read cached index: {e}");
             return text(StatusCode::INTERNAL_SERVER_ERROR, "corrupt cached index\n");
         }
     };
@@ -363,7 +378,7 @@ fn build_index(config: &Config, stored: Option<&metacpan::Stored>) -> Result<Bui
     let names = names.transpose()?;
     drop(upstream);
     for w in &merged.warnings {
-        eprintln!("warning: {w}");
+        log!("warning: {w}");
     }
     let gz = merged.to_gz_bytes()?;
     let (bytes, rows) = (text.len(), merged.index.len());
@@ -373,7 +388,7 @@ fn build_index(config: &Config, stored: Option<&metacpan::Stored>) -> Result<Bui
     let mut blob = sha256_hex(&gz).as_bytes()[..32].to_vec();
     blob.push(b'\n');
     blob.extend_from_slice(&gz);
-    eprintln!(
+    log!(
         "built the index: {downloaded} bytes downloaded, {bytes} decompressed, {rows} rows, {} bytes \
          compressed",
         gz.len()
@@ -393,7 +408,7 @@ fn store(key: &str, blob: &[u8], ttl: Duration) {
         Ok(())
     })();
     if let Err(e) = result {
-        eprintln!("cannot store {key}: {e}");
+        log!("cannot store {key}: {e}");
     }
 }
 
@@ -440,7 +455,7 @@ fn serve_metacpan(config: &Config, call: Call, req: &mut Request) -> Response {
         Err(failure) => failure,
     };
     if failure.status() >= 502 {
-        eprintln!("no answer for {}: {failure}", req.get_path());
+        log!("no answer for {}: {failure}", req.get_path());
     }
     let resp = no_store(json(failure.status(), &failure.json()));
     match failure {
@@ -540,7 +555,7 @@ fn names(config: &Config, stored: &metacpan::Stored) -> Result<Names, Failure> {
     let body = match cached {
         Ok(body) => body,
         Err(e) => {
-            eprintln!("merged index unavailable: {e}");
+            log!("merged index unavailable: {e}");
             cache::get(last_known_good(&key)).ok().flatten()
         }
     };
@@ -582,7 +597,7 @@ fn serve_published(
 }
 
 fn catalog_unavailable(why: &str) -> Response {
-    eprintln!("catalog unavailable: {why}");
+    log!("catalog unavailable: {why}");
     no_store(text(
         StatusCode::SERVICE_UNAVAILABLE,
         "the overlay catalog is unavailable\n",
@@ -616,11 +631,11 @@ fn serve_kv(store: &str, d: &Stored) -> Response {
     let store_handle = match KVStore::open(store) {
         Ok(Some(s)) => s,
         Ok(None) => {
-            eprintln!("KV store {store} is not linked");
+            log!("KV store {store} is not linked");
             return text(StatusCode::BAD_GATEWAY, "artifact store unavailable\n");
         }
         Err(e) => {
-            eprintln!("KV store {store} unavailable: {e:?}");
+            log!("KV store {store} unavailable: {e:?}");
             return text(StatusCode::BAD_GATEWAY, "artifact store unavailable\n");
         }
     };
@@ -640,7 +655,7 @@ fn serve_kv(store: &str, d: &Stored) -> Response {
         Err(e) => {
             // The artifact is in the index; its absence is a server fault and
             // must never fall back to upstream bytes.
-            eprintln!("artifact {} missing from KV store {store}: {e:?}", d.object);
+            log!("artifact {} missing from KV store {store}: {e:?}", d.object);
             text(
                 StatusCode::BAD_GATEWAY,
                 "configured artifact is unavailable\n",
@@ -678,7 +693,7 @@ fn proxy(backends: &Backends, backend: &str, url: &str, req: &Request, custom: b
     let fetched = match fetch(backends, backend, req.get_method(), url, sent) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("backend {backend}: {e}");
+            log!("backend {backend}: {e}");
             let msg = match e {
                 FollowError::Transport { .. } => "upstream request failed\n",
                 _ if custom => "configured artifact is unavailable\n",
@@ -690,7 +705,7 @@ fn proxy(backends: &Backends, backend: &str, url: &str, req: &Request, custom: b
     let status = StatusCode::from_u16(fetched.status).unwrap_or(StatusCode::BAD_GATEWAY);
     let ok = status.is_success() || status == StatusCode::NOT_MODIFIED;
     if custom && !ok {
-        eprintln!(
+        log!(
             "backend {backend} returned {status} for custom artifact {}",
             fetched.url
         );
@@ -700,7 +715,7 @@ fn proxy(backends: &Backends, backend: &str, url: &str, req: &Request, custom: b
         );
     }
     if fetched.redirects > 0 {
-        eprintln!(
+        log!(
             "backend {backend}: {url} served from {} after {} redirect(s)",
             fetched.url.host_str().unwrap_or("?"),
             fetched.redirects

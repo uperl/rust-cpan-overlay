@@ -252,13 +252,15 @@ Measured as wasm32 memory, which never shrinks, in January 2027:
 
 The first three rows are only the steps that build and serve the index. The last one is the whole request in the service, from a mirror client or the MetaCPAN-compatible API, for an overlay with 700 releases in the catalog, patches, and 44,221 suppressed packages.
 
+On Fastly, a whole request took 38 MiB with the index of January 2027, for an overlay with 4 releases in the catalog, and about 1.5 s of CPU.
+
 The limits of the Compute service are 48 MiB of text, 600,000 rows and a download of 10 MiB (`INDEX_LIMITS` and `MAX_COMPRESSED_INDEX` in `app.rs`). What is larger is rejected before memory is allocated for it. The header can have 64 KiB, and a package name, version or path 1,024 bytes.
 
 The packages of the distributions that the manifest patches or suppresses need more memory, as some are copied for the homepage and the API. About 16 MiB are allowed for that (`affected` in `INDEX_LIMITS`), estimated for each from the length of its fields. That is enough for about 44,000 packages like those of `Paws`, by far the largest distribution.
 
 Like any other error of upstream, this leaves the last known good index in use for up to 7 days, and then the index is a 503. Other programs that use the core library can choose their own limits.
 
-The service logs the sizes of each index that it builds, and the memory at the end of that request. If CPAN gets close to a limit, raise it, and run `examples/viceroy/test-metacpan.py`, whose `the_largest_request` tests are at all limits, and fail above 108 MiB. With more than about 64 MiB of text, the merge has to work without all rows in memory, or the index has to be built elsewhere.
+The service logs the sizes of each index that it builds, and the memory at the end of that request. `fastly log-tail` shows that. If CPAN gets close to a limit, raise it, and run `examples/viceroy/test-metacpan.py`, whose `the_largest_request` tests are at all limits, and fail above 108 MiB. With more than about 64 MiB of text, the merge has to work without all rows in memory, or the index has to be built elsewhere.
 
 Publish artifacts and checksums before activating a new manifest. Retain old paths during propagation so an older index remains installable. Activate versioned metadata using a single pointer where practical, purge or version cache keys, and allow rollback by selecting an earlier generation. Fastly propagation may be eventually consistent across locations; do not promise global atomicity. Validate configuration and preserve the last known good index where supported. Surface errors and stale state in status/API; never silently fall back to unpatched CPAN when configured overrides cannot be loaded. If no valid snapshot is available, return a useful 503 instead of an incorrect index. A failing custom artifact backend must not silently substitute original upstream bytes.
 
