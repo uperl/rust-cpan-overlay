@@ -15,7 +15,7 @@ use cpan_overlay_core::mount::PREFIX_KEY;
 use cpan_overlay_core::redirect::{self, FollowError, Followed, Hop, Reply, Target, Url};
 use cpan_overlay_core::resolve::Names;
 use cpan_overlay_core::{
-    Lookup, Prefix, Route, Source, Stored, checksums, home, index, load_catalog, lookup,
+    Lookup, Prefix, Route, Source, Stored, checksums, configure, home, index, load_catalog, lookup,
     origin_url, sha256_hex,
 };
 use fastly::backend::{Backend as FastlyBackend, BackendCreationError};
@@ -110,6 +110,7 @@ pub fn handle(mut req: Request) -> Response {
             &config.prefix,
             suppressed_packages(&config).as_ref(),
         )),
+        Route::Configure => html(configure::render(&config.manifest, &config.prefix)),
         // Without the host, which may not be the one that the client knows.
         Route::Mount => {
             let query = req.get_query_str().map(|q| format!("?{q}"));

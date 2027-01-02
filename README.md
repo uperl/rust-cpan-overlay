@@ -9,6 +9,9 @@ unmodified:
 cpanm --from https://your-overlay.example Some::Module
 ```
 
+Every overlay has a page with the commands for cpanm, upt, CPAN.pm, Carton and CPANPLUS, at
+[`/configure`](#configuring-clients).
+
 The flagship target is Fastly Compute; the same build runs locally under
 Viceroy. A native standalone server is planned. See
 [docs/DESIGN.md](docs/DESIGN.md) for the full design.
@@ -68,6 +71,23 @@ One more setting is optional: `path_prefix`. See
 
 Logical backend names in the manifest are Fastly backend names (HTTP) or
 KV store names (`kv` backends name their store explicitly).
+
+### Configuring clients
+
+The homepage links to `/configure`, which says how to use the overlay with cpanm, upt,
+CPAN.pm, Carton and CPANPLUS, for one installation or for all of them, and how to undo that.
+
+* The commands have the address in `site.public_url`, so set that, also on a local network.
+  Without it they have an example, and the page says so. The `Host` of a request is never
+  used.
+* upt is told to use the [API](#metacpan-compatible-api) if the overlay has it, or else
+  the index.
+* CPANPLUS skips releases of authors that aren't in upstream's `01mailrc.txt.gz`. `LOCAL` is,
+  but with another `namespace` it may not find the overlay's own releases. The page warns
+  about that.
+* The overlay has no authentication, so there is nothing about that.
+
+`examples/viceroy/test-clients.py` runs the commands on the page with the real clients.
 
 ### Mounting the overlay below a path
 

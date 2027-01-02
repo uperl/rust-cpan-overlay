@@ -8,6 +8,7 @@
 pub mod archive;
 pub mod catalog;
 pub mod checksums;
+pub mod configure;
 pub mod distname;
 pub mod home;
 pub mod index;

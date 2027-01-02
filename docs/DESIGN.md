@@ -354,16 +354,30 @@ Examples for a public deployment at `https://cpan.example.com`:
 # cpanm: one-off installation (--from is equivalent to --mirror ... --mirror-only)
 cpanm --from https://cpan.example.com Foo::Bar
 
-# cpanm: persistent shell configuration (preserve other desired options)
-export PERL_CPANM_OPT="--from https://cpan.example.com"
+# cpanm: persistent shell configuration, which keeps other options and is added only once in nested shells
+case "${PERL_CPANM_OPT-}" in
+  *' --from https://cpan.example.com') ;;
+  *) export PERL_CPANM_OPT="${PERL_CPANM_OPT-}"' --from https://cpan.example.com' ;;
+esac
 ```
 
-For the CPAN.pm interactive shell, candidate commands are:
+For the CPAN.pm interactive shell:
 
 ```text
+cpan> o conf pushy_https 0
 cpan> o conf urllist https://cpan.example.com
 cpan> o conf commit
+cpan> reload index
 ```
+
+Implemented as `/configure` (`cpan-overlay-core::configure`), for cpanm, upt, CPAN.pm, Carton and CPANPLUS. `examples/viceroy/test-clients.py` runs the commands that are on the page. Observed with the versions that the page lists:
+
+- CPAN.pm since 2.29 ignores `urllist`, and so `cpan -M`, unless `pushy_https` is off: it only uses `cpan.org`. It keeps an index for a day, so a switch in either direction needs `reload index`. If that fails, it goes on with the old index and may install the public release, so the page has the installation as a separate step, and says how to see whether the refresh worked: by a `Reading` line for `02packages.details.txt.gz`. The final `Writing` of its metadata says nothing, since with `pushy_https` it also does that after a failure. CPANPLUS goes on with an old index too.
+- cpanm with `--mirror` but without `--mirror-only` asks public metadata services first. Only `--from` is shown.
+- CPANPLUS skips packages of authors that aren't in `01mailrc.txt.gz`, which comes from upstream. `LOCAL` is in there. The page warns if the namespace is another one.
+- The address is shown as it is configured, since encoding a reserved character could make it another one for a proxy, and is quoted for what reads it: a shell, Perl, TOML, or the shell of CPAN.pm. CPANPLUS can't use one with an `@` after a colon, which the page says.
+- Undoing restores what was there before, rather than the defaults. Each client's section says to note that first, except for cpanm, where the commands add and remove only the option for the overlay.
+- Carton falls back to public mirrors, which can't be turned off; the page warns about it.
 
 Verify exact commands and mirror-only behavior for supported client versions before publishing generated instructions. Include UPT instructions based on its actual interface; add tested instructions for Carton, Carmel and CPANPLUS where appropriate. Explain lockfile behavior, refreshing cached indexes, and reinstalling patched packages with unchanged versions. For authenticated instances, use verified credential configuration mechanisms rather than embedding secrets in displayed commands. For LAN installations, display the configured LAN address and distinguish plaintext HTTP from HTTPS.
 

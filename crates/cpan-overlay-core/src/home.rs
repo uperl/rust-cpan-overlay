@@ -26,33 +26,9 @@ pub fn render(
     suppressed: Option<&SuppressedPackages>,
 ) -> String {
     let title = manifest.site.title.as_deref().unwrap_or("CPAN Overlay");
-    let url = manifest
-        .site
-        .public_url
-        .as_deref()
-        .map(|u| u.trim_end_matches('/').to_string())
-        .unwrap_or_else(|| format!("https://this-overlay.example{prefix}"));
+    let url = address(manifest, prefix);
 
-    let mut html = String::new();
-    html.push_str("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">");
-    html.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
-    html.push_str(&format!("<title>{}</title>", esc(title)));
-    html.push_str(
-        "<style>body{font-family:system-ui,sans-serif;max-width:50rem;margin:2rem auto;padding:0 1rem;line-height:1.5}\
-         code,pre{background:#f3f3f3;padding:.1rem .3rem}pre{padding:.6rem;overflow-x:auto}\
-         table{border-collapse:collapse;width:100%}th,td{text-align:left;vertical-align:top;padding:.3rem .6rem .3rem 0}\
-         td:nth-child(3),td[colspan]{overflow-wrap:anywhere}@media (max-width:30rem){table{font-size:.85rem}}\
-         tbody{border-top:1px solid #8886}td ul,td p{margin:0}td ul{padding-left:1.2rem}\
-         button{display:none}.js button{display:block;position:absolute;left:0;top:.3rem;width:1.5rem;height:1.5em;\
-         padding:0;border:0;background:none;color:inherit;font:inherit;cursor:pointer}\
-         .js th:first-child,.js tr:not(.details)>td:first-child{position:relative;padding-left:1.6rem}\
-         button span{display:inline-block}button[aria-expanded=false] span{transform:rotate(-90deg)}\
-         .js .details>td{padding-left:1.6rem}.js tr:not(.open)+.details{display:none}\
-         @media (prefers-color-scheme:dark){body{background:#111;color:#ddd}code,pre{background:#222}\
-         a:link{color:#8ab4f8}a:visited{color:#c58af9}}</style>\
-         <script>document.documentElement.className='js'</script>",
-    );
-    html.push_str("</head><body>");
+    let mut html = head(title);
     html.push_str(&format!("<h1>{}</h1>", esc(title)));
     if let Some(desc) = &manifest.site.description {
         html.push_str(&format!("<p>{}</p>", esc(desc)));
@@ -63,8 +39,11 @@ pub fn render(
     );
 
     html.push_str("<h2>Use it</h2><pre>");
-    html.push_str(&esc(&format!("cpanm --from {url} Some::Module")));
-    html.push_str("</pre>");
+    html.push_str(&esc(&format!("cpanm --from {} Some::Module", word(&url))));
+    html.push_str(
+        "</pre><p><a href=\"configure\">How to configure cpanm, upt, CPAN.pm, Carton and \
+         CPANPLUS</a>, for one installation or for all of them.</p>",
+    );
 
     if !manifest.distributions.is_empty() {
         html.push_str(
@@ -85,6 +64,56 @@ pub fn render(
          </body></html>\n",
         crate::VERSION
     ));
+    html
+}
+
+/// The address of the overlay for clients, without a slash at the end. It is as it was
+/// configured, so commands have to quote it; see [`word`].
+pub(crate) fn address(manifest: &Manifest, prefix: &Prefix) -> String {
+    match &manifest.site.public_url {
+        Some(url) => url.trim_end_matches('/').to_string(),
+        None => format!("https://this-overlay.example{prefix}"),
+    }
+}
+
+/// Text as one word of a command, for a shell and also for the one of CPAN.pm.
+pub(crate) fn word(s: &str) -> String {
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-._~:/%+=,@".contains(c))
+    {
+        s.to_string()
+    } else {
+        quoted(s)
+    }
+}
+
+/// The same, always with quotes.
+pub(crate) fn quoted(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// A page up to the start of its body.
+pub(crate) fn head(title: &str) -> String {
+    let mut html = String::new();
+    html.push_str("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">");
+    html.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
+    html.push_str(&format!("<title>{}</title>", esc(title)));
+    html.push_str(
+        "<style>body{font-family:system-ui,sans-serif;max-width:50rem;margin:2rem auto;padding:0 1rem;line-height:1.5}\
+         code,pre{background:#f3f3f3;padding:.1rem .3rem}pre{padding:.6rem;overflow-x:auto}\
+         table{border-collapse:collapse;width:100%}th,td{text-align:left;vertical-align:top;padding:.3rem .6rem .3rem 0}\
+         td:nth-child(3),td[colspan]{overflow-wrap:anywhere}@media (max-width:30rem){table{font-size:.85rem}}\
+         tbody{border-top:1px solid #8886}td ul,td p{margin:0}td ul{padding-left:1.2rem}\
+         button{display:none}.js button{display:block;position:absolute;left:0;top:.3rem;width:1.5rem;height:1.5em;\
+         padding:0;border:0;background:none;color:inherit;font:inherit;cursor:pointer}\
+         .js th:first-child,.js tr:not(.details)>td:first-child{position:relative;padding-left:1.6rem}\
+         button span{display:inline-block}button[aria-expanded=false] span{transform:rotate(-90deg)}\
+         .js .details>td{padding-left:1.6rem}.js tr:not(.open)+.details{display:none}\
+         @media (prefers-color-scheme:dark){body{background:#111;color:#ddd}code,pre{background:#222}\
+         a:link{color:#8ab4f8}a:visited{color:#c58af9}}</style>\
+         <script>document.documentElement.className='js'</script>",
+    );
+    html.push_str("</head><body>");
     html
 }
 
@@ -162,7 +191,7 @@ fn package_list(title: &str, packages: &BTreeMap<String, Option<String>>) -> Str
     format!("<p>{title}:</p><ul>{items}</ul>")
 }
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -237,7 +266,7 @@ mod tests {
             let elsewhere = |l: &&String| !l.starts_with(&format!("{address}/authors/id/"));
             assert_eq!(
                 links.iter().filter(elsewhere).collect::<Vec<_>>(),
-                [REPO_URL]
+                [&format!("{address}/configure"), &REPO_URL.to_string()]
             );
         }
         let prefix = Prefix::from_setting(Some("/perl/cpan")).unwrap();
@@ -245,6 +274,20 @@ mod tests {
         m.site.public_url = None;
         let html = render(&m, &prefix, None);
         assert!(html.contains("https://this-overlay.example/perl/cpan Some::Module"));
+    }
+
+    #[test]
+    fn the_command_has_a_quoted_address() {
+        for (url, want) in [
+            ("http://[::1]:7676", "&#39;http://[::1]:7676&#39;"),
+            ("https://a.example/b;c", "&#39;https://a.example/b;c&#39;"),
+            ("https://a.example/@b", "https://a.example/@b"),
+        ] {
+            let mut v = sample();
+            v["site"]["public_url"] = url.into();
+            let html = page(&v, None);
+            assert!(html.contains(&format!("<pre>cpanm --from {want} Some::Module</pre>")));
+        }
     }
 
     /// The row of the distribution `name`, and the one with its details.
