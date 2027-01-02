@@ -712,7 +712,9 @@ def shells(_, client, front):
     # It keeps the other options, and the undo does too.
     show = 'printenv PERL_CPANM_OPT | sed "s/.*/<&>/"'
     for before in ("", "-L local", "-L local --from http://elsewhere.example",
-                   f"-L local --from {front.address}/other"):
+                   f"-L local --from {front.address}/other",
+                   # cpanm uses the last one.
+                   f"-L local --from {front.address} --from http://elsewhere.example"):
         # A shell in a shell inherits it, and runs the startup file again.
         inner = client.path / "startup"
         inner.write_text(f"set -u\n{block('cpanm-always')}\n{show}\n")

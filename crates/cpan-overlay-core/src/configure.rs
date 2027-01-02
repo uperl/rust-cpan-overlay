@@ -90,16 +90,16 @@ fn cpanm(html: &mut String, url: &str) {
     );
     // cpanm splits this at spaces, and knows no quotes in it. A shell in a shell has the
     // value already, and must not add to it again, or the undo would leave one.
+    // But it has to be the last one, which is the one that cpanm uses.
+    let added = quoted(&format!(" --from {url}"));
     block(
         html,
         "cpanm-always",
         &format!(
-            "case \"${{PERL_CPANM_OPT-}} \" in\n  \
-             *{}*) ;;\n  \
-             *) export PERL_CPANM_OPT=\"${{PERL_CPANM_OPT-}}\"{} ;;\n\
-             esac",
-            quoted(&format!(" --from {url} ")),
-            quoted(&format!(" --from {url}"))
+            "case \"${{PERL_CPANM_OPT-}}\" in\n  \
+             *{added}) ;;\n  \
+             *) export PERL_CPANM_OPT=\"${{PERL_CPANM_OPT-}}\"{added} ;;\n\
+             esac"
         ),
     );
     html.push_str(
@@ -109,10 +109,7 @@ fn cpanm(html: &mut String, url: &str) {
     block(
         html,
         "cpanm-undo",
-        &format!(
-            "PERL_CPANM_OPT=${{PERL_CPANM_OPT%{}}}",
-            quoted(&format!(" --from {url}"))
-        ),
+        &format!("PERL_CPANM_OPT=${{PERL_CPANM_OPT%{added}}}"),
     );
     html.push_str(
         "<p>Don't use <code>--mirror</code> alone: cpanm then still asks public services where a \
@@ -347,7 +344,7 @@ mod tests {
     /// The lines for cpanm, with this between single quotes.
     fn startup(url: &str) -> String {
         format!(
-            "case \"${{PERL_CPANM_OPT-}} \" in\n  *' --from {url} '*) ;;\n  \
+            "case \"${{PERL_CPANM_OPT-}}\" in\n  *' --from {url}') ;;\n  \
              *) export PERL_CPANM_OPT=\"${{PERL_CPANM_OPT-}}\"' --from {url}' ;;\nesac"
         )
     }

@@ -355,8 +355,8 @@ Examples for a public deployment at `https://cpan.example.com`:
 cpanm --from https://cpan.example.com Foo::Bar
 
 # cpanm: persistent shell configuration, which keeps other options and is added only once in nested shells
-case "${PERL_CPANM_OPT-} " in
-  *' --from https://cpan.example.com '*) ;;
+case "${PERL_CPANM_OPT-}" in
+  *' --from https://cpan.example.com') ;;
   *) export PERL_CPANM_OPT="${PERL_CPANM_OPT-}"' --from https://cpan.example.com' ;;
 esac
 ```
