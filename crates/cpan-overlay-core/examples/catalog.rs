@@ -929,7 +929,12 @@ fn fetch_document(
     let Some(m) = &a.metadata else {
         return Ok(None);
     };
-    fetch(backend, &m.object, stores)
+    // Unlike clients, which are sent to the archives, the overlay reads this itself.
+    let mut backend = backend.clone();
+    if let Backend::Http { delivery, .. } = &mut backend {
+        *delivery = Delivery::Proxy;
+    }
+    fetch(&backend, &m.object, stores)
         .map_err(|e| vec![format!("metadata: {e}")])
         .and_then(|bytes| check_document(a, &m.sha256, &bytes))
         .map(Some)
@@ -1333,6 +1338,51 @@ mod tests {
         ] {
             let err = verify_with(object, bytes).unwrap_err();
             assert!(err.join("\n").contains(want), "{object}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn documents_are_read_as_the_overlay_does() {
+        let base_url = serve_with(|path| match path {
+            "/archive" => (302, "Location: /moved/archive\r\n", Vec::new()),
+            "/moved/archive" => (200, "", ARCHIVE.into()),
+            "/document" => (302, "Location: /moved/document\r\n", Vec::new()),
+            "/moved/document" => (200, "", document("0.0").into()),
+            _ => (404, "", Vec::new()),
+        });
+        let check = |options: Value, with_document: bool| {
+            let mut backend = json!({"type": "http", "base_url": base_url});
+            let options = options.as_object().unwrap().clone();
+            backend.as_object_mut().unwrap().extend(options);
+            let mut c = catalog(backend, &["archive"]);
+            let m = json!({"object": "document", "sha256": sha256_hex(document("0.0").as_bytes())});
+            if with_document {
+                c.artifacts[0].metadata = serde_json::from_value(m).unwrap();
+                let read = documents(&c, &BTreeMap::new());
+                assert_eq!(read.is_ok(), verify(&c, &BTreeMap::new()).is_ok());
+            }
+            verify(&c, &BTreeMap::new())
+        };
+        // Clients follow redirects to the archive, whatever the policy is.
+        let redirect = json!({"delivery": "redirect"});
+        check(redirect.clone(), false).unwrap();
+        let err = check(redirect, true).unwrap_err();
+        assert_eq!(err.len(), 1, "{err:?}");
+        assert!(err[0].contains("metadata: ") && err[0].contains("redirects are not enabled"));
+        check(json!({"delivery": "redirect", "redirects": {}}), true).unwrap();
+        check(json!({"redirects": {}}), true).unwrap();
+    }
+
+    #[test]
+    fn documents_can_be_too_long() {
+        let max = cpan_overlay_core::release::MAX_DOCUMENT_LEN;
+        let c = catalog(json!({"type": "kv", "store": "x"}), &["x"]);
+        for (len, ok) in [(max, true), (max + 1, false)] {
+            let text = document("0.0");
+            let text = text.clone() + &" ".repeat(len - text.len());
+            let sha256 = sha256_hex(text.as_bytes());
+            let checked = check_document(&c.artifacts[0], &sha256, text.as_bytes());
+            assert_eq!(checked.is_ok(), ok, "{checked:?}");
         }
     }
 

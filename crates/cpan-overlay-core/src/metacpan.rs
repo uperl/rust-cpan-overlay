@@ -199,22 +199,33 @@ pub struct Object<'a> {
     pub object: &'a str,
 }
 
-/// The longest answer that is read. A full search takes less than a quarter.
+impl Object<'_> {
+    /// Read the `body` of a metadata document, but not more than one can have.
+    pub fn read(body: impl Read) -> Result<String, String> {
+        read_at_most(release::MAX_DOCUMENT_LEN as u64, body)
+    }
+}
+
+/// The longest answer from MetaCPAN that is read. A full search takes less than a quarter.
 const MAX_REPLY_LEN: u64 = 1024 * 1024;
 
 impl Reply {
     /// Read the `body` of an answer, but not more than there is reason to.
     pub fn read(status: u16, body: impl Read) -> Result<Self, String> {
-        let mut bytes = Vec::new();
-        body.take(MAX_REPLY_LEN + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("can't read the answer: {e}"))?;
-        if bytes.len() as u64 > MAX_REPLY_LEN {
-            return Err(format!("the answer has more than {MAX_REPLY_LEN} bytes"));
-        }
-        let body = String::from_utf8(bytes).map_err(|e| format!("the answer: {e}"))?;
+        let body = read_at_most(MAX_REPLY_LEN, body)?;
         Ok(Reply { status, body })
     }
+}
+
+fn read_at_most(max: u64, body: impl Read) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    body.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("can't read the answer: {e}"))?;
+    if bytes.len() as u64 > max {
+        return Err(format!("the answer has more than {max} bytes"));
+    }
+    String::from_utf8(bytes).map_err(|e| format!("the answer: {e}"))
 }
 
 /// What the overlay's releases are and provide, as far as that can be loaded.

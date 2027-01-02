@@ -16,6 +16,10 @@ use crate::manifest::{self, Distribution, Kind, Patch, Source, UpstreamBase};
 /// The only version of the documents this build understands.
 pub const METADATA_VERSION: u32 = 1;
 
+/// The longest document, in bytes. The overlay doesn't read more, so a longer one must never
+/// be published.
+pub const MAX_DOCUMENT_LEN: usize = 1024 * 1024;
+
 /// Version ranges by module, by relationship (`requires`), by phase (`runtime`).
 /// `perl` is the required Perl version.
 pub type Phases = BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>;
@@ -129,6 +133,7 @@ impl Document {
     /// Parse a document, and check that it is about `artifact`.
     pub fn from_json(text: &str, artifact: &Artifact) -> Result<Self, Vec<String>> {
         let one = |e: String| vec![e];
+        check_len(text).map_err(one)?;
         // Maps would keep the last of several values without a word.
         let Unique(raw) = serde_json::from_str(text).map_err(|e| one(e.to_string()))?;
         match raw.get("metadata_version").and_then(|v| v.as_u64()) {
@@ -189,6 +194,16 @@ impl Document {
             }
         }
         if p.is_empty() { Ok(()) } else { Err(p) }
+    }
+}
+
+/// Whether the text of a document isn't too long.
+pub fn check_len(text: &str) -> Result<(), String> {
+    match text.len() {
+        0..=MAX_DOCUMENT_LEN => Ok(()),
+        len => Err(format!(
+            "the document has {len} bytes, and {MAX_DOCUMENT_LEN} is the most"
+        )),
     }
 }
 
@@ -440,6 +455,15 @@ mod tests {
         // Of another release.
         let other = Document::new(&artifact(1), &described(0), Prerequisites::Unknown {}, None);
         assert_eq!(other.unwrap_err().len(), 4);
+    }
+
+    #[test]
+    fn a_document_can_be_too_long() {
+        let json = document(Prerequisites::Unknown {}).to_json();
+        let padded = |len: usize| json.clone() + &" ".repeat(len - json.len());
+        Document::from_json(&padded(MAX_DOCUMENT_LEN), &artifact(0)).unwrap();
+        let err = Document::from_json(&padded(MAX_DOCUMENT_LEN + 1), &artifact(0)).unwrap_err();
+        assert!(err[0].contains("1048577 bytes, and 1048576"), "{err:?}");
     }
 
     #[test]

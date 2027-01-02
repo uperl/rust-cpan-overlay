@@ -656,6 +656,12 @@ fn long_answers() {
     // However much there is, no more is read.
     assert!(Reply::read(200, std::io::repeat(b' ')).is_err());
     assert!(read(b"\xff").is_err());
+
+    // Metadata documents: as long as they can be published.
+    let max = crate::release::MAX_DOCUMENT_LEN;
+    assert_eq!(Object::read(&vec![b' '; max][..]).unwrap().len(), max);
+    assert!(Object::read(&vec![b' '; max + 1][..]).is_err());
+    assert!(Object::read(std::io::repeat(b' ')).is_err());
 }
 
 impl World {
@@ -1114,6 +1120,33 @@ fn one_release_that_cannot_be_downloaded() {
             }
         }
     }
+    // An older manifest still has the one that was withdrawn.
+    let mut c = w.catalog.clone();
+    let i = position(&c, "Foo-Bar").unwrap();
+    let mut zip = c.artifacts[i].clone();
+    zip.path = zip.path.replace(".tar.gz", ".zip");
+    c.artifacts.push(zip);
+    let foo_bar = |c: &Catalog| {
+        let got = status(
+            &w,
+            &Stored::new(Some(c.clone()), None),
+            "LOCAL/Foo-Bar-1.24.1",
+        )?;
+        let field = |f: &str| got["release"][f].as_str().unwrap().to_string();
+        Ok((field("archive"), field("status")))
+    };
+    let found = |ext: &str, status: &str| Ok((format!("Foo-Bar-1.24.1.{ext}"), status.into()));
+    assert_eq!(foo_bar(&c), found("tar.gz", "latest"));
+    withdraw(&mut c.artifacts[i]);
+    assert_eq!(foo_bar(&c), found("zip", "cpan"));
+    // The archive itself, and the release by distribution, are still gone.
+    let source = Ok(Some(c.clone()));
+    let path = &w.catalog.artifacts[i].path;
+    let lookup = published::lookup(&w.manifest, &published::Source::new(&source), path);
+    assert!(matches!(lookup, Lookup::Withdrawn(_)), "{lookup:?}");
+    withdraw(c.artifacts.last_mut().unwrap());
+    assert_eq!(foo_bar(&c), Err(410));
+
     // The manifest is newer than the catalog.
     let mut c = w.catalog.clone();
     c.artifacts.remove(position(&c, "Foo-Bar").unwrap());

@@ -228,8 +228,13 @@ impl<'a> Overlay<'a> {
             let file = published::file_name(path);
             distname::stem(file).unwrap_or(file) == name
         };
+        // An older manifest can still have an archive that was withdrawn.
+        let is_withdrawn = |d: &&Distribution| {
+            let a = self.catalog.and_then(|c| c.artifact_by_path(&d.path));
+            a.is_some_and(|a| a.withdrawn.is_some())
+        };
         let mut selected = self.manifest.releases().filter(|d| is_it(&d.path));
-        if let Some(d) = selected.next() {
+        if let Some(d) = selected.next().filter(|d| !is_withdrawn(d)) {
             return Ok(Some(Release {
                 active: names.active.contains(&d.name),
                 ..self.selected(d)

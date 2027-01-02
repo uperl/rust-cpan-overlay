@@ -32,7 +32,8 @@ use cpan_overlay_core::catalog::{Catalog, Metadata};
 use cpan_overlay_core::manifest::Manifest;
 use cpan_overlay_core::publish;
 use cpan_overlay_core::release::{
-    About, Document, Feature, Known, Phases, Prerequisites, Unique, object_name, valid_range,
+    About, Document, Feature, Known, Phases, Prerequisites, Unique, check_len, object_name,
+    valid_range,
 };
 use cpan_overlay_core::sha256_hex;
 use serde_json::{Map, Value};
@@ -177,12 +178,13 @@ fn generate(
             if document.date.is_none() {
                 about.push("no date, since there is no mtime".into());
             }
+            let json = document.to_json();
+            check_len(&json).map_err(|e| vec![e])?;
             notes.extend(about.into_iter().map(|n| format!("{}: {n}", a.path)));
-            Ok(document)
+            Ok(json)
         });
         match document {
-            Ok(document) => {
-                let json = document.to_json();
+            Ok(json) => {
                 a.metadata = Some(Metadata {
                     object: object.clone(),
                     sha256: sha256_hex(json.as_bytes()),
@@ -761,6 +763,27 @@ mod tests {
             .err()
             .unwrap();
         assert!(err[0].contains("SHA-256"), "{err:?}");
+    }
+
+    #[test]
+    fn a_document_can_be_too_long() {
+        let max = cpan_overlay_core::release::MAX_DOCUMENT_LEN;
+        // The longest that fits, and one byte more.
+        let made = |len: usize| {
+            let mut m = serde_json::to_value(manifest()).unwrap();
+            let summary = json!([{"summary": "x".repeat(len)}]);
+            m["distributions"][1]["patches"] = summary;
+            let m = Manifest::from_json(&m.to_string()).unwrap();
+            generate(catalog(), &[m], Path::new(DIR))
+        };
+        let len = |g: Generated| g.documents["Personal-Tools-0.01.json"].len();
+        let other = len(made(1).unwrap()) - 1;
+        assert_eq!(len(made(max - other).unwrap()), max);
+        let err = made(max - other + 1).err().unwrap();
+        assert!(
+            err[0].contains(TOOLS) && err[0].contains("bytes, and"),
+            "{err:?}"
+        );
     }
 
     #[test]

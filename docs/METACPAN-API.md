@@ -250,7 +250,8 @@ the file has the package more than once, the selected one is put first in `modul
 - Only IDs in capitals are authors. `release/versions/Foo` and the like are other queries, and a 501.
 - A `LOCAL` release that isn't active is found too, with the status `cpan`. That needs the catalog, but
   not the module index, and the one in the manifest is also found in legacy mode. If there are several
-  archives of the same release, such as a `.zip`, one that isn't withdrawn is preferred.
+  archives of the same release, such as a `.zip`, one that isn't withdrawn is preferred, also to one that
+  an older manifest still selects.
 - The name of a release doesn't always say what the distribution is. If *any* reading of it is private,
   the answer is a 404, and MetaCPAN isn't asked: `Foo-0.6-1` can be of `Foo` or of `Foo-0.6`. Without
   anything like a version, as in `Foo-Bar-latest`, each part may be the name.
@@ -375,7 +376,7 @@ field, so that nobody takes it for an empty list. A release without a document i
   Perl, as the module `perl`. Like MetaCPAN's, it doesn't have those of optional features.
 - The overlay reads the document itself, also if clients are redirected to the archives. So its
   [backend](HISTORICAL-ARTIFACTS.md#7-release-metadata) must be linked to the Fastly service, and allow
-  the redirects that this needs.
+  the redirects that this needs. The publishing tool checks documents by the same rules.
 - A document that can't be read, or isn't the one in the catalog, is an error, and not `unknown`.
 
 ## 7. Module index
@@ -461,7 +462,7 @@ Alternatives considered:
 | Situation | Answer |
 |---|---|
 | MetaCPAN is needed, and fails, times out, or answers something unexpected or more than 1 MiB | 502 |
-| The metadata document of a `LOCAL` release can't be read, or has the wrong SHA-256 | 502, for release documents only |
+| The metadata document of a `LOCAL` release can't be read, has the wrong SHA-256, or is longer than 1 MiB | 502, for release documents only |
 | The chosen `LOCAL` release was withdrawn | 410 |
 | The catalog is required and unavailable, for any `LOCAL` release, or it doesn't match the manifest | 503 |
 | Legacy mode, and the active `LOCAL` release isn't the answer, or by name, no release in the manifest is | 503 |

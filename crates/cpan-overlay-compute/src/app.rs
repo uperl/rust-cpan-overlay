@@ -469,7 +469,7 @@ fn read_object(o: &metacpan::Object) -> Result<String, String> {
         None => return Err(format!("there is no backend {}", o.backend)),
     };
     match status {
-        200 => Ok(metacpan::Reply::read(status, body)?.body),
+        200 => metacpan::Object::read(body),
         other => Err(format!("backend {} returned {other}", o.backend)),
     }
 }
