@@ -88,6 +88,8 @@ struct Config {
     digest: String,
 }
 
+const FAVICON: &[u8] = include_bytes!("../../../assets/favicon.ico");
+
 pub fn handle(mut req: Request) -> Response {
     let config = match load_config() {
         Ok(c) => c,
@@ -111,6 +113,7 @@ pub fn handle(mut req: Request) -> Response {
             suppressed_packages(&config).as_ref(),
         )),
         Route::Configure => html(configure::render(&config.manifest, &config.prefix)),
+        Route::Favicon => serve_favicon(&req),
         // Without the host, which may not be the one that the client knows.
         Route::Mount => {
             let query = req.get_query_str().map(|q| format!("?{q}"));
@@ -300,10 +303,7 @@ fn serve_index(config: &Config, req: &Request, compressed: bool) -> Response {
         (format!("\"{etag}-plain\""), "text/plain; charset=utf-8")
     };
 
-    if req
-        .get_header_str(header::IF_NONE_MATCH)
-        .is_some_and(|v| v.split(',').any(|t| t.trim() == etag || t.trim() == "*"))
-    {
+    if has_current(req, &etag) {
         return Response::from_status(StatusCode::NOT_MODIFIED).with_header(header::ETAG, etag);
     }
     let mut body = Body::new();
@@ -855,6 +855,27 @@ fn text(status: StatusCode, body: &str) -> Response {
         .with_header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .with_header(header::CONTENT_LENGTH, body.len().to_string())
         .with_body(Body::from(body))
+}
+
+/// Whether the client has the representation with this ETag already.
+fn has_current(req: &Request, etag: &str) -> bool {
+    req.get_header_str(header::IF_NONE_MATCH)
+        .is_some_and(|v| v.split(',').any(|t| t.trim() == etag || t.trim() == "*"))
+}
+
+fn serve_favicon(req: &Request) -> Response {
+    let etag = format!("\"{}\"", &sha256_hex(FAVICON)[..32]);
+    let resp = if has_current(req, &etag) {
+        Response::from_status(StatusCode::NOT_MODIFIED)
+    } else {
+        Response::from_status(StatusCode::OK)
+            .with_header(header::CONTENT_TYPE, "image/x-icon")
+            .with_header(header::CONTENT_LENGTH, FAVICON.len().to_string())
+            .with_body(FAVICON)
+    };
+    // A day, as another version may have another one.
+    resp.with_header(header::ETAG, etag)
+        .with_header(header::CACHE_CONTROL, "public, max-age=86400")
 }
 
 fn html(body: String) -> Response {

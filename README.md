@@ -1,5 +1,7 @@
 # CPAN Overlay
 
+<img src="assets/cpan-overlay.png" alt="" width="96" height="96">
+
 A CPAN mirror overlay: it serves the public CPAN index with explicit
 amendments (personal distributions, patched replacements for upstream ones,
 and suppressed upstream distributions) and delegates everything else upstream. Ordinary CPAN clients work
