@@ -88,19 +88,22 @@ fn cpanm(html: &mut String, url: &str) {
         "<p>For all of them, put this in the startup file of your shell, after other lines that \
          set that variable. It keeps the options that you have.</p>",
     );
-    // cpanm splits this at spaces, and knows no quotes in it.
-    let value = if word(url) == url {
-        format!("\"$PERL_CPANM_OPT --from {url}\"")
-    } else {
-        format!("\"$PERL_CPANM_OPT --from \"{}", quoted(url))
-    };
+    // cpanm splits this at spaces, and knows no quotes in it. A shell in a shell has the
+    // value already, and must not add to it again, or the undo would leave one.
     block(
         html,
         "cpanm-always",
-        &format!("export PERL_CPANM_OPT={value}"),
+        &format!(
+            "case \"${{PERL_CPANM_OPT-}} \" in\n  \
+             *{}*) ;;\n  \
+             *) export PERL_CPANM_OPT=\"${{PERL_CPANM_OPT-}}\"{} ;;\n\
+             esac",
+            quoted(&format!(" --from {url} ")),
+            quoted(&format!(" --from {url}"))
+        ),
     );
     html.push_str(
-        "<p>To undo that, remove the line. In a shell that is already open, this takes out what \
+        "<p>To undo that, remove those lines. In a shell that is already open, this takes out what \
          it added, and leaves your other options:</p>",
     );
     block(
@@ -341,6 +344,14 @@ mod tests {
         rest.split_once("</pre>").unwrap().0
     }
 
+    /// The lines for cpanm, with this between single quotes.
+    fn startup(url: &str) -> String {
+        format!(
+            "case \"${{PERL_CPANM_OPT-}} \" in\n  *' --from {url} '*) ;;\n  \
+             *) export PERL_CPANM_OPT=\"${{PERL_CPANM_OPT-}}\"' --from {url}' ;;\nesac"
+        )
+    }
+
     #[test]
     fn commands_have_the_public_url() {
         for (url, prefix, want) in [
@@ -351,10 +362,7 @@ mod tests {
             let html = page(|v| v["site"]["public_url"] = url.into(), prefix);
             for (id, command) in [
                 ("cpanm-once", format!("cpanm --from {want} Some::Module")),
-                (
-                    "cpanm-always",
-                    format!("export PERL_CPANM_OPT=&quot;$PERL_CPANM_OPT --from {want}&quot;"),
-                ),
+                ("cpanm-always", esc(&startup(want))),
                 (
                     "carton-once",
                     format!("PERL_CARTON_MIRROR={want} carton install"),
@@ -445,10 +453,7 @@ mod tests {
         let shell = r#"'https://a.example/a'\''b"c$d;@e'"#;
         for (id, want) in [
             ("cpanm-once", format!("cpanm --from {shell} Some::Module")),
-            (
-                "cpanm-always",
-                format!("export PERL_CPANM_OPT=\"$PERL_CPANM_OPT --from \"{shell}"),
-            ),
+            ("cpanm-always", startup(&shell[1..shell.len() - 1])),
             (
                 "cpanm-undo",
                 format!(

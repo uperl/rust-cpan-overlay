@@ -707,11 +707,19 @@ def shells(_, client, front):
                        PERL_CPANM_OPT="-L local --from http://elsewhere.example"))
     client.installs(sh(block("cpanm-always"), "cpanm -L local Foo"))
     client.asks_elsewhere(sh(block("cpanm-always"), block("cpanm-undo"), "cpanm -L local Foo || :"))
+    ok, out = sh("set -u; unset PERL_CPANM_OPT", block("cpanm-always"), "cpanm -L local Foo")
+    client.installs((ok, out))
     # It keeps the other options, and the undo does too.
-    for before in ("", "-L local", "-L local --from http://elsewhere.example"):
-        ok, out = sh(block("cpanm-always"), 'echo "<$PERL_CPANM_OPT>"', block("cpanm-undo"),
-                     'printenv PERL_CPANM_OPT | sed "s/.*/<&>/"', PERL_CPANM_OPT=before)
-        assert ok and out == f"<{before} --from {front.address}>\n<{before}>\n", out
+    show = 'printenv PERL_CPANM_OPT | sed "s/.*/<&>/"'
+    for before in ("", "-L local", "-L local --from http://elsewhere.example",
+                   f"-L local --from {front.address}/other"):
+        # A shell in a shell inherits it, and runs the startup file again.
+        inner = client.path / "startup"
+        inner.write_text(f"set -u\n{block('cpanm-always')}\n{show}\n")
+        ok, out = sh("set -u", block("cpanm-always"), block("cpanm-always"), show,
+                     f"sh -e '{inner}'", block("cpanm-undo"), show, PERL_CPANM_OPT=before)
+        added = f"<{before} --from {front.address}>\n"
+        assert ok and out == f"{added}{added}<{before}>\n", out
         if before:
             client.installs(sh(block("cpanm-always"), "cpanm Foo", PERL_CPANM_OPT=before))
     # The same version again.
