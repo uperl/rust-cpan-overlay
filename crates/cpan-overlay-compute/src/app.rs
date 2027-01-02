@@ -2,6 +2,7 @@
 //! HTTP backends or KV, merged index cached in the Fastly cache.
 
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use cpan_overlay_core::catalog::Catalog;
@@ -25,12 +26,13 @@ const CONFIG_STORE: &str = "cpan_overlay";
 /// Bump when the cached index representation changes.
 const CACHE_FORMAT: &str = "v1";
 /// The largest upstream index, about twice that of January 2027 (23 MiB, 278,000 rows).
-/// Building it takes up to about 92 of the 128 MiB of memory that Compute has. An
+/// A request that builds it needs up to about 100 of the 128 MiB of memory that Compute has. An
 /// instance that runs out of it can't even serve the last-known-good index. See
 /// "Memory" in docs/DESIGN.md before changing this.
 const INDEX_LIMITS: index::Limits = index::Limits {
     bytes: 48 * 1024 * 1024,
     rows: 600_000,
+    affected: 16 * 1024 * 1024,
 };
 /// The same as it is downloaded, about four times as much as in January 2027.
 const MAX_COMPRESSED_INDEX: usize = 10 * 1024 * 1024;
@@ -57,6 +59,9 @@ const FORWARD_RESPONSE_HEADERS: &[&str] = &[
     "cache-control",
     "expires",
 ];
+
+/// Whether this request had to build the index.
+static INDEX_NEEDED: AtomicBool = AtomicBool::new(false);
 
 struct Config {
     generation: String,
@@ -126,6 +131,11 @@ pub fn handle(mut req: Request) -> Response {
         if let Some(len) = len {
             resp.set_header(header::CONTENT_LENGTH, len);
         }
+    }
+    if INDEX_NEEDED.load(Ordering::Relaxed) {
+        // It is never given back, so this is the most that the request used.
+        let used = core::arch::wasm32::memory_size(0) / 16;
+        eprintln!("this request, with a new index, used {used} MiB of memory");
     }
     resp
 }
@@ -310,6 +320,7 @@ fn serve_index(config: &Config, req: &Request, compressed: bool) -> Response {
 
 /// With `stored`, this also makes the [`Names`] that belong to it.
 fn build_index(config: &Config, stored: Option<&metacpan::Stored>) -> Result<Built, fastly::Error> {
+    INDEX_NEEDED.store(true, Ordering::Relaxed);
     let manifest = &config.manifest;
     let name = &manifest.upstream.backend;
     let (_, base_url) = http_backend(manifest, name)
@@ -344,7 +355,7 @@ fn build_index(config: &Config, stored: Option<&metacpan::Stored>) -> Result<Bui
         (index::decode_index(&gz, INDEX_LIMITS.bytes)?, gz.len())
     };
     let upstream = index::Index::parse_limited(&text, INDEX_LIMITS.rows)?;
-    let merged = index::merge(&upstream, manifest)?;
+    let merged = index::merge_limited(&upstream, manifest, INDEX_LIMITS.affected)?;
     let names = stored.map(|stored| {
         let names = Names::new(&stored.overlay(manifest), &upstream, &merged);
         serde_json::to_vec(&names).map(|json| (names_key(&index_key(config), stored), json))
@@ -357,17 +368,15 @@ fn build_index(config: &Config, stored: Option<&metacpan::Stored>) -> Result<Bui
     let gz = merged.to_gz_bytes()?;
     let (bytes, rows) = (text.len(), merged.index.len());
     let suppressed = merged.suppressed_packages;
-    drop(merged.index);
+    drop((merged.index, merged.changes));
     drop(text);
     let mut blob = sha256_hex(&gz).as_bytes()[..32].to_vec();
     blob.push(b'\n');
     blob.extend_from_slice(&gz);
-    // Memory is never given back, so this is the most that was used.
     eprintln!(
         "built the index: {downloaded} bytes downloaded, {bytes} decompressed, {rows} rows, {} bytes \
-         compressed, {} MiB of memory",
-        gz.len(),
-        core::arch::wasm32::memory_size(0) / 16
+         compressed",
+        gz.len()
     );
     Ok(Built {
         blob,

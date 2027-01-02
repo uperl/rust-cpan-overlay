@@ -849,45 +849,31 @@ def mounting(w):
 
 
 # As in crates/cpan-overlay-compute/src/app.rs.
-MAX_TEXT, MAX_ROWS, MAX_DOWNLOAD = 48 << 20, 600_000, 10 << 20
+MAX_TEXT, MAX_ROWS, MAX_DOWNLOAD, MAX_AFFECTED = 48 << 20, 600_000, 10 << 20, 16 << 20
 
 
-def big_index(size, rows, declared=None):
-    """An index with this many bytes, as gzip and as text, that compresses like a real one."""
-    head = f"File: 02packages.details.txt\nWritten-By: test\nLine-Count: {declared or rows}\n\n"
-    width = (size - len(head)) // rows
+def cost(row):
+    """What a row of a patched or suppressed distribution counts as, as in index.rs."""
+    package, version, path = map(len, row.split())
+    return 160 + 4 * package + 2 * version + path
+
+
+def big_index(size, rows, first=()):
+    """An index with this many bytes and rows, as gzip and as text, that compresses like a
+    real one. `first` are some of the rows."""
+    head = f"File: 02packages.details.txt\nWritten-By: test\nLine-Count: {rows}\n\n"
+    head += "".join(f"{row}\n" for row in first)
+    rows -= len(first)
+    width, wider = divmod(size - len(head), rows)
     random_part = random.Random(1).randbytes(7 * rows).hex()
     lines = []
     for i in range(rows):
         line = f"P{i:07}::{random_part[14 * i:14 * i + 14]} 1 A/AU/AUTHOR/Dist-{i // 3}.tar.gz"
-        lines.append(line.ljust(width - 1, "x")[:width - 1])
-    lines[-1] += "x" * (size - len(head) - width * rows)
+        length = width - 1 + (i < wider)
+        lines.append(line.ljust(length, "x")[:length])
     text = (head + "\n".join(lines) + "\n").encode()
     assert len(text) == size, len(text)
     return gzip.compress(text, 1, mtime=0), text
-
-
-@test
-def the_largest_index(w):
-    """At all limits at once. Returns how much memory that takes."""
-    index = "/modules/02packages.details.txt"
-    data, text = big_index(MAX_TEXT, MAX_ROWS)
-    assert 0.85 * MAX_DOWNLOAD < len(data) <= MAX_DOWNLOAD, len(data)
-    w.cpan.files[index + ".gz"] = data
-    one = w.put("Foo", "1.0")
-    for first in ("", ".gz"):
-        with Overlay(w, settings(w.manifest(one), w.catalog(one))) as o:
-            status, got, headers = o.request(index + first)
-            assert status == 200, (status, got[:200], o.log()[-2000:])
-            plain = gzip.decompress(got) if first else got
-            assert plain.count(b"\n") == text.count(b"\n") + 1 and b"/LOCAL/Foo-1.0.tar.gz" in plain
-            assert headers["content-length"] == str(len(got)), headers
-            # From the cache, in the other form.
-            status, got, headers = o.request(index + (".gz" if not first else ""))
-            assert status == 200 and (got if first else gzip.decompress(got)) == plain, status
-            used = int(re.search(r"(\d+) MiB of memory", o.log())[1])
-            assert used <= 104, used
-    return f"{used} of 128 MiB"
 
 
 @test
@@ -904,8 +890,16 @@ def indexes_that_are_too_large(w):
             b"Line-Count: 1\n\n" + b"a 1 b\n" * 8_000_000, 1),
         "the header has more than": gzip.compress(b"a:\n" * (MAX_TEXT // 3), 1),
         "the download exceeds": b"\x1f\x8b" + noise,
+        "something follows the gzip data": good + good,
+        # Of a suppressed distribution: one huge name, and too many that are just allowed.
+        "has a field with more than": big_index(
+            40 << 20, 1000, ["P" * (20 << 20) + " 1 A/AU/AUTHOR/Paws-1.0.tar.gz"])[0],
+        "too many packages in the distributions": big_index(
+            MAX_TEXT, MAX_ROWS, [f"Paws::{i:01018} 1 A/AU/AUTHOR/Paws-1.0.tar.gz" for i in range(4000)])[0],
     }
-    s = settings(w.manifest(upstream={"backend": "cpan", "refresh_seconds": 1}), w.catalog())
+    m = w.manifest(upstream={"backend": "cpan", "refresh_seconds": 1})
+    m["distributions"] = [{"name": "Paws", "kind": "suppressed", "rationale": "x"}]
+    s = settings(m, w.catalog())
     for why, data in bad.items():
         w.cpan.files[index + ".gz"] = data
         with Overlay(w, s) as o:

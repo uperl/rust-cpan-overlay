@@ -22,6 +22,9 @@ pub struct Limits {
     /// Decompressed.
     pub bytes: usize,
     pub rows: usize,
+    /// About how many bytes [`merge_limited`] may use for the upstream packages of the
+    /// distributions that the manifest patches or suppresses.
+    pub affected: usize,
 }
 
 impl Default for Limits {
@@ -30,12 +33,17 @@ impl Default for Limits {
         Limits {
             bytes: 128 * 1024 * 1024,
             rows: 2_000_000,
+            affected: 256 * 1024 * 1024,
         }
     }
 }
 
 /// The header has a few hundred bytes. Its values are copied.
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// A package, version or path. The longest on CPAN has 128.
+const MAX_FIELD_BYTES: usize = 1024;
+/// How many upstream packages that a patch forgets are listed.
+const MAX_FORGOTTEN: usize = 100;
 
 /// Decompress (if gzipped) an upstream index into text, refusing to
 /// inflate beyond `max_bytes`.
@@ -59,12 +67,16 @@ pub fn decode_index(data: &[u8], max_bytes: usize) -> Result<String, Error> {
     }
     let mut text = Vec::new();
     text.reserve_exact(len);
-    let mut decoder = flate2::read::GzDecoder::new(data);
+    let mut decoder = flate2::bufread::GzDecoder::new(data);
     let read = decoder.by_ref().take(len as u64).read_to_end(&mut text);
     // At the end, this also checks the checksum.
     let more = read.and_then(|_| decoder.read(&mut [0]));
     if more.map_err(|e| invalid(e.to_string()))? > 0 {
         return Err(invalid("the gzip data has more than it says".into()));
+    }
+    // Then the length was that of something else, such as a second gzip member.
+    if !decoder.into_inner().is_empty() {
+        return Err(invalid("something follows the gzip data".into()));
     }
     String::from_utf8(text).map_err(|e| invalid(e.to_string()))
 }
@@ -175,6 +187,16 @@ impl<'a> Index<'a> {
             match (f.next(), f.next(), f.next(), f.next()) {
                 (None, ..) => continue,
                 (Some(package), Some(version), Some(path), None) => {
+                    if [package, version, path]
+                        .iter()
+                        .any(|f| f.len() > MAX_FIELD_BYTES)
+                    {
+                        return Err(Error::Index(format!(
+                            "package line {} has a field with more than {MAX_FIELD_BYTES} bytes: {:?}",
+                            n + 1,
+                            excerpt(line)
+                        )));
+                    }
                     found += 1;
                     // Never more than there is room for.
                     if found <= declared {
@@ -199,7 +221,8 @@ impl<'a> Index<'a> {
                 "Line-Count declares {declared} package lines but {found} were found (truncated or corrupt index)"
             )));
         }
-        rows.sort_by(|a, b| package_order(a.package, b.package));
+        // Unstable, as that needs no memory. No two are equal, or that is an error.
+        rows.sort_unstable_by(|a, b| package_order(a.package, b.package));
         if let Some(w) = rows.windows(2).find(|w| w[0].package == w[1].package) {
             return Err(Error::Index(format!(
                 "duplicate package {}",
@@ -289,27 +312,27 @@ pub fn package_order(a: &str, b: &str) -> Ordering {
 /// One difference between the merged index and the immediate upstream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "change", rename_all = "kebab-case")]
-pub enum Change {
+pub enum Change<'a> {
     Added {
-        package: String,
-        version: Option<String>,
-        path: String,
+        package: &'a str,
+        version: Option<&'a str>,
+        path: &'a str,
     },
     Replaced {
-        package: String,
-        from_version: Option<String>,
-        from_path: String,
-        version: Option<String>,
-        path: String,
+        package: &'a str,
+        from_version: Option<&'a str>,
+        from_path: &'a str,
+        version: Option<&'a str>,
+        path: &'a str,
     },
     Removed {
-        package: String,
-        from_version: Option<String>,
-        from_path: String,
+        package: &'a str,
+        from_version: Option<&'a str>,
+        from_path: &'a str,
     },
 }
 
-impl Change {
+impl Change<'_> {
     pub fn package(&self) -> &str {
         match self {
             Change::Added { package, .. }
@@ -344,7 +367,7 @@ pub type SuppressedPackages = BTreeMap<String, BTreeMap<String, Option<String>>>
 #[derive(Debug, Clone)]
 pub struct Merged<'a> {
     pub index: Index<'a>,
-    pub changes: Vec<Change>,
+    pub changes: Vec<Change<'a>>,
     pub distributions: Vec<DistributionStatus>,
     pub suppressed_packages: SuppressedPackages,
     /// Non-fatal findings worth showing an operator.
@@ -370,6 +393,22 @@ struct UpstreamDist<'a> {
 /// suppressed distribution as if upstream did not index them, so another
 /// distribution may provide them.
 pub fn merge<'a>(upstream: &Index<'a>, manifest: &'a Manifest) -> Result<Merged<'a>, Error> {
+    merge_limited(upstream, manifest, Limits::default().affected)
+}
+
+/// About how much memory [`merge_limited`] and what is made from its result need for
+/// an upstream package of a distribution that is patched or suppressed. Its name can be
+/// in two lists and their JSON.
+fn cost(r: &Row) -> usize {
+    160 + 4 * r.package.len() + 2 * r.version.len() + r.path.len()
+}
+
+/// The same, but refusing more than [`Limits::affected`].
+pub fn merge_limited<'a>(
+    upstream: &Index<'a>,
+    manifest: &'a Manifest,
+    max_affected: usize,
+) -> Result<Merged<'a>, Error> {
     let mut problems = Vec::new();
 
     // Upstream package sets of every distribution we patch or suppress, by
@@ -381,10 +420,18 @@ pub fn merge<'a>(upstream: &Index<'a>, manifest: &'a Manifest) -> Result<Merged<
         .chain(manifest.suppressions().map(|s| s.name.as_str()))
         .collect();
     let mut by_dist: HashMap<&str, UpstreamDist<'a>> = HashMap::new();
+    let mut affected = 0;
     if !overridden.is_empty() {
         for r in &upstream.rows {
             // Where a file name is ambiguous, a name in the manifest decides.
             if let Some(&name) = distname::readings(r.path).find_map(|i| overridden.get(i.name)) {
+                affected += cost(r);
+                if affected > max_affected {
+                    return Err(Error::Merge(vec![format!(
+                        "upstream has too many packages in the distributions that are patched or \
+                         suppressed: more than {max_affected} bytes of memory are needed, at {name}"
+                    )]));
+                }
                 let d = by_dist.entry(name).or_default();
                 d.packages.insert(r.package, *r);
                 d.paths.insert(r.path);
@@ -481,6 +528,7 @@ pub fn merge<'a>(upstream: &Index<'a>, manifest: &'a Manifest) -> Result<Merged<
         }
 
         if let Some(up) = up {
+            let mut forgotten = 0;
             for &pkg in up.packages.keys() {
                 if d.provides.contains_key(pkg) {
                     continue;
@@ -489,11 +537,23 @@ pub fn merge<'a>(upstream: &Index<'a>, manifest: &'a Manifest) -> Result<Merged<
                     Some(r) => {
                         removals.insert(r, d);
                     }
-                    None => problems.push(format!(
-                        "{}: upstream package {pkg} is neither provided nor listed in removes",
-                        d.name
-                    )),
+                    None => {
+                        forgotten += 1;
+                        if forgotten <= MAX_FORGOTTEN {
+                            problems.push(format!(
+                                "{}: upstream package {pkg} is neither provided nor listed in removes",
+                                d.name
+                            ));
+                        }
+                    }
                 }
+            }
+            if forgotten > MAX_FORGOTTEN {
+                problems.push(format!(
+                    "{}: and {} more upstream packages",
+                    d.name,
+                    forgotten - MAX_FORGOTTEN
+                ));
             }
         }
     }
@@ -545,18 +605,18 @@ pub fn merge<'a>(upstream: &Index<'a>, manifest: &'a Manifest) -> Result<Merged<
         if let Some((&pkg, &d)) = claims.get_key_value(r.package) {
             let new = local_row(pkg, d);
             changes.push(Change::Replaced {
-                package: pkg.to_string(),
-                from_version: r.version().map(str::to_string),
-                from_path: r.path.to_string(),
-                version: new.version().map(str::to_string),
-                path: new.path.to_string(),
+                package: pkg,
+                from_version: r.version(),
+                from_path: r.path,
+                version: new.version(),
+                path: new.path,
             });
             rows.push(new);
         } else if removals.contains_key(r.package) || suppressed.contains(r.package) {
             changes.push(Change::Removed {
-                package: r.package.to_string(),
-                from_version: r.version().map(str::to_string),
-                from_path: r.path.to_string(),
+                package: r.package,
+                from_version: r.version(),
+                from_path: r.path,
             });
         } else {
             rows.push(*r);
@@ -566,17 +626,15 @@ pub fn merge<'a>(upstream: &Index<'a>, manifest: &'a Manifest) -> Result<Merged<
         if upstream.get(pkg).is_none() {
             let new = local_row(pkg, d);
             changes.push(Change::Added {
-                package: pkg.to_string(),
-                version: new.version().map(str::to_string),
-                path: new.path.to_string(),
+                package: pkg,
+                version: new.version(),
+                path: new.path,
             });
             rows.push(new);
         }
     }
-    // Upstream rows are already sorted, so this is a near-linear merge of
-    // the few added rows.
-    rows.sort_by(|a, b| package_order(a.package, b.package));
-    changes.sort_by(|a, b| package_order(a.package(), b.package()));
+    rows.sort_unstable_by(|a, b| package_order(a.package, b.package));
+    changes.sort_unstable_by(|a, b| package_order(a.package(), b.package()));
 
     let mut index = Index {
         header: upstream.header.clone(),
@@ -703,9 +761,14 @@ mod tests {
         Manifest::from_json(&v.to_string())
     }
 
-    type MergeParts = (String, Vec<Change>, Vec<DistributionStatus>, Vec<String>);
+    type MergeParts<'a> = (
+        String,
+        Vec<Change<'a>>,
+        Vec<DistributionStatus>,
+        Vec<String>,
+    );
 
-    fn merge_text(text: &str, m: &Manifest) -> Result<MergeParts, Error> {
+    fn merge_text<'a>(text: &'a str, m: &'a Manifest) -> Result<MergeParts<'a>, Error> {
         let up = Index::parse(text)?;
         let merged = merge(&up, m)?;
         Ok((
@@ -762,28 +825,28 @@ mod tests {
             merged.changes,
             vec![
                 Change::Replaced {
-                    package: "Foo::Bar".into(),
-                    from_version: Some("1.24".into()),
-                    from_path: "A/AU/AUTHOR/Foo-Bar-1.24.tar.gz".into(),
-                    version: Some("1.24.1".into()),
-                    path: "L/LO/LOCAL/Foo-Bar-1.24.1.tar.gz".into(),
+                    package: "Foo::Bar",
+                    from_version: Some("1.24"),
+                    from_path: "A/AU/AUTHOR/Foo-Bar-1.24.tar.gz",
+                    version: Some("1.24.1"),
+                    path: "L/LO/LOCAL/Foo-Bar-1.24.1.tar.gz",
                 },
                 Change::Removed {
-                    package: "Foo::Bar::Legacy".into(),
+                    package: "Foo::Bar::Legacy",
                     from_version: None,
-                    from_path: "A/AU/AUTHOR/Foo-Bar-1.24.tar.gz".into(),
+                    from_path: "A/AU/AUTHOR/Foo-Bar-1.24.tar.gz",
                 },
                 Change::Replaced {
-                    package: "Foo::Bar::Util".into(),
-                    from_version: Some("1.24".into()),
-                    from_path: "A/AU/AUTHOR/Foo-Bar-1.24.tar.gz".into(),
-                    version: Some("1.24.1".into()),
-                    path: "L/LO/LOCAL/Foo-Bar-1.24.1.tar.gz".into(),
+                    package: "Foo::Bar::Util",
+                    from_version: Some("1.24"),
+                    from_path: "A/AU/AUTHOR/Foo-Bar-1.24.tar.gz",
+                    version: Some("1.24.1"),
+                    path: "L/LO/LOCAL/Foo-Bar-1.24.1.tar.gz",
                 },
                 Change::Added {
-                    package: "Personal::Tools".into(),
-                    version: Some("0.01".into()),
-                    path: "L/LO/LOCAL/Personal-Tools-0.01.tar.gz".into(),
+                    package: "Personal::Tools",
+                    version: Some("0.01"),
+                    path: "L/LO/LOCAL/Personal-Tools-0.01.tar.gz",
                 },
             ]
         );
@@ -951,7 +1014,7 @@ mod tests {
                     package,
                     from_version,
                     ..
-                } => (package.clone(), from_version.clone()),
+                } => (package.to_string(), from_version.map(str::to_string)),
                 other => panic!("{other:?}"),
             })
             .collect();
@@ -1062,7 +1125,7 @@ mod tests {
         );
         assert!(merged.changes.iter().any(|c| matches!(
             c,
-            Change::Replaced { from_path, .. } if from_path == "B/BA/BARISTA/Foo-Barista-2.0.tar.gz"
+            Change::Replaced { from_path, .. } if *from_path == "B/BA/BARISTA/Foo-Barista-2.0.tar.gz"
         )));
     }
 
@@ -1173,6 +1236,16 @@ mod tests {
         assert!(with(0).contains("more than it says"));
         assert!(with(u32::MAX).contains("exceeds"));
         assert!(decode_index(&[0x1f, 0x8b], len).is_err());
+
+        // Something after it, whose end isn't the length of the index, or by chance is.
+        let after = |more: &[u8]| message(&[&gz, more].concat(), 1 << 20);
+        let second = Index::parse(FIXTURE).unwrap().to_gz_bytes().unwrap();
+        assert!(after(&second).contains("something follows"));
+        assert!(after(&(len as u32).to_le_bytes()).contains("something follows"));
+        assert!(after(&(len as u32 + 1).to_le_bytes()).contains("something follows"));
+        for more in [&b"\0"[..], &[0; 512], b"junk"] {
+            after(more);
+        }
     }
 
     #[test]
@@ -1200,5 +1273,59 @@ mod tests {
             let err = err(text, 8);
             assert!(err.contains('é') && err.len() < 300, "{err}");
         }
+    }
+
+    #[test]
+    fn fields_are_bounded() {
+        let row = |f: [usize; 3]| {
+            let [p, v, a] = f.map(|n| "x".repeat(n));
+            let text = format!("Line-Count: 1\n\n{p} {v} {a}\n");
+            Index::parse(&text)
+                .map(|i| i.len())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(row([MAX_FIELD_BYTES; 3]), Ok(1));
+        for i in 0..3 {
+            let mut f = [1; 3];
+            f[i] = MAX_FIELD_BYTES + 1;
+            let err = row(f).unwrap_err();
+            assert!(
+                err.contains("more than 1024 bytes") && err.len() < 400,
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn affected_packages_are_bounded() {
+        let up = Index::parse(FIXTURE).unwrap();
+        for m in [manifest_with(|_| {}), suppress_foo_bar()] {
+            let foo_bar = up.rows.iter().filter(|r| r.path.contains("/Foo-Bar-"));
+            let needed: usize = foo_bar.map(cost).sum();
+            assert!(needed > 0);
+            merge_limited(&up, &m, needed).unwrap();
+            let err = merge_limited(&up, &m, needed - 1).unwrap_err().to_string();
+            assert!(
+                err.contains("too many packages") && err.contains("Foo-Bar"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_patch_that_forgets_many_packages() {
+        let more: Vec<_> = (0..250)
+            .map(|i| format!("Foo::Bar::X{i:03} 1.0 B/BA/BAR/Foo-Bar-1.24.tar.gz"))
+            .collect();
+        let text = fixture_with(&more.iter().map(String::as_str).collect::<Vec<_>>());
+        let m = manifest_with(|_| {});
+        let Error::Merge(problems) = merge_text(&text, &m).unwrap_err() else {
+            panic!();
+        };
+        assert_eq!(problems.len(), MAX_FORGOTTEN + 1, "{problems:?}");
+        assert_eq!(
+            problems.last().unwrap(),
+            "Foo-Bar: and 150 more upstream packages"
+        );
     }
 }
