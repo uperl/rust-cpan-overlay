@@ -2,6 +2,7 @@
 //! HTTP backends or KV, merged index cached in the Fastly cache.
 
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use cpan_overlay_core::catalog::Catalog;
@@ -24,6 +25,17 @@ use fastly::{Body, ConfigStore, KVStore, Request, Response};
 const CONFIG_STORE: &str = "cpan_overlay";
 /// Bump when the cached index representation changes.
 const CACHE_FORMAT: &str = "v1";
+/// The largest upstream index, about twice that of January 2027 (23 MiB, 278,000 rows).
+/// A request that builds it needs up to about 100 of the 128 MiB of memory that Compute has. An
+/// instance that runs out of it can't even serve the last-known-good index. See
+/// "Memory" in docs/DESIGN.md before changing this.
+const INDEX_LIMITS: index::Limits = index::Limits {
+    bytes: 48 * 1024 * 1024,
+    rows: 600_000,
+    affected: 16 * 1024 * 1024,
+};
+/// The same as it is downloaded, about four times as much as in January 2027.
+const MAX_COMPRESSED_INDEX: usize = 10 * 1024 * 1024;
 /// How long a last-known-good index is kept for upstream outages.
 const LAST_KNOWN_GOOD_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 
@@ -47,6 +59,9 @@ const FORWARD_RESPONSE_HEADERS: &[&str] = &[
     "cache-control",
     "expires",
 ];
+
+/// Whether this request had to build the index.
+static INDEX_NEEDED: AtomicBool = AtomicBool::new(false);
 
 struct Config {
     generation: String,
@@ -116,6 +131,11 @@ pub fn handle(mut req: Request) -> Response {
         if let Some(len) = len {
             resp.set_header(header::CONTENT_LENGTH, len);
         }
+    }
+    if INDEX_NEEDED.load(Ordering::Relaxed) {
+        // It is never given back, so this is the most that the request used.
+        let used = core::arch::wasm32::memory_size(0) / 16;
+        eprintln!("this request, with a new index, used {used} MiB of memory");
     }
     resp
 }
@@ -258,19 +278,10 @@ fn serve_index(config: &Config, req: &Request, compressed: bool) -> Response {
     let etag = String::from_utf8_lossy(&blob[..nl]).to_string();
     let gz = &blob[nl + 1..];
 
-    let (etag, body, content_type) = if compressed {
-        (format!("\"{etag}\""), gz.to_vec(), "application/x-gzip")
+    let (etag, content_type) = if compressed {
+        (format!("\"{etag}\""), "application/x-gzip")
     } else {
-        let mut plain = Vec::new();
-        if let Err(e) = flate2::read::GzDecoder::new(gz).read_to_end(&mut plain) {
-            eprintln!("cannot decompress cached index: {e}");
-            return text(StatusCode::INTERNAL_SERVER_ERROR, "corrupt cached index\n");
-        }
-        (
-            format!("\"{etag}-plain\""),
-            plain,
-            "text/plain; charset=utf-8",
-        )
+        (format!("\"{etag}-plain\""), "text/plain; charset=utf-8")
     };
 
     if req
@@ -279,9 +290,23 @@ fn serve_index(config: &Config, req: &Request, compressed: bool) -> Response {
     {
         return Response::from_status(StatusCode::NOT_MODIFIED).with_header(header::ETAG, etag);
     }
+    let mut body = Body::new();
+    let len = if compressed {
+        body.write_all(gz).map(|()| gz.len() as u64)
+    } else {
+        // In pieces, as it is large.
+        std::io::copy(&mut flate2::read::GzDecoder::new(gz), &mut body)
+    };
+    let len = match len {
+        Ok(len) => len,
+        Err(e) => {
+            eprintln!("cannot read cached index: {e}");
+            return text(StatusCode::INTERNAL_SERVER_ERROR, "corrupt cached index\n");
+        }
+    };
     Response::from_status(StatusCode::OK)
         .with_header(header::CONTENT_TYPE, content_type)
-        .with_header(header::CONTENT_LENGTH, body.len().to_string())
+        .with_header(header::CONTENT_LENGTH, len.to_string())
         .with_header(header::ETAG, etag)
         .with_header(
             header::CACHE_CONTROL,
@@ -295,6 +320,7 @@ fn serve_index(config: &Config, req: &Request, compressed: bool) -> Response {
 
 /// With `stored`, this also makes the [`Names`] that belong to it.
 fn build_index(config: &Config, stored: Option<&metacpan::Stored>) -> Result<Built, fastly::Error> {
+    INDEX_NEEDED.store(true, Ordering::Relaxed);
     let manifest = &config.manifest;
     let name = &manifest.upstream.backend;
     let (_, base_url) = http_backend(manifest, name)
@@ -316,12 +342,20 @@ fn build_index(config: &Config, stored: Option<&metacpan::Stored>) -> Result<Bui
     }
     let resp = resp.response;
     // Keep peak memory down: drop each stage's input as soon as possible.
-    let text = {
-        let gz = resp.into_body_bytes();
-        index::decode_index(&gz, index::DEFAULT_MAX_INDEX_BYTES)?
+    let (text, downloaded) = {
+        let mut gz = Vec::new();
+        resp.into_body()
+            .take(MAX_COMPRESSED_INDEX as u64 + 1)
+            .read_to_end(&mut gz)?;
+        if gz.len() > MAX_COMPRESSED_INDEX {
+            return Err(fastly::Error::msg(format!(
+                "upstream index: the download exceeds {MAX_COMPRESSED_INDEX} bytes"
+            )));
+        }
+        (index::decode_index(&gz, INDEX_LIMITS.bytes)?, gz.len())
     };
-    let upstream = index::Index::parse(&text)?;
-    let merged = index::merge(&upstream, manifest)?;
+    let upstream = index::Index::parse_limited(&text, INDEX_LIMITS.rows)?;
+    let merged = index::merge_limited(&upstream, manifest, INDEX_LIMITS.affected)?;
     let names = stored.map(|stored| {
         let names = Names::new(&stored.overlay(manifest), &upstream, &merged);
         serde_json::to_vec(&names).map(|json| (names_key(&index_key(config), stored), json))
@@ -332,12 +366,21 @@ fn build_index(config: &Config, stored: Option<&metacpan::Stored>) -> Result<Bui
         eprintln!("warning: {w}");
     }
     let gz = merged.to_gz_bytes()?;
+    let (bytes, rows) = (text.len(), merged.index.len());
+    let suppressed = merged.suppressed_packages;
+    drop((merged.index, merged.changes));
+    drop(text);
     let mut blob = sha256_hex(&gz).as_bytes()[..32].to_vec();
     blob.push(b'\n');
     blob.extend_from_slice(&gz);
+    eprintln!(
+        "built the index: {downloaded} bytes downloaded, {bytes} decompressed, {rows} rows, {} bytes \
+         compressed",
+        gz.len()
+    );
     Ok(Built {
         blob,
-        suppressed: merged.suppressed_packages,
+        suppressed,
         names,
     })
 }

@@ -4,7 +4,8 @@
 //! instances have a 128 MB heap. Rows therefore borrow `&str` slices of the
 //! decompressed text (and of the manifest) instead of owning strings, the
 //! sort does not allocate per-row keys, and output is streamed straight into
-//! the gzip encoder. Peak memory is roughly the text plus 48 bytes per row.
+//! the gzip encoder. Peak memory is roughly the text plus 48 bytes per row, and
+//! [`Limits`] bounds both before anything is allocated for them.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -15,28 +16,74 @@ use serde::Serialize;
 use crate::manifest::{Distribution, Entry, Kind, Manifest, Policy};
 use crate::{Error, distname, version};
 
-/// Default ceiling for a decompressed upstream index (the real one is
-/// ~25 MB today).
-pub const DEFAULT_MAX_INDEX_BYTES: u64 = 128 * 1024 * 1024;
+/// The largest upstream index that is accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Decompressed.
+    pub bytes: usize,
+    pub rows: usize,
+    /// About how many bytes [`merge_limited`] may use for the upstream packages of the
+    /// distributions that the manifest patches or suppresses.
+    pub affected: usize,
+}
+
+impl Default for Limits {
+    /// For a computer. The real index has about 25 MB and 280,000 rows today.
+    fn default() -> Self {
+        Limits {
+            bytes: 128 * 1024 * 1024,
+            rows: 2_000_000,
+            affected: 256 * 1024 * 1024,
+        }
+    }
+}
+
+/// The header has a few hundred bytes. Its values are copied.
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// A package, version or path. The longest on CPAN has 128.
+const MAX_FIELD_BYTES: usize = 1024;
+/// How many upstream packages that a patch forgets are listed.
+const MAX_FORGOTTEN: usize = 100;
 
 /// Decompress (if gzipped) an upstream index into text, refusing to
 /// inflate beyond `max_bytes`.
-pub fn decode_index(data: &[u8], max_bytes: u64) -> Result<String, Error> {
-    let mut text = String::new();
-    let result = if data.starts_with(&[0x1f, 0x8b]) {
-        flate2::read::GzDecoder::new(data)
-            .take(max_bytes + 1)
-            .read_to_string(&mut text)
-    } else {
-        data.take(max_bytes + 1).read_to_string(&mut text)
-    };
-    result.map_err(|e| Error::Index(e.to_string()))?;
-    if text.len() as u64 > max_bytes {
-        return Err(Error::Index(format!(
-            "decompressed index exceeds {max_bytes} bytes"
-        )));
+///
+/// The text never moves to a larger buffer, as it and its copy may not both fit
+/// into memory.
+pub fn decode_index(data: &[u8], max_bytes: usize) -> Result<String, Error> {
+    let invalid = |e: String| Error::Index(e);
+    let too_long = || invalid(format!("decompressed index exceeds {max_bytes} bytes"));
+    if !data.starts_with(&[0x1f, 0x8b]) {
+        if data.len() > max_bytes {
+            return Err(too_long());
+        }
+        let text = std::str::from_utf8(data).map_err(|e| invalid(e.to_string()))?;
+        return Ok(text.to_string());
     }
-    Ok(text)
+    // Gzip has the length at the end.
+    let len = data.last_chunk().map_or(0, |b| u32::from_le_bytes(*b)) as usize;
+    if len > max_bytes {
+        return Err(too_long());
+    }
+    let mut text = Vec::new();
+    text.reserve_exact(len);
+    let mut decoder = flate2::bufread::GzDecoder::new(data);
+    let read = decoder.by_ref().take(len as u64).read_to_end(&mut text);
+    // At the end, this also checks the checksum.
+    let more = read.and_then(|_| decoder.read(&mut [0]));
+    if more.map_err(|e| invalid(e.to_string()))? > 0 {
+        return Err(invalid("the gzip data has more than it says".into()));
+    }
+    // Then the length was that of something else, such as a second gzip member.
+    if !decoder.into_inner().is_empty() {
+        return Err(invalid("something follows the gzip data".into()));
+    }
+    String::from_utf8(text).map_err(|e| invalid(e.to_string()))
+}
+
+/// The start of something in a message, as there can be a lot of it.
+fn excerpt(s: &str) -> &str {
+    &s[..s.floor_char_boundary(200)]
 }
 
 /// The single, well-formed `Line-Count` header value.
@@ -88,6 +135,11 @@ impl<'a> Index<'a> {
     /// end with a newline. An index that fails here must never be merged,
     /// cached or served.
     pub fn parse(text: &'a str) -> Result<Self, Error> {
+        Self::parse_limited(text, Limits::default().rows)
+    }
+
+    /// The same, but refusing more than `max_rows`.
+    pub fn parse_limited(text: &'a str, max_rows: usize) -> Result<Self, Error> {
         if !text.ends_with('\n') {
             return Err(Error::Index(
                 "index does not end with a newline (truncated?)".into(),
@@ -96,14 +148,25 @@ impl<'a> Index<'a> {
         let mut lines = text.lines().enumerate();
         let mut header = Vec::new();
         let mut boundary = false;
+        let mut header_len = 0;
         for (n, line) in &mut lines {
+            header_len += line.len() + 1;
+            if header_len > MAX_HEADER_BYTES {
+                return Err(Error::Index(format!(
+                    "the header has more than {MAX_HEADER_BYTES} bytes"
+                )));
+            }
             if line.trim().is_empty() {
                 boundary = true;
                 break;
             }
-            let (k, v) = line
-                .split_once(':')
-                .ok_or_else(|| Error::Index(format!("invalid header line {}: {line:?}", n + 1)))?;
+            let (k, v) = line.split_once(':').ok_or_else(|| {
+                Error::Index(format!(
+                    "invalid header line {}: {:?}",
+                    n + 1,
+                    excerpt(line)
+                ))
+            })?;
             header.push((k.trim(), v.trim().to_string()));
         }
         if !boundary {
@@ -112,33 +175,59 @@ impl<'a> Index<'a> {
             ));
         }
         let declared = declared_line_count(&header)?;
-        let mut rows = Vec::with_capacity(declared.min(1 << 20));
+        if declared > max_rows {
+            return Err(Error::Index(format!(
+                "the index has {declared} package lines, and {max_rows} is the most"
+            )));
+        }
+        let mut rows = Vec::with_capacity(declared);
+        let mut found = 0;
         for (n, line) in lines {
             let mut f = line.split_ascii_whitespace();
             match (f.next(), f.next(), f.next(), f.next()) {
                 (None, ..) => continue,
-                (Some(package), Some(version), Some(path), None) => rows.push(Row {
-                    package,
-                    version,
-                    path,
-                }),
+                (Some(package), Some(version), Some(path), None) => {
+                    if [package, version, path]
+                        .iter()
+                        .any(|f| f.len() > MAX_FIELD_BYTES)
+                    {
+                        return Err(Error::Index(format!(
+                            "package line {} has a field with more than {MAX_FIELD_BYTES} bytes: {:?}",
+                            n + 1,
+                            excerpt(line)
+                        )));
+                    }
+                    found += 1;
+                    // Never more than there is room for.
+                    if found <= declared {
+                        rows.push(Row {
+                            package,
+                            version,
+                            path,
+                        });
+                    }
+                }
                 _ => {
                     return Err(Error::Index(format!(
-                        "invalid package line {}: {line:?}",
-                        n + 1
+                        "invalid package line {}: {:?}",
+                        n + 1,
+                        excerpt(line)
                     )));
                 }
             }
         }
-        if rows.len() != declared {
+        if found != declared {
             return Err(Error::Index(format!(
-                "Line-Count declares {declared} package lines but {} were found (truncated or corrupt index)",
-                rows.len()
+                "Line-Count declares {declared} package lines but {found} were found (truncated or corrupt index)"
             )));
         }
-        rows.sort_by(|a, b| package_order(a.package, b.package));
+        // Unstable, as that needs no memory. No two are equal, or that is an error.
+        rows.sort_unstable_by(|a, b| package_order(a.package, b.package));
         if let Some(w) = rows.windows(2).find(|w| w[0].package == w[1].package) {
-            return Err(Error::Index(format!("duplicate package {}", w[0].package)));
+            return Err(Error::Index(format!(
+                "duplicate package {}",
+                excerpt(w[0].package)
+            )));
         }
         Ok(Index { header, rows })
     }
@@ -223,27 +312,27 @@ pub fn package_order(a: &str, b: &str) -> Ordering {
 /// One difference between the merged index and the immediate upstream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "change", rename_all = "kebab-case")]
-pub enum Change {
+pub enum Change<'a> {
     Added {
-        package: String,
-        version: Option<String>,
-        path: String,
+        package: &'a str,
+        version: Option<&'a str>,
+        path: &'a str,
     },
     Replaced {
-        package: String,
-        from_version: Option<String>,
-        from_path: String,
-        version: Option<String>,
-        path: String,
+        package: &'a str,
+        from_version: Option<&'a str>,
+        from_path: &'a str,
+        version: Option<&'a str>,
+        path: &'a str,
     },
     Removed {
-        package: String,
-        from_version: Option<String>,
-        from_path: String,
+        package: &'a str,
+        from_version: Option<&'a str>,
+        from_path: &'a str,
     },
 }
 
-impl Change {
+impl Change<'_> {
     pub fn package(&self) -> &str {
         match self {
             Change::Added { package, .. }
@@ -278,7 +367,7 @@ pub type SuppressedPackages = BTreeMap<String, BTreeMap<String, Option<String>>>
 #[derive(Debug, Clone)]
 pub struct Merged<'a> {
     pub index: Index<'a>,
-    pub changes: Vec<Change>,
+    pub changes: Vec<Change<'a>>,
     pub distributions: Vec<DistributionStatus>,
     pub suppressed_packages: SuppressedPackages,
     /// Non-fatal findings worth showing an operator.
@@ -304,6 +393,22 @@ struct UpstreamDist<'a> {
 /// suppressed distribution as if upstream did not index them, so another
 /// distribution may provide them.
 pub fn merge<'a>(upstream: &Index<'a>, manifest: &'a Manifest) -> Result<Merged<'a>, Error> {
+    merge_limited(upstream, manifest, Limits::default().affected)
+}
+
+/// About how much memory [`merge_limited`] and what is made from its result need for
+/// an upstream package of a distribution that is patched or suppressed. Its name can be
+/// in two lists and their JSON.
+fn cost(r: &Row) -> usize {
+    160 + 4 * r.package.len() + 2 * r.version.len() + r.path.len()
+}
+
+/// The same, but refusing more than [`Limits::affected`].
+pub fn merge_limited<'a>(
+    upstream: &Index<'a>,
+    manifest: &'a Manifest,
+    max_affected: usize,
+) -> Result<Merged<'a>, Error> {
     let mut problems = Vec::new();
 
     // Upstream package sets of every distribution we patch or suppress, by
@@ -315,10 +420,18 @@ pub fn merge<'a>(upstream: &Index<'a>, manifest: &'a Manifest) -> Result<Merged<
         .chain(manifest.suppressions().map(|s| s.name.as_str()))
         .collect();
     let mut by_dist: HashMap<&str, UpstreamDist<'a>> = HashMap::new();
+    let mut affected = 0;
     if !overridden.is_empty() {
         for r in &upstream.rows {
             // Where a file name is ambiguous, a name in the manifest decides.
             if let Some(&name) = distname::readings(r.path).find_map(|i| overridden.get(i.name)) {
+                affected += cost(r);
+                if affected > max_affected {
+                    return Err(Error::Merge(vec![format!(
+                        "upstream has too many packages in the distributions that are patched or \
+                         suppressed: more than {max_affected} bytes of memory are needed, at {name}"
+                    )]));
+                }
                 let d = by_dist.entry(name).or_default();
                 d.packages.insert(r.package, *r);
                 d.paths.insert(r.path);
@@ -415,6 +528,7 @@ pub fn merge<'a>(upstream: &Index<'a>, manifest: &'a Manifest) -> Result<Merged<
         }
 
         if let Some(up) = up {
+            let mut forgotten = 0;
             for &pkg in up.packages.keys() {
                 if d.provides.contains_key(pkg) {
                     continue;
@@ -423,11 +537,23 @@ pub fn merge<'a>(upstream: &Index<'a>, manifest: &'a Manifest) -> Result<Merged<
                     Some(r) => {
                         removals.insert(r, d);
                     }
-                    None => problems.push(format!(
-                        "{}: upstream package {pkg} is neither provided nor listed in removes",
-                        d.name
-                    )),
+                    None => {
+                        forgotten += 1;
+                        if forgotten <= MAX_FORGOTTEN {
+                            problems.push(format!(
+                                "{}: upstream package {pkg} is neither provided nor listed in removes",
+                                d.name
+                            ));
+                        }
+                    }
                 }
+            }
+            if forgotten > MAX_FORGOTTEN {
+                problems.push(format!(
+                    "{}: and {} more upstream packages",
+                    d.name,
+                    forgotten - MAX_FORGOTTEN
+                ));
             }
         }
     }
@@ -479,18 +605,18 @@ pub fn merge<'a>(upstream: &Index<'a>, manifest: &'a Manifest) -> Result<Merged<
         if let Some((&pkg, &d)) = claims.get_key_value(r.package) {
             let new = local_row(pkg, d);
             changes.push(Change::Replaced {
-                package: pkg.to_string(),
-                from_version: r.version().map(str::to_string),
-                from_path: r.path.to_string(),
-                version: new.version().map(str::to_string),
-                path: new.path.to_string(),
+                package: pkg,
+                from_version: r.version(),
+                from_path: r.path,
+                version: new.version(),
+                path: new.path,
             });
             rows.push(new);
         } else if removals.contains_key(r.package) || suppressed.contains(r.package) {
             changes.push(Change::Removed {
-                package: r.package.to_string(),
-                from_version: r.version().map(str::to_string),
-                from_path: r.path.to_string(),
+                package: r.package,
+                from_version: r.version(),
+                from_path: r.path,
             });
         } else {
             rows.push(*r);
@@ -500,17 +626,15 @@ pub fn merge<'a>(upstream: &Index<'a>, manifest: &'a Manifest) -> Result<Merged<
         if upstream.get(pkg).is_none() {
             let new = local_row(pkg, d);
             changes.push(Change::Added {
-                package: pkg.to_string(),
-                version: new.version().map(str::to_string),
-                path: new.path.to_string(),
+                package: pkg,
+                version: new.version(),
+                path: new.path,
             });
             rows.push(new);
         }
     }
-    // Upstream rows are already sorted, so this is a near-linear merge of
-    // the few added rows.
-    rows.sort_by(|a, b| package_order(a.package, b.package));
-    changes.sort_by(|a, b| package_order(a.package(), b.package()));
+    rows.sort_unstable_by(|a, b| package_order(a.package, b.package));
+    changes.sort_unstable_by(|a, b| package_order(a.package(), b.package()));
 
     let mut index = Index {
         header: upstream.header.clone(),
@@ -637,9 +761,14 @@ mod tests {
         Manifest::from_json(&v.to_string())
     }
 
-    type MergeParts = (String, Vec<Change>, Vec<DistributionStatus>, Vec<String>);
+    type MergeParts<'a> = (
+        String,
+        Vec<Change<'a>>,
+        Vec<DistributionStatus>,
+        Vec<String>,
+    );
 
-    fn merge_text(text: &str, m: &Manifest) -> Result<MergeParts, Error> {
+    fn merge_text<'a>(text: &'a str, m: &'a Manifest) -> Result<MergeParts<'a>, Error> {
         let up = Index::parse(text)?;
         let merged = merge(&up, m)?;
         Ok((
@@ -696,28 +825,28 @@ mod tests {
             merged.changes,
             vec![
                 Change::Replaced {
-                    package: "Foo::Bar".into(),
-                    from_version: Some("1.24".into()),
-                    from_path: "A/AU/AUTHOR/Foo-Bar-1.24.tar.gz".into(),
-                    version: Some("1.24.1".into()),
-                    path: "L/LO/LOCAL/Foo-Bar-1.24.1.tar.gz".into(),
+                    package: "Foo::Bar",
+                    from_version: Some("1.24"),
+                    from_path: "A/AU/AUTHOR/Foo-Bar-1.24.tar.gz",
+                    version: Some("1.24.1"),
+                    path: "L/LO/LOCAL/Foo-Bar-1.24.1.tar.gz",
                 },
                 Change::Removed {
-                    package: "Foo::Bar::Legacy".into(),
+                    package: "Foo::Bar::Legacy",
                     from_version: None,
-                    from_path: "A/AU/AUTHOR/Foo-Bar-1.24.tar.gz".into(),
+                    from_path: "A/AU/AUTHOR/Foo-Bar-1.24.tar.gz",
                 },
                 Change::Replaced {
-                    package: "Foo::Bar::Util".into(),
-                    from_version: Some("1.24".into()),
-                    from_path: "A/AU/AUTHOR/Foo-Bar-1.24.tar.gz".into(),
-                    version: Some("1.24.1".into()),
-                    path: "L/LO/LOCAL/Foo-Bar-1.24.1.tar.gz".into(),
+                    package: "Foo::Bar::Util",
+                    from_version: Some("1.24"),
+                    from_path: "A/AU/AUTHOR/Foo-Bar-1.24.tar.gz",
+                    version: Some("1.24.1"),
+                    path: "L/LO/LOCAL/Foo-Bar-1.24.1.tar.gz",
                 },
                 Change::Added {
-                    package: "Personal::Tools".into(),
-                    version: Some("0.01".into()),
-                    path: "L/LO/LOCAL/Personal-Tools-0.01.tar.gz".into(),
+                    package: "Personal::Tools",
+                    version: Some("0.01"),
+                    path: "L/LO/LOCAL/Personal-Tools-0.01.tar.gz",
                 },
             ]
         );
@@ -885,7 +1014,7 @@ mod tests {
                     package,
                     from_version,
                     ..
-                } => (package.clone(), from_version.clone()),
+                } => (package.to_string(), from_version.map(str::to_string)),
                 other => panic!("{other:?}"),
             })
             .collect();
@@ -996,7 +1125,7 @@ mod tests {
         );
         assert!(merged.changes.iter().any(|c| matches!(
             c,
-            Change::Replaced { from_path, .. } if from_path == "B/BA/BARISTA/Foo-Barista-2.0.tar.gz"
+            Change::Replaced { from_path, .. } if *from_path == "B/BA/BARISTA/Foo-Barista-2.0.tar.gz"
         )));
     }
 
@@ -1069,7 +1198,7 @@ mod tests {
         }
         let gz = Index::parse(FIXTURE).unwrap().to_gz_bytes().unwrap();
         for cut in 0..gz.len() {
-            let accepted = decode_index(&gz[..cut], DEFAULT_MAX_INDEX_BYTES)
+            let accepted = decode_index(&gz[..cut], Limits::default().bytes)
                 .ok()
                 .is_some_and(|text| Index::parse(&text).is_ok());
             assert!(!accepted, "accepted gzip index truncated to {cut} bytes");
@@ -1079,8 +1208,124 @@ mod tests {
     #[test]
     fn decode_is_bounded() {
         let gz = Index::parse(FIXTURE).unwrap().to_gz_bytes().unwrap();
-        assert_eq!(decode_index(&gz, DEFAULT_MAX_INDEX_BYTES).unwrap(), FIXTURE);
+        assert_eq!(decode_index(&gz, Limits::default().bytes).unwrap(), FIXTURE);
         let err = decode_index(&gz, 100).unwrap_err().to_string();
         assert!(err.contains("exceeds 100 bytes"), "{err}");
+    }
+
+    #[test]
+    fn decoding_is_bounded_and_exact() {
+        let gz = Index::parse(FIXTURE).unwrap().to_gz_bytes().unwrap();
+        let len = decode_index(&gz, 1 << 20).unwrap().len();
+        // The buffer never had to grow, which takes twice the memory.
+        let text = decode_index(&gz, len).unwrap();
+        assert_eq!((text.len(), text.capacity()), (len, len));
+        let message = |data: &[u8], max| decode_index(data, max).unwrap_err().to_string();
+        assert!(message(&gz, len - 1).contains("exceeds"));
+        assert_eq!(decode_index(text.as_bytes(), len).unwrap(), text);
+        assert!(message(text.as_bytes(), len - 1).contains("exceeds"));
+
+        // A wrong length at the end: more than that, less, and far too much.
+        let with = |declared: u32| {
+            let mut gz = gz.clone();
+            let at = gz.len() - 4;
+            gz[at..].copy_from_slice(&declared.to_le_bytes());
+            message(&gz, len)
+        };
+        assert!(with(len as u32 - 1).contains("more than it says"));
+        assert!(with(0).contains("more than it says"));
+        assert!(with(u32::MAX).contains("exceeds"));
+        assert!(decode_index(&[0x1f, 0x8b], len).is_err());
+
+        // Something after it, whose end isn't the length of the index, or by chance is.
+        let after = |more: &[u8]| message(&[&gz, more].concat(), 1 << 20);
+        let second = Index::parse(FIXTURE).unwrap().to_gz_bytes().unwrap();
+        assert!(after(&second).contains("something follows"));
+        assert!(after(&(len as u32).to_le_bytes()).contains("something follows"));
+        assert!(after(&(len as u32 + 1).to_le_bytes()).contains("something follows"));
+        for more in [&b"\0"[..], &[0; 512], b"junk"] {
+            after(more);
+        }
+    }
+
+    #[test]
+    fn rows_and_header_are_bounded() {
+        let err = |text: &str, max| Index::parse_limited(text, max).unwrap_err().to_string();
+        assert_eq!(Index::parse_limited(FIXTURE, 8).unwrap().len(), 8);
+        assert!(err(FIXTURE, 7).contains("has 8 package lines, and 7 is the most"));
+        // What it declares counts, even if there is less, and no row is kept beyond it.
+        let many = FIXTURE.replace("Line-Count:   8", "Line-Count: 99999999999");
+        assert!(err(&many, 8).contains("99999999999 package lines"));
+        let few = FIXTURE.replace("Line-Count:   8", "Line-Count: 1");
+        assert!(err(&few, 8).contains("declares 1 package lines but 8"));
+
+        let header = |len: usize| format!("X: {}\nLine-Count: 0\n\n", "x".repeat(len));
+        let most = MAX_HEADER_BYTES - header(0).len();
+        assert!(Index::parse(&header(most)).unwrap().is_empty());
+        assert!(err(&header(most + 1), 8).contains("the header has more than"));
+        assert!(err(&":\n".repeat(MAX_HEADER_BYTES), 8).contains("the header has more than"));
+
+        // Messages don't repeat all of a long line.
+        let long = "é".repeat(10_000);
+        let bad = format!("Line-Count: 2\n\n{long} 1 x y\n");
+        let twice = format!("Line-Count: 2\n\n{long} 1 x\n{long} 1 x\n");
+        for text in [&bad, &twice, &format!("{long}\n\n")] {
+            let err = err(text, 8);
+            assert!(err.contains('é') && err.len() < 300, "{err}");
+        }
+    }
+
+    #[test]
+    fn fields_are_bounded() {
+        let row = |f: [usize; 3]| {
+            let [p, v, a] = f.map(|n| "x".repeat(n));
+            let text = format!("Line-Count: 1\n\n{p} {v} {a}\n");
+            Index::parse(&text)
+                .map(|i| i.len())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(row([MAX_FIELD_BYTES; 3]), Ok(1));
+        for i in 0..3 {
+            let mut f = [1; 3];
+            f[i] = MAX_FIELD_BYTES + 1;
+            let err = row(f).unwrap_err();
+            assert!(
+                err.contains("more than 1024 bytes") && err.len() < 400,
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn affected_packages_are_bounded() {
+        let up = Index::parse(FIXTURE).unwrap();
+        for m in [manifest_with(|_| {}), suppress_foo_bar()] {
+            let foo_bar = up.rows.iter().filter(|r| r.path.contains("/Foo-Bar-"));
+            let needed: usize = foo_bar.map(cost).sum();
+            assert!(needed > 0);
+            merge_limited(&up, &m, needed).unwrap();
+            let err = merge_limited(&up, &m, needed - 1).unwrap_err().to_string();
+            assert!(
+                err.contains("too many packages") && err.contains("Foo-Bar"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_patch_that_forgets_many_packages() {
+        let more: Vec<_> = (0..250)
+            .map(|i| format!("Foo::Bar::X{i:03} 1.0 B/BA/BAR/Foo-Bar-1.24.tar.gz"))
+            .collect();
+        let text = fixture_with(&more.iter().map(String::as_str).collect::<Vec<_>>());
+        let m = manifest_with(|_| {});
+        let Error::Merge(problems) = merge_text(&text, &m).unwrap_err() else {
+            panic!();
+        };
+        assert_eq!(problems.len(), MAX_FORGOTTEN + 1, "{problems:?}");
+        assert_eq!(
+            problems.last().unwrap(),
+            "Foo-Bar: and 150 more upstream packages"
+        );
     }
 }

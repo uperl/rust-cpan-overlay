@@ -53,15 +53,19 @@ impl Names {
         // What is listed in `removes` may be gone from upstream's current release
         // too, but a public one that had it is as unwanted as before.
         let removed = merged.changes.iter().filter_map(|c| match c {
-            Change::Removed { package, .. } => Some(package),
+            Change::Removed { package, .. } => Some(*package),
             _ => None,
         });
         let gone = removed
-            .chain(replaced.iter().flat_map(|d| &d.removes))
+            .chain(
+                replaced
+                    .iter()
+                    .flat_map(|d| d.removes.iter().map(String::as_str)),
+            )
             .filter(|p| merged.index.get(p).is_none());
         Names {
             covered: covered.cloned().collect(),
-            gone: gone.cloned().collect(),
+            gone: gone.map(str::to_string).collect(),
             private: private(overlay, upstream),
             active,
         }

@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use cpan_overlay_core::{Index, Manifest, decode_index, index::DEFAULT_MAX_INDEX_BYTES, merge};
+use cpan_overlay_core::{Index, Manifest, decode_index, index::Limits, merge};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t = Instant::now();
     let raw = std::fs::read(index)?;
     let manifest = Manifest::from_json(&std::fs::read_to_string(manifest)?)?;
-    let text = decode_index(&raw, DEFAULT_MAX_INDEX_BYTES)?;
+    let text = decode_index(&raw, Limits::default().bytes)?;
     drop(raw);
     let upstream = Index::parse(&text)?;
     let parsed = t.elapsed();

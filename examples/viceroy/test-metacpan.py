@@ -926,5 +926,80 @@ def the_index_is_made_once(w):
         assert "merged index unavailable" in o.log(), o.log()
 
 
+def the_largest_request(w, name_length):
+    """A large overlay with an index at all limits, whoever asks for it first. Returns the
+    most memory that a request needed. Suppressed packages have names of this length."""
+    public = [release("Try-It", "0.32", "latest", {"Try::It": "0.32"})]
+    def modules(name, version):
+        return {f"{name.replace('-', '::')}::Module{i}": version for i in range(5)}
+
+    all, active, first = [], [], ["Try::It 0.32 A/AU/AUTHOR/Try-It-0.32.tar.gz"]
+    for i in range(700):
+        # Every release has an older one, and every other distribution is a patched one.
+        name, version = f"Some-Distribution-{'Name' * 3}X{i // 2}", f"1.{i % 2 + 1}"
+        kind = "patched" if i // 2 % 2 else "personal"
+        all.append(w.release(name, version, modules(name, version), kind))
+        if i % 2 and i < 300:
+            active.append(all[-1])
+            if kind == "patched":
+                first += [f"{m} 1.0 A/AU/AUTHOR/{name}-1.0.tar.gz" for m in modules(name, "")]
+    # As many as the overlay accepts.
+    left = catalog.MAX_AFFECTED - sum(map(catalog.cost, first[1:]))
+    row = "Paws::{:0%d} 1.0 J/JL/JLMARTIN/Paws-0.46.tar.gz" % (name_length - 6)
+    suppressed = left // catalog.cost(row.format(0))
+    first += [row.format(i) for i in range(suppressed)]
+    data, text = catalog.big_index(catalog.MAX_TEXT, catalog.MAX_ROWS, first)
+    assert 0.8 * catalog.MAX_DOWNLOAD < len(data) <= catalog.MAX_DOWNLOAD, len(data)
+
+    w.api.releases = public
+    s = w.settings(all, active + [{"name": "Paws", "kind": "suppressed", "rationale": "x"}])
+    for key in ("manifest_t-1", "modules_1_0"):
+        value = s.pop(key)
+        parts = [value[i:i + catalog.PART] for i in range(0, len(value), catalog.PART)]
+        prefix = key if key.startswith("manifest") else "modules_1"
+        s.update({f"{prefix}_{i}": p for i, p in enumerate(parts)})
+        if key.startswith("manifest"):
+            s["manifest_t-1_parts"] = str(len(parts))
+        else:
+            s["modules_1"] = json.dumps({"first": 0, "parts": len(parts), "sha256": sha256(value)})
+    index = "/modules/02packages.details.txt"
+    w.cpan.files[index + ".gz"] = data
+    most = {}
+    for who in ("mirror", "mirror, as text", "API, public", "API, own"):
+        with Overlay(w, s) as o:
+            if who.startswith("mirror"):
+                status, got, headers = o.request(index + ("" if "text" in who else ".gz"))
+                assert status == 200, (who, status, got[:200], o.log()[-2000:])
+                plain = got if "text" in who else catalog.gzip.decompress(got)
+                assert headers["content-length"] == str(len(got)), headers
+                assert b"/Paws-" not in plain and plain.count(b"/LOCAL/") == 5 * len(active)
+            elif "public" in who:
+                assert which(o, "Try::It") == "Try-It-0.32"
+            else:
+                assert which(o, all[1]["name"].replace("-", "::") + "::Module0").startswith("LOCAL ")
+            most[who] = max(int(n) for n in re.findall(r"used (\d+) MiB of memory", o.log()))
+            # From the cache. This needs little, and knows what is gone.
+            assert o.request(index)[0] == 200
+            if name_length < 200:  # Longer names are never valid in a query.
+                ask(o, row.format(1).split()[0], status=404)
+            assert len(re.findall(r"built the index", o.log())) == 1, o.log()[-3000:]
+    assert max(most.values()) <= MAX_MEMORY, most
+    return f"{suppressed} suppressed packages; MiB: {most}"
+
+
+# Of 128 MiB.
+MAX_MEMORY = 108
+
+
+@test
+def the_largest_request_with_many_packages(w):
+    return the_largest_request(w, 45)
+
+
+@test
+def the_largest_request_with_long_names(w):
+    return the_largest_request(w, 1024)
+
+
 if __name__ == "__main__":
     catalog.main(TESTS, [catalog.WASM])
