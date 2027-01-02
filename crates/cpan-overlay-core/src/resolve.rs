@@ -11,6 +11,7 @@ use crate::manifest::{Distribution, Manifest};
 use crate::modules::{Modules, Provides};
 use crate::requirement::Requirement;
 use crate::version::{Version, is_developer};
+use crate::{distname, published};
 
 pub use names::Names;
 
@@ -189,8 +190,7 @@ impl<'a> Overlay<'a> {
                 Name::Distribution(name) => names.covered.contains(name),
             };
         let private = || {
-            let private = names.private.as_ref().filter(|_| self.modules.is_some());
-            let private = private.ok_or(self.missing())?;
+            let private = self.private(names)?;
             Ok(match &query.name {
                 Name::Module(name) => private.modules.contains(&names::as_module(name)),
                 Name::Distribution(name) => private
@@ -220,6 +220,44 @@ impl<'a> Overlay<'a> {
             names,
             history,
         }))
+    }
+
+    /// The overlay's own release with this name, like `Foo-Bar-1.0`, withdrawn or not.
+    pub fn release(&self, names: &Names, name: &str) -> Result<Option<Release<'a>>, Unavailable> {
+        let is_it = |path: &str| {
+            let file = published::file_name(path);
+            distname::stem(file).unwrap_or(file) == name
+        };
+        // An older manifest can still have an archive that was withdrawn.
+        let is_withdrawn = |d: &&Distribution| {
+            let a = self.catalog.and_then(|c| c.artifact_by_path(&d.path));
+            a.is_some_and(|a| a.withdrawn.is_some())
+        };
+        let mut selected = self.manifest.releases().filter(|d| is_it(&d.path));
+        if let Some(d) = selected.next().filter(|d| !is_withdrawn(d)) {
+            return Ok(Some(Release {
+                active: names.active.contains(&d.name),
+                ..self.selected(d)
+            }));
+        }
+        let catalog = self.catalog.ok_or(Unavailable::Catalog)?;
+        // There can be another archive, such as a `.zip`.
+        let found = catalog.artifacts.iter().filter(|a| is_it(&a.path));
+        let found = found.min_by_key(|a| (a.withdrawn.is_some(), &a.path));
+        Ok(found.map(|a| self.older(a)))
+    }
+
+    /// Whether the public release `name` may be of a distribution that only the overlay has.
+    pub fn is_private_release(&self, names: &Names, name: &str) -> Result<bool, Unavailable> {
+        let private = self.private(names)?;
+        Ok(distname::possible_names(&names::as_distribution(name))
+            .any(|name| private.distributions.contains(name)))
+    }
+
+    /// The names that MetaCPAN must not be asked about.
+    fn private<'n>(&self, names: &'n Names) -> Result<&'n names::Private, Unavailable> {
+        let private = names.private.as_ref().filter(|_| self.modules.is_some());
+        private.ok_or(self.missing())
     }
 
     /// Whether MetaCPAN alone knows about the releases with this name.
@@ -280,6 +318,20 @@ impl<'a> Overlay<'a> {
         }
     }
 
+    /// A release that isn't active.
+    fn older(&self, a: &'a Artifact) -> Release<'a> {
+        Release {
+            name: &a.name,
+            version: &a.version,
+            path: &a.path,
+            sha256: &a.sha256,
+            md5: a.md5.as_deref(),
+            mtime: a.mtime.as_deref(),
+            active: false,
+            provides: self.modules.and_then(|m| Some(m.get(a)?.1)),
+        }
+    }
+
     /// The best release that will do, of those that aren't active or withdrawn.
     fn history(&self, names: &Names, query: &Query) -> Result<Option<Candidate<'a>>, Unavailable> {
         let catalog = self.catalog.ok_or(Unavailable::Catalog)?;
@@ -297,24 +349,15 @@ impl<'a> Overlay<'a> {
             .filter(|a| a.withdrawn.is_none() && !is_active(a))
             .filter(|a| query.accepts_developer_releases() || !is_developer(&a.version))
             .filter_map(|a| {
-                let provides = self.modules.and_then(|m| Some(m.get(a)?.1));
+                let release = self.older(a);
                 let version = match &query.name {
-                    Name::Module(name) => provides?.get(name)?.as_deref(),
+                    Name::Module(name) => release.provides?.get(name)?.as_deref(),
                     Name::Distribution(name) if a.name == *name => Some(a.version.as_str()),
                     Name::Distribution(_) => return None,
                 };
                 Some(Candidate {
                     version: Version::new(version),
-                    release: Release {
-                        name: &a.name,
-                        version: &a.version,
-                        path: &a.path,
-                        sha256: &a.sha256,
-                        md5: a.md5.as_deref(),
-                        mtime: a.mtime.as_deref(),
-                        active: false,
-                        provides,
-                    },
+                    release,
                 })
             })
             .filter(|c| query.accepts(&c.version));

@@ -189,8 +189,15 @@ catalog init --manifest manifest.json --generation 2026-12-01.0 \
 #### Release metadata
 
 The catalog can have a metadata document for each release, with what it provides and
-needs. The overlay doesn't use them yet; they are for prerequisites in the
-[MetaCPAN-compatible API](#metacpan-compatible-api), and optional.
+needs. They are optional. The [MetaCPAN-compatible API](#metacpan-compatible-api) takes the
+prerequisites of the overlay's releases from them; without one, they are unknown.
+
+The overlay reads the documents itself, even if the `delivery` of their backend is `redirect`. So
+link that backend to the Fastly service before you publish any, and allow the
+[redirects](#http-backends-delivery-and-redirects) that it needs. If a document can't be read,
+`release` queries for that release are a 502. Archives aren't affected. `verify` and `publish` check the
+documents by the same rules, but not that the backend is linked. A document can have at most 1 MiB.
+
 Download the archives to a directory, take the current catalog, and then:
 
 ```sh
@@ -307,7 +314,13 @@ https://cpan.example.com/metacpan/v1/download_url/Foo::Bar?version=>=1.2
 https://cpan.example.com/metacpan/v1/download_url/distribution/Foo-Bar
 https://cpan.example.com/metacpan/v1/module/Foo::Bar
 https://cpan.example.com/metacpan/v1/release/Foo-Bar
+https://cpan.example.com/metacpan/v1/release/LOCAL/Foo-Bar-1.2401
 ```
+
+The last one is for one release by author and name, also a public one that the overlay replaces or
+suppresses. `dependency` in a release has its prerequisites. For the overlay's own, `x_overlay` says whether those
+are `complete`, `dynamic` (`Makefile.PL` may change them) or `unknown`. They come from
+[metadata documents](#release-metadata).
 
 `POST release/_search` only knows the searches for releases of perl that `upt perl build` sends, unless the
 overlay has a perl itself. Everything else is a 501.
@@ -441,7 +454,7 @@ Two independent settings control an HTTP backend:
   bytes through the overlay; `"redirect"` answers with a 302 to the origin URL
   and the client follows it.
 * `redirects` decides whether the overlay itself follows redirects when it
-  fetches from the backend (proxied artifacts and the upstream index).
+  fetches from the backend (proxied artifacts, metadata documents and the upstream index).
   Without it, an origin redirect is a 502.
 
 ```json

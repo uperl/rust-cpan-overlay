@@ -53,13 +53,24 @@ pub fn readings(path: &str) -> impl Iterator<Item = DistInfo<'_>> {
 /// `Foo-0.6-1.0` could be Foo 0.6-1.0 too, and `Foo-0.6-.7` could be Foo-0.6 .7.
 pub fn certain_name(path: &str) -> Option<&str> {
     let info = split_last(path)?;
-    let like_version = |part: &&str| {
-        part.trim_start_matches(['v', 'V'])
-            .starts_with(|c: char| c.is_ascii_digit() || c == '.')
-    };
     // The version may go on after a '-', like `1.0-TRIAL`.
     let starts = info.name.split('-').skip(1).chain(info.version.split('-'));
-    (starts.filter(like_version).count() == 1).then_some(info.name)
+    (starts.filter(|part| like_version(part)).count() == 1).then_some(info.name)
+}
+
+/// Every name that the distribution of the release `name` may have, if there is any doubt
+/// about it. What follows the first `-` with something like a version after it may
+/// belong to either. If there is no such `-`, the version may be anywhere, or missing.
+pub fn possible_names(name: &str) -> impl Iterator<Item = &str> {
+    let dashes = || name.match_indices('-').map(|(i, _)| i);
+    let first = dashes().find(|i| like_version(&name[i + 1..]));
+    let ends = dashes().filter(move |i| *i >= first.unwrap_or(0));
+    ends.map(|i| &name[..i]).chain([name])
+}
+
+fn like_version(part: &str) -> bool {
+    part.trim_start_matches(['v', 'V'])
+        .starts_with(|c: char| c.is_ascii_digit() || c == '.')
 }
 
 /// `path` without the extension of an archive, if it has one.
@@ -102,6 +113,23 @@ fn is_dotted_version(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_that_a_release_may_have() {
+        for (release, want) in [
+            ("Foo-Bar-1.0", vec!["Foo-Bar", "Foo-Bar-1.0"]),
+            ("Foo-v1.0-TRIAL", vec!["Foo", "Foo-v1.0", "Foo-v1.0-TRIAL"]),
+            ("A-Foo-0.6-x", vec!["A-Foo", "A-Foo-0.6", "A-Foo-0.6-x"]),
+            ("Foo-0.6-1", vec!["Foo", "Foo-0.6", "Foo-0.6-1"]),
+            ("Foo-Bar-r5", vec!["Foo", "Foo-Bar", "Foo-Bar-r5"]),
+            ("Foo-.5", vec!["Foo", "Foo-.5"]),
+            ("Foo", vec!["Foo"]),
+            ("Foo-", vec!["Foo", "Foo-"]),
+            ("é-1", vec!["é", "é-1"]),
+        ] {
+            assert_eq!(possible_names(release).collect::<Vec<_>>(), want);
+        }
+    }
 
     fn p(s: &str) -> Option<(&str, &str)> {
         parse(s).map(|d| (d.name, d.version))

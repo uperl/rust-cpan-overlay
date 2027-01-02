@@ -408,6 +408,8 @@ the digest pinned in the catalog:
 - `optional_features`, next to `phases`, has more prerequisites by feature.
 - `about` is from the META file, and left out without one.
 - Unknown fields are errors, as in the catalog.
+- A document has at most 1 MiB (1,048,576 bytes). `release-metadata` doesn't make a longer one, the
+  publishing tool refuses it, and the overlay doesn't read it.
 
 A document can't be corrected after its digest is in a published catalog. It is stored next
 to the archive, with `.json` instead of the archive's extension.

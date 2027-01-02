@@ -340,7 +340,7 @@ impl World {
         let whole = (query.requirement.is_none() && !query.dev).then(|| {
             let name = query.name.clone();
             let is_module = matches!(name, Name::Module(_));
-            let answer = document_of(overlay.manifest, &stored, names, name, |ask| {
+            let ask = |ask: &Ask| {
                 let mut hits = documents.clone();
                 if !is_module {
                     assert_eq!(ask.path, "release/_search");
@@ -354,7 +354,9 @@ impl World {
                     status: 200,
                     body: hits.to_string(),
                 })
-            });
+            };
+            let none = |_: &crate::metacpan::Object| panic!("there is no document");
+            let answer = document_of(overlay.manifest, &stored, names, name, ask, none);
             match answer {
                 Err(Failure::NotFound) => "404".into(),
                 Err(other) => panic!("{other}"),

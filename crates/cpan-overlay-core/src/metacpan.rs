@@ -12,11 +12,14 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_perc
 use serde_json::{Value, json};
 
 use crate::catalog::{self, Catalog};
-use crate::manifest::{Manifest, valid_dist_name, valid_hex, valid_package};
+use crate::manifest::{
+    Backends, Manifest, valid_author_id, valid_dist_name, valid_hex, valid_package,
+};
 use crate::modules::{self, Modules};
 use crate::origin_url;
 use crate::published::{Lookup, Source};
 use crate::redirect::Url;
+use crate::release::{self, Prerequisites};
 use crate::requirement::Requirement;
 use crate::resolve::{
     Answer, Choice, Hit, Name, Names, Overlay, Plan, Query, Release, Status, Unavailable,
@@ -41,6 +44,12 @@ pub enum Call {
     DownloadUrl(Name),
     /// `module/{module}` or `release/{distribution}`.
     Document(Name),
+    /// `release/{author}/{release}`.
+    Release {
+        author: String,
+        /// With its version, like `Foo-Bar-1.0`.
+        name: String,
+    },
     /// `release/_search`. The body says for what: [`PerlSearch::parse`].
     SearchReleases,
     /// There can't be anything with such a name, so nobody has to be asked.
@@ -64,7 +73,18 @@ impl Call {
             return Call::Unsupported;
         }
         let parts: Vec<_> = path.split('/').collect();
+        let decode = |s| percent_decode_str(s).decode_utf8().ok();
         let (is_module, is_document, name) = match parts[..] {
+            // Others, like `release/versions/Foo`, aren't about one release.
+            ["release", author, name] if valid_author_id(author) => {
+                return match decode(name).filter(|name| valid_release_name(name)) {
+                    Some(name) => Call::Release {
+                        author: author.into(),
+                        name: name.into_owned(),
+                    },
+                    None => Call::NoSuchName,
+                };
+            }
             // These aren't names on MetaCPAN.
             ["module" | "release", "_search" | "_mapping"]
             | ["release", "recent" | "top_uploaders"] => return Call::Unsupported,
@@ -74,7 +94,7 @@ impl Call {
             ["release", name] => (false, true, name),
             _ => return Call::Unsupported,
         };
-        let Ok(name) = percent_decode_str(name).decode_utf8() else {
+        let Some(name) = decode(name) else {
             return Call::NoSuchName;
         };
         let name = name.into_owned();
@@ -90,6 +110,13 @@ impl Call {
             false => Call::DownloadUrl(name),
         }
     }
+}
+
+/// Whether MetaCPAN may have a release with this name. Old ones have all kinds of names.
+fn valid_release_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.contains(|c: char| c == '/' || c.is_whitespace() || c.is_control())
 }
 
 /// Why there is no answer. The details are for the log, and not for clients.
@@ -110,6 +137,9 @@ pub enum Failure {
     /// MetaCPAN can't be reached, or says something unexpected.
     #[error("MetaCPAN: {0}")]
     MetaCpan(String),
+    /// The metadata document of one of the overlay's releases can't be used.
+    #[error("metadata document {0}")]
+    Metadata(String),
 }
 
 impl Failure {
@@ -120,7 +150,7 @@ impl Failure {
             Failure::Withdrawn(_) => 410,
             Failure::Unsupported => 501,
             Failure::Unavailable(_) => 503,
-            Failure::MetaCpan(_) => 502,
+            Failure::MetaCpan(_) | Failure::Metadata(_) => 502,
         }
     }
 
@@ -132,6 +162,7 @@ impl Failure {
             Failure::Unsupported => "This overlay does not support this query",
             Failure::Unavailable(_) => "This overlay cannot answer that right now",
             Failure::MetaCpan(_) => "MetaCPAN is needed for this answer, and did not give one",
+            Failure::Metadata(_) => "The metadata document of this release is unavailable",
         };
         json!({"code": self.status(), "message": message}).to_string()
     }
@@ -159,22 +190,42 @@ pub struct Reply {
     pub body: String,
 }
 
+/// Where a metadata document is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Object<'a> {
+    /// The catalog's, and not the manifest's.
+    pub backends: &'a Backends,
+    pub backend: &'a str,
+    pub object: &'a str,
+}
+
+impl Object<'_> {
+    /// Read the `body` of a metadata document, but not more than one can have.
+    pub fn read(body: impl Read) -> Result<String, String> {
+        read_at_most(release::MAX_DOCUMENT_LEN as u64, body)
+    }
+}
+
 /// The longest answer from MetaCPAN that is read. A full search takes less than a quarter.
 const MAX_REPLY_LEN: u64 = 1024 * 1024;
 
 impl Reply {
     /// Read the `body` of an answer, but not more than there is reason to.
     pub fn read(status: u16, body: impl Read) -> Result<Self, String> {
-        let mut bytes = Vec::new();
-        body.take(MAX_REPLY_LEN + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("can't read the answer: {e}"))?;
-        if bytes.len() as u64 > MAX_REPLY_LEN {
-            return Err(format!("the answer has more than {MAX_REPLY_LEN} bytes"));
-        }
-        let body = String::from_utf8(bytes).map_err(|e| format!("the answer: {e}"))?;
+        let body = read_at_most(MAX_REPLY_LEN, body)?;
         Ok(Reply { status, body })
     }
+}
+
+fn read_at_most(max: u64, body: impl Read) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    body.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("can't read the answer: {e}"))?;
+    if bytes.len() as u64 > max {
+        return Err(format!("the answer has more than {max} bytes"));
+    }
+    String::from_utf8(bytes).map_err(|e| format!("the answer: {e}"))
 }
 
 /// What the overlay's releases are and provide, as far as that can be loaded.
@@ -330,20 +381,27 @@ pub fn download_url(
 
 /// The JSON for `module/{module}` or `release/{distribution}`: a document about the
 /// release that [`download_url`] gives for the same name without a version. MetaCPAN's own
-/// answers have other rules.
+/// answers have other rules. `read` gets a metadata document.
 pub fn document(
     manifest: &Manifest,
     stored: &Stored,
     names: &Names,
     name: Name,
     mut ask: impl FnMut(&Ask) -> Result<Reply, String>,
+    read: impl Fn(&Object) -> Result<String, String>,
 ) -> Result<String, Failure> {
     let query = Query {
         name,
         requirement: None,
         dev: false,
     };
-    let local = |r: &Release| Ok(local_document(r, &query.name, manifest, stored)?.to_string());
+    let local = |r: &Release| {
+        let document = match &query.name {
+            Name::Module(name) => local_file(r, name, manifest, stored)?,
+            Name::Distribution(_) => local_release(r, manifest, stored, &read)?,
+        };
+        Ok(document.to_string())
+    };
     let overlay = stored.overlay(manifest);
     let question = match overlay.plan(names, &query)? {
         Plan::Known(None) => return Err(Failure::NotFound),
@@ -352,7 +410,7 @@ pub fn document(
     };
     let left_out = match query.name {
         Name::Module(_) => json!(["pod"]),
-        Name::Distribution(_) => json!(["metadata", "provides"]),
+        Name::Distribution(_) => json!(TOO_LONG),
     };
     let reply = ask(&search(&query, json!({"excludes": left_out})));
     let (hits, mut documents) = hits(&reply.map_err(Failure::MetaCpan)?, &query.name)?;
@@ -368,6 +426,36 @@ pub fn document(
             Ok(document.to_string())
         }
     }
+}
+
+/// What a release document doesn't have here, because some would be too long.
+const TOO_LONG: [&str; 2] = ["metadata", "provides"];
+
+/// The JSON for `release/{author}/{release}`. This is about one release, and not the best
+/// one, so it also finds public ones that the overlay replaces or suppresses.
+pub fn release(
+    manifest: &Manifest,
+    stored: &Stored,
+    names: &Names,
+    (author, name): (&str, &str),
+    mut ask: impl FnMut(&Ask) -> Result<Reply, String>,
+    read: impl Fn(&Object) -> Result<String, String>,
+) -> Result<String, Failure> {
+    let overlay = stored.overlay(manifest);
+    let document = if author == manifest.namespace {
+        let release = overlay.release(names, name)?.ok_or(Failure::NotFound)?;
+        local_release(&release, manifest, stored, &read)?
+    } else if overlay.is_private_release(names, name)? {
+        return Err(Failure::NotFound);
+    } else {
+        let request = one_release(author, name, json!({"excludes": TOO_LONG}));
+        let reply = ask(&request).map_err(Failure::MetaCpan)?;
+        the_release(&reply, author, name)
+            .map_err(|why| Failure::MetaCpan(format!("release {author}/{name}: {why}")))?
+            .ok_or(Failure::NotFound)?
+    };
+    // Unlike for `release/{distribution}`, MetaCPAN has this around it.
+    Ok(json!({"release": document, "total": 1}).to_string())
 }
 
 /// Make sure that this file has the module with the version that was found, and no higher
@@ -572,41 +660,111 @@ fn local(r: &Release, manifest: &Manifest, stored: &Stored) -> Result<Value, Fai
     Ok(v)
 }
 
-/// The same release as a file with the module `name`, or as a release document. They only
-/// have what clients use, and what is known here.
-fn local_document(
-    r: &Release,
-    name: &Name,
-    manifest: &Manifest,
-    stored: &Stored,
-) -> Result<Value, Failure> {
+/// What files and releases have in common. They only have what clients use, and what is
+/// known here.
+fn local_document(r: &Release, manifest: &Manifest, stored: &Stored) -> Result<Value, Failure> {
     let mut v = local(r, manifest, stored)?;
     v["author"] = manifest.namespace.as_str().into();
     v["authorized"] = true.into();
     let developer = is_developer(r.version);
     v["maturity"] = if developer { "developer" } else { "released" }.into();
-    match name {
-        Name::Module(name) => {
-            let mut module = json!({"authorized": true, "indexed": true, "name": name});
-            if let Some(Some(version)) = r.provides.and_then(|p| p.get(name)) {
-                module["version"] = version.as_str().into();
-            }
-            v["indexed"] = true.into();
-            v["module"] = json!([module]);
-            // Files don't have them.
-            for field in ["checksum_md5", "checksum_sha256"] {
-                v.as_object_mut().map(|v| v.remove(field));
-            }
-        }
-        Name::Distribution(_) => {
-            v["name"] = v["release"].take();
-            v.as_object_mut().map(|v| v.remove("release"));
-            v["archive"] = published::file_name(r.path).into();
-            // Without this, a missing `dependency` would look like there are none.
-            v["x_overlay"] = json!({"prerequisites": "unknown"});
-        }
+    Ok(v)
+}
+
+/// The same release as a file with the module `name`.
+fn local_file(
+    r: &Release,
+    name: &str,
+    manifest: &Manifest,
+    stored: &Stored,
+) -> Result<Value, Failure> {
+    let mut v = local_document(r, manifest, stored)?;
+    let mut module = json!({"authorized": true, "indexed": true, "name": name});
+    if let Some(Some(version)) = r.provides.and_then(|p| p.get(name)) {
+        module["version"] = version.as_str().into();
+    }
+    v["indexed"] = true.into();
+    v["module"] = json!([module]);
+    // Files don't have them.
+    for field in ["checksum_md5", "checksum_sha256"] {
+        v.as_object_mut().map(|v| v.remove(field));
     }
     Ok(v)
+}
+
+/// The same release as a release document.
+fn local_release(
+    r: &Release,
+    manifest: &Manifest,
+    stored: &Stored,
+    read: impl Fn(&Object) -> Result<String, String>,
+) -> Result<Value, Failure> {
+    let mut v = local_document(r, manifest, stored)?;
+    v["name"] = v["release"].take();
+    v.as_object_mut().map(|v| v.remove("release"));
+    v["archive"] = published::file_name(r.path).into();
+    let (status, dependency) = match prerequisites(r, stored, read)? {
+        Prerequisites::Complete(known) => ("complete", Some(dependency(&known.phases))),
+        Prerequisites::Dynamic(known) => ("dynamic", Some(dependency(&known.phases))),
+        Prerequisites::Unknown {} => ("unknown", None),
+    };
+    // Without this, a missing `dependency` would look like there are none.
+    v["x_overlay"] = json!({"prerequisites": status});
+    if let Some(dependency) = dependency {
+        v["dependency"] = dependency;
+    }
+    Ok(v)
+}
+
+/// From the metadata document. They are only unknown if there is none, or if it says so.
+fn prerequisites(
+    r: &Release,
+    stored: &Stored,
+    read: impl Fn(&Object) -> Result<String, String>,
+) -> Result<Prerequisites, Failure> {
+    let catalog = stored.catalog.as_ref().ok().and_then(Option::as_ref);
+    let described = catalog.and_then(|catalog| {
+        let artifact = catalog.artifact_by_path(r.path)?;
+        Some((catalog, artifact, artifact.metadata.as_ref()?))
+    });
+    let Some((catalog, artifact, metadata)) = described else {
+        return Ok(Prerequisites::Unknown {});
+    };
+    let object = Object {
+        backends: &catalog.backends,
+        // A valid catalog has it.
+        backend: artifact.backend.as_deref().unwrap_or_default(),
+        object: &metadata.object,
+    };
+    let document = read(&object).and_then(|text| {
+        let sha256 = sha256_hex(text.as_bytes());
+        if sha256 != metadata.sha256 {
+            return Err(format!("its SHA-256 is {sha256}"));
+        }
+        release::Document::from_json(&text, artifact).map_err(|e| e.join("; "))
+    });
+    match document {
+        Ok(document) => Ok(document.prerequisites),
+        Err(why) => Err(Failure::Metadata(format!("{}: {why}", metadata.object))),
+    }
+}
+
+/// As MetaCPAN lists them. It has no optional features either.
+fn dependency(phases: &release::Phases) -> Value {
+    let mut all = Vec::new();
+    for (phase, relationships) in phases {
+        for (relationship, modules) in relationships {
+            all.extend(modules.iter().map(|(module, version)| {
+                json!({
+                    "module": module,
+                    "phase": phase,
+                    "relationship": relationship,
+                    "version": version,
+                })
+            }));
+        }
+    }
+    all.into()
 }
 
 // ---------------------------------------------------------------------------
@@ -725,13 +883,17 @@ fn search(query: &Query, fields: Value) -> Ask {
 
 /// The checksums of the release that this hit is from. Files don't have them.
 fn checksums(document: &Value) -> Ask {
+    let text = |field: &str| document[field].as_str().unwrap_or_default();
+    let fields = json!(["author", "checksum_md5", "checksum_sha256", "name"]);
+    one_release(text("author"), text("release"), fields)
+}
+
+/// A release by its identity, also if it is only on BackPAN.
+fn one_release(author: &str, name: &str, fields: Value) -> Ask {
     let body = json!({
-        "query": {"bool": {"must": [
-            {"term": {"author": document["author"]}},
-            {"term": {"name": document["release"]}},
-        ]}},
+        "query": {"bool": {"must": [{"term": {"author": author}}, {"term": {"name": name}}]}},
         "size": 1,
-        "_source": ["author", "checksum_md5", "checksum_sha256", "name"],
+        "_source": fields,
     });
     Ask {
         path: "release/_search".into(),
@@ -882,6 +1044,19 @@ fn hits(reply: &Reply, asked: &Name) -> Result<(Vec<Hit>, Vec<Value>), Failure> 
         _ => found.into_iter().map(hit).collect::<Result<_, _>>(),
     });
     all.map_err(|why| Failure::MetaCpan(format!("search for {asked:?}: {why}")))
+}
+
+/// The release that [`one_release`] found.
+fn the_release(reply: &Reply, author: &str, name: &str) -> Result<Option<Value>, String> {
+    let Some(mut hit) = found(reply)?.into_iter().next() else {
+        return Ok(None);
+    };
+    let release = hit["_source"].take();
+    check(&release, "name")?;
+    if release["author"] != author || release["name"] != name {
+        return Err("the answer is about another release".into());
+    }
+    Ok(Some(release))
 }
 
 /// `document` as an answer for `download_url`.

@@ -205,6 +205,10 @@ mod tests {
         });
         let module = |name: &str| Call::DownloadUrl(Name::Module(name.into()));
         let distribution = |name: &str| Call::DownloadUrl(Name::Distribution(name.into()));
+        let release = |name: &str| Call::Release {
+            author: "AUTHOR".into(),
+            name: name.into(),
+        };
         for (path, want) in [
             ("/v1/download_url/Foo::Bar", module("Foo::Bar")),
             ("/v1/download_url/Foo%3A%3aBar", module("Foo::Bar")),
@@ -239,7 +243,16 @@ mod tests {
             ),
             ("/v1/module/Foo-Bar", Call::NoSuchName),
             ("/v1/release/Foo::Bar", Call::NoSuchName),
-            ("/v1/release/AUTHOR/Foo-Bar-1.0", Call::Unsupported),
+            ("/v1/release/AUTHOR/Foo-Bar-1.0", release("Foo-Bar-1.0")),
+            ("/v1/release/AUTHOR/Foo%2bBar,1:~2", release("Foo+Bar,1:~2")),
+            ("/v1/release/AUTHOR/Foo%20Bar-1.0", Call::NoSuchName),
+            ("/v1/release/AUTHOR/Foo%2FBar-1.0", Call::BadPath),
+            ("/v1/release/AUTHOR/%ff", Call::NoSuchName),
+            ("/v1/release/AUTHOR/", Call::NoSuchName),
+            // Not one release, but all of them.
+            ("/v1/release/versions/Foo-Bar", Call::Unsupported),
+            ("/v1/release/author/Foo-Bar-1.0", Call::Unsupported),
+            ("/v1/release/AUTHOR/Foo-Bar-1.0/x", Call::Unsupported),
             ("/v1/release/recent", Call::Unsupported),
             ("/v1/release/_search", Call::Unsupported),
             ("/v1/module/_search", Call::Unsupported),
@@ -259,6 +272,7 @@ mod tests {
             ("/v1/file/_search", Call::Unsupported),
             ("/v1/module/_search", Call::Unsupported),
             ("/v1/release/Foo-Bar", Call::Unsupported),
+            ("/v1/release/AUTHOR/Foo-Bar-1.0", Call::Unsupported),
         ] {
             let path = format!("/metacpan{path}");
             assert_eq!(route(&m, "POST", &path), Route::MetaCpan(want), "{path}");
