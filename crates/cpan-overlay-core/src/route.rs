@@ -9,6 +9,8 @@ pub enum Route<'a> {
     Home,
     /// How to configure clients.
     Configure,
+    /// The icon of the pages.
+    Favicon,
     /// The mount path without its `/`, only with a [`Prefix`](crate::Prefix).
     /// Relative links need that, so redirect to it.
     Mount,
@@ -58,6 +60,7 @@ pub fn route<'a>(manifest: &'a Manifest, method: &str, path: &'a str) -> Route<'
     match path {
         "/" => return Route::Home,
         "/configure" => return Route::Configure,
+        "/favicon.ico" => return Route::Favicon,
         "/modules/02packages.details.txt.gz" => return Route::Index { compressed: true },
         "/modules/02packages.details.txt" => return Route::Index { compressed: false },
         _ => {}
@@ -151,6 +154,9 @@ mod tests {
         let m = m();
         assert_eq!(route(&m, "GET", "/"), Route::Home);
         assert_eq!(route(&m, "HEAD", "/configure"), Route::Configure);
+        assert_eq!(route(&m, "GET", "/favicon.ico"), Route::Favicon);
+        assert_eq!(route(&m, "HEAD", "/favicon.ico"), Route::Favicon);
+        assert_eq!(route(&m, "POST", "/favicon.ico"), Route::MethodNotAllowed);
         assert_eq!(route(&m, "POST", "/configure"), Route::MethodNotAllowed);
         assert_eq!(
             route(&m, "HEAD", "/modules/02packages.details.txt.gz"),

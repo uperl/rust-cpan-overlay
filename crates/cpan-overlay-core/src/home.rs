@@ -92,12 +92,13 @@ pub(crate) fn quoted(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// A page up to the start of its body.
+/// A page up to the start of its body. Like all links, the one to the icon is relative.
 pub(crate) fn head(title: &str) -> String {
     let mut html = String::new();
     html.push_str("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">");
     html.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
     html.push_str(&format!("<title>{}</title>", esc(title)));
+    html.push_str("<link rel=\"icon\" href=\"favicon.ico\">");
     html.push_str(
         "<style>body{font-family:system-ui,sans-serif;max-width:50rem;margin:2rem auto;padding:0 1rem;line-height:1.5}\
          code,pre{background:#f3f3f3;padding:.1rem .3rem}pre{padding:.6rem;overflow-x:auto}\
@@ -266,7 +267,11 @@ mod tests {
             let elsewhere = |l: &&String| !l.starts_with(&format!("{address}/authors/id/"));
             assert_eq!(
                 links.iter().filter(elsewhere).collect::<Vec<_>>(),
-                [&format!("{address}/configure"), &REPO_URL.to_string()]
+                [
+                    &format!("{address}/favicon.ico"),
+                    &format!("{address}/configure"),
+                    &REPO_URL.to_string()
+                ]
             );
         }
         let prefix = Prefix::from_setting(Some("/perl/cpan")).unwrap();

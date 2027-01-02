@@ -512,11 +512,12 @@ mirror-base-url = "https://a.example/a'b\"c$d;@e""#
     fn links_stay_on_the_page_or_go_home() {
         let html = page(|v| v["site"]["title"] = "<b>x".into(), "/perl");
         assert!(!html.contains("<b>"));
+        assert!(html.contains("<link rel=\"icon\" href=\"favicon.ico\">"));
         for link in html.split("href=\"").skip(1) {
             let link = link.split('"').next().unwrap();
             match link.strip_prefix('#') {
                 Some(id) => assert!(html.contains(&format!("<h2 id=\"{id}\">")), "{id}"),
-                None => assert_eq!(link, "./"),
+                None => assert!(["./", "favicon.ico"].contains(&link), "{link}"),
             }
         }
     }

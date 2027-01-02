@@ -242,13 +242,13 @@ class Overlay:
     def log(self):
         return self.logfile.read_text(errors="replace")
 
-    def request(self, path, method="GET"):
+    def request(self, path, method="GET", headers={}):
         """Ask for this path of the mirror, below the prefix if there is one."""
-        return self.request_raw(self.prefix + path, method)
+        return self.request_raw(self.prefix + path, method, headers)
 
-    def request_raw(self, path, method="GET"):
+    def request_raw(self, path, method="GET", headers={}):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
-        c.request(method, path)
+        c.request(method, path, headers=headers)
         r = c.getresponse()
         data = r.read()
         c.close()
@@ -764,6 +764,34 @@ def links(page, url):
     """Where the links to archives in the page at this URL go."""
     found = [urllib.parse.urljoin(url, h) for h in re.findall('href="([^"]*)"', page)]
     return [f for f in found if "/authors/id/" in f]
+
+
+@test
+def the_icon(w):
+    """Both pages have it, and it is served like other files."""
+    icon = (ROOT / "assets/favicon.ico").read_bytes()
+    s = settings(w.manifest(), w.catalog())
+    for prefix in ("", "/perl/cpan"):
+        w.prefix = prefix
+        with Overlay(w, s) as o:
+            for page in ("/", "/configure"):
+                found = re.findall('<link rel="icon" href="([^"]*)">', o.request(page)[1].decode())
+                assert [urllib.parse.urljoin(prefix + page, f) for f in found] == [f"{prefix}/favicon.ico"], found
+            status, data, headers = o.request("/favicon.ico")
+            assert (status, data) == (200, icon), status
+            for method, want in (("GET", icon), ("HEAD", b"")):
+                status, data, h = o.request("/favicon.ico", method)
+                assert (status, data, h["content-type"]) == (200, want, "image/x-icon"), h
+                # Viceroy drops the length for HEAD.
+                assert method == "HEAD" or h["content-length"] == str(len(icon)), h
+                assert "max-age" in h["cache-control"], h
+                status, data, h = o.request("/favicon.ico", method, {"If-None-Match": headers["etag"]})
+                assert (status, data, h["etag"]) == (304, b"", headers["etag"]), (status, h)
+            assert o.request("/favicon.ico", headers={"If-None-Match": '"x"'})[:2] == (200, icon)
+            assert o.request("/favicon.ico", "POST")[0] == 405
+            if prefix:
+                assert o.request_raw("/favicon.ico")[0] == 404
+    assert "/favicon.ico" not in w.cpan.seen, w.cpan.seen
 
 
 @test

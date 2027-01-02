@@ -336,6 +336,7 @@ Generate HTML using Rust and the effective configuration/index snapshot. Keep it
 |---|---|
 | `/` | Instance description, upstream status, installation instructions, patched and personal distribution summaries |
 | `/configure` | Detailed client configuration, temporary/persistent examples, authentication and reset instructions |
+| `/favicon.ico` | The icon of all pages, from `assets/` |
 | `/distributions` | Filterable or paginated custom distribution list |
 | `/distributions/{name}` | Versions, provided packages, policy, source, patch provenance, hashes and download links |
 | `/patches` | Explicit comparison with upstream, reasons and links to original releases |
