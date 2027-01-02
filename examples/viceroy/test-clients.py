@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""What cpanm, Carton and upt do with an overlay, its historical archives and its API, end to end.
+"""What CPAN clients do with an overlay, its historical archives and its API, and with the
+commands on its page about configuring them, end to end.
 
     cargo build --release --target wasm32-wasip1 -p cpan-overlay-compute
     examples/viceroy/test-clients.py [test...]
 
-Needs Python 3, Viceroy, make, cpanm, upt, Carton and Module::Signature. One test only
-runs if upt has `perl build`, as 0.1.9 does. The last two
-can be in a directory of their own:
+Needs Python 3, Viceroy, make, cpan, cpanm, upt, Carton and Module::Signature. One test only
+runs if upt has `perl build`, as 0.1.9 does, and two only with CPANPLUS. The last two
+and CPANPLUS can be in a directory of their own:
 
-    cpanm -L /some/dir Carton Module::Signature
+    cpanm -L /some/dir Carton Module::Signature CPANPLUS
     PATH=/some/dir/bin:$PATH PERL5LIB=/some/dir/lib/perl5 examples/viceroy/test-clients.py
 
 This is offline: CPAN is a small fake one, and the public mirrors that Carton falls
@@ -16,6 +17,7 @@ back to are answered by a proxy, which also shows what was asked of them.
 """
 
 import gzip
+import html
 import http.client
 import http.server
 import importlib.util
@@ -23,6 +25,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -92,6 +95,21 @@ def upt_config(base):
     return f'[perl]\ndefault = "test"\n[perl.test]\ninstall-base = {json.dumps(str(base))}\n'
 
 
+class Public(Origin):
+    """The proxy that all public addresses are behind. It has what is in `files`, by URL,
+    and nothing over HTTPS, but `seen` has the attempts."""
+
+    def __init__(self):
+        super().__init__({})
+        seen = self.seen
+
+        def connect(handler):
+            seen.append("https://" + handler.path.removesuffix(":443"))
+            handler.send_error(502)
+
+        self.server.RequestHandlerClass.do_CONNECT = connect
+
+
 class Client:
     """A user's home and project directories."""
 
@@ -105,7 +123,7 @@ class Client:
         self.upt_config = self.path / "upt.toml"
         self.upt_config.write_text(upt_config(self.project / "local"))
         self.environ = dict(os.environ)
-        self.public = Origin({})
+        self.public = Public()
 
     def __enter__(self):
         return self
@@ -588,8 +606,234 @@ def upt_builds_perl_through_the_api(_):
         w.close()
 
 
+class Configured(Client):
+    """Runs the commands that are on the page about configuring clients."""
+
+    def __init__(self, o, name="Foo"):
+        super().__init__()
+        status, page, headers = o.request("/configure")
+        assert status == 200, page
+        self.blocks = {i: html.unescape(text).replace("Some::Module", name) for i, text in
+                       re.findall(r'<pre id="([^"]+)">(.*?)</pre>', page.decode(), re.S)}
+        self.ran = set()
+        # CPANPLUS runs this to install unless it's told otherwise. Nothing here may.
+        self.bin = self.path / "bin"
+        self.bin.mkdir()
+        (self.bin / "sudo").write_text('#!/bin/sh\necho "no sudo in tests" >&2\nexit 1\n')
+        (self.bin / "sudo").chmod(0o700)
+        self.env = {"PATH": f"{self.bin}:{os.environ['PATH']}", "PERL_MM_USE_DEFAULT": "1",
+                    "PERL_MM_OPT": f"INSTALL_BASE={self.project / 'local'}",
+                    "PERL_CPANM_OPT": ""}
+
+    def block(self, i):
+        self.ran.add(i)
+        return self.blocks[i]
+
+    def sh(self, *commands, **more):
+        """In one shell, which has only the project's library to install into."""
+        return self.run("sh", "-ec", "\n".join(commands), **{**self.env, **more})
+
+    def cpan(self, commands):
+        """In a session of the shell of CPAN.pm."""
+        (self.path / "commands").write_text(commands + "\n")
+        return self.sh(f"cpan < '{self.path / 'commands'}'")
+
+    def installs(self, result, version="1.0", name="Foo"):
+        """From the overlay, and without asking anybody else."""
+        ok, out = result
+        assert ok and self.has(name, version), out
+        assert self.public.seen == [], (self.public.seen, out)
+        self.clean()
+
+    def asks_elsewhere(self, result):
+        """As it does without the overlay."""
+        _, out = result
+        assert self.public.seen and self.installed("Foo") is None, (self.public.seen, out)
+        self.clean()
+
+
+def for_configuring(w):
+    """An overlay with Foo, which CPAN doesn't have."""
+    foo = put(w, "Foo", "1.0")
+    publish_upstream(w, "1.0", listed=["1.0"], stored=["1.0"])
+    # CPAN.pm only forgets what isn't in the index anymore if this is in there.
+    index = gzip.decompress(w.cpan.files["/modules/02packages.details.txt.gz"]).decode()
+    index += "CPAN  2.38  A/AN/ANDK/CPAN-2.38.tar.gz\n"
+    index = re.sub(r"(?m)^Line-Count:.*$", "Line-Count: 2", index)
+    w.cpan.files["/modules/02packages.details.txt.gz"] = gzip.compress(index.encode())
+    w.cpan.files["/modules/03modlist.data.gz"] = gzip.compress(
+        b"File: 03modlist.data\n\npackage CPAN::Modulelist;\nsub data { return {} }\n1;\n")
+    # As on the real CPAN, which reserves LOCAL. CPANPLUS needs that.
+    w.cpan.files["/authors/01mailrc.txt.gz"] = gzip.compress(
+        b'alias AUTHOR "An Author <author@example.com>"\n'
+        b'alias LOCAL "Reserved Local Account <local@cpan.org>"\n')
+    return foo
+
+
+def configured(prefix, run, api=False):
+    """Run this with an overlay that has its own address on the page."""
+    w = metacpan.World()
+    w.prefix = prefix
+    try:
+        foo = for_configuring(w)
+        with Front() as front:
+            if api:
+                release = ours(w, "Foo", "1.0")
+                o = front.overlay(w, [release], [release])
+            else:
+                site = {"public_url": front.url}
+                o = overlay(w, w.manifest(foo, site=site), w.catalog(foo))
+            with o:
+                front.port = o.port
+                with Configured(o) as client:
+                    return run(w, client, front)
+    finally:
+        w.close()
+
+
+def shells(_, client, front):
+    block, sh = client.block, client.sh
+    library = {"PERL_CPANM_OPT": "-L local"}
+    client.installs(sh(block("cpanm-once"), **library))
+    # Also if another one is configured.
+    client.installs(sh(block("cpanm-once"),
+                       PERL_CPANM_OPT="-L local --from http://elsewhere.example"))
+    client.installs(sh(block("cpanm-always"), "cpanm -L local Foo"))
+    client.asks_elsewhere(sh(block("cpanm-always"), block("cpanm-undo"), "cpanm -L local Foo || :"))
+    # The same version again.
+    ok, out = sh(block("cpanm-once"), **library)
+    assert ok, out
+    ok, out = sh(block("cpanm-once"), **library)
+    assert ok and "up to date" in out, out
+    ok, out = sh(block("cpanm-again"), **library)
+    assert ok and "Successfully reinstalled Foo-1.0" in out, out
+    client.installs((ok, out))
+
+    (client.project / "cpanfile").write_text("requires 'Foo';\n")
+    snapshot = client.project / "cpanfile.snapshot"
+    for commands in ([block("carton-once")], [block("carton-always"), "carton install"]):
+        client.installs(sh(*commands))
+        snapshot.unlink()
+    client.asks_elsewhere(sh(block("carton-always"), block("carton-undo"), "carton install || :"))
+
+    client.installs(sh(upt_command(client, block("upt-once"))))
+    with client.upt_config.open("a") as f:
+        f.write(block("upt-always") + "\n")
+    client.installs(sh(upt_command(client, "upt cpan install Foo")))
+
+
+def upt_command(client, command):
+    """With the test's configuration file."""
+    return command.replace("upt ", f"upt --config '{client.upt_config}' ", 1)
+
+
+@test
+def the_commands_on_the_page(_):
+    for prefix in ("", "/perl/cpan"):
+        configured(prefix, shells)
+
+
+@test
+def the_commands_on_the_page_with_the_api(_):
+    def run(_, client, front):
+        assert "/metacpan/v1/" in client.blocks["upt-once"]
+        client.installs(client.sh(upt_command(client, client.block("upt-once"))))
+        assert any("/metacpan/v1/" in p for p in front.asked())
+        with client.upt_config.open("a") as f:
+            f.write(client.block("upt-always") + "\n")
+        client.installs(client.sh(upt_command(client, "upt cpan install Foo")))
+    configured("/perl", run, api=True)
+
+
+@test
+def carton_keeps_a_snapshot_until_it_is_updated(w):
+    """As the page says."""
+    one, two = put(w, "Foo", "1.0"), put(w, "Foo", "1.1")
+    with Client() as client:
+        with overlay(w, w.manifest(one), w.catalog(one)) as o:
+            client.lock(o, "Foo", "1.0")
+        with overlay(w, w.manifest(two), w.catalog(one, two)) as o:
+            client.reproduces(o, "Foo", "1.0")
+            ok, out = client.run("carton", "update", "Foo", PERL_CARTON_MIRROR=o_url(o))
+            assert ok and client.has("Foo", "1.1"), out
+
+
+def cpan_sessions(w, client, front):
+    block, cpan = client.block, client.cpan
+    mirror = f"o conf pushy_https 0\no conf urllist {w.cpan.url}\no conf commit\nreload index\n"
+    # The first configuration, with which everything is from cpan.org.
+    ok, out = cpan("o conf init")
+    assert ok, out
+    client.asks_elsewhere(cpan("install Foo"))
+    ok, out = cpan(block("cpan-show"))
+    assert ok and re.search(r"pushy_https\s+\[1\]", out), out
+    # There is an index already, which doesn't have it.
+    ok, out = cpan(mirror + "install Foo\no conf pushy_https 1\no conf commit")
+    assert client.installed("Foo") is None and client.public.seen == [], out
+    client.installs(cpan(block("cpan-once")))
+    # That isn't saved. Here cpan.org doesn't answer, so the index is still the old one.
+    ok, out = cpan("reload index")
+    assert ok and "https://cpan.org" in client.public.seen, (client.public.seen, out)
+    ok, out = cpan(block("cpan-always"))
+    assert ok and client.public.seen == [], (client.public.seen, out)
+    ok, out = cpan(block("cpan-show"))
+    assert ok and re.search(r"pushy_https\s+\[0\]", out) and front.url in out, out
+    client.installs(cpan("install Foo"))
+    ok, out = cpan("install Foo\nforce install Foo")
+    client.installs((ok, out))
+    ok, out = cpan(block("cpan-undo"))
+    assert ok and client.public.seen, out
+    ok, out = cpan(block("cpan-show"))
+    assert ok and re.search(r"pushy_https\s+\[1\]", out), out
+    # As with a CPAN.pm that had another mirror: the overlay's index is forgotten.
+    ok, out = cpan(mirror + "install Foo")
+    assert client.installed("Foo") is None and client.public.seen == [], out
+
+
+@test
+def the_commands_on_the_page_for_cpan_pm(_):
+    configured("", cpan_sessions)
+
+
+@test
+def the_commands_on_the_page_for_cpan_pm_below_a_prefix(_):
+    configured("/perl/cpan", cpan_sessions)
+
+
+def cpanplus_sessions(_, client, front):
+    block, sh = client.block, client.sh
+    # Without `sudo`, which it may have found. That's how this installs as a user.
+    ok, out = sh("""perl -MCPANPLUS::Backend -e '
+        my $conf = CPANPLUS::Backend->new->configure_object;
+        $conf->set_program(sudo => ""); $conf->save'""")
+    assert ok, out
+    ok, out = sh(block("cpanplus-always"))
+    assert ok and client.public.seen == [], (client.public.seen, out)
+    client.installs(sh(block("cpanplus-install")))
+    ok, out = sh("cpanp -i --force Foo")
+    client.installs((ok, out))
+    sh(block("cpanplus-undo") + " || :")
+    assert any("www.cpan.org" in u for u in client.public.seen), client.public.seen
+
+
+def with_cpanplus(prefix):
+    if subprocess.run(["perl", "-MCPANPLUS", "-e1"], capture_output=True).returncode:
+        return "not run: there is no CPANPLUS"
+    return configured(prefix, cpanplus_sessions)
+
+
+@test
+def the_commands_on_the_page_for_cpanplus(_):
+    return with_cpanplus("")
+
+
+@test
+def the_commands_on_the_page_for_cpanplus_below_a_prefix(_):
+    return with_cpanplus("/perl/cpan")
+
+
 def check_tools():
-    missing = [t for t in ("make", "cpanm", "carton", "cpansign", "upt") if not shutil.which(t)]
+    missing = [t for t in ("make", "cpan", "cpanm", "carton", "cpansign", "upt") if not shutil.which(t)]
     # Without it cpanm only warns, and verifies nothing.
     if subprocess.run(["perl", "-MModule::Signature", "-e1"], capture_output=True).returncode:
         missing.append("Module::Signature")

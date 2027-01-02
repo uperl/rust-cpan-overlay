@@ -358,12 +358,21 @@ cpanm --from https://cpan.example.com Foo::Bar
 export PERL_CPANM_OPT="--from https://cpan.example.com"
 ```
 
-For the CPAN.pm interactive shell, candidate commands are:
+For the CPAN.pm interactive shell:
 
 ```text
+cpan> o conf pushy_https 0
 cpan> o conf urllist https://cpan.example.com
 cpan> o conf commit
+cpan> reload index
 ```
+
+Implemented as `/configure` (`cpan-overlay-core::configure`), for cpanm, upt, CPAN.pm, Carton and CPANPLUS. `examples/viceroy/test-clients.py` runs the commands that are on the page. Observed with the versions that the page lists:
+
+- CPAN.pm since 2.29 ignores `urllist`, and so `cpan -M`, unless `pushy_https` is off: it only uses `cpan.org`. It keeps an index for a day, so a switch in either direction needs `reload index`.
+- cpanm with `--mirror` but without `--mirror-only` asks public metadata services first. Only `--from` is shown.
+- CPANPLUS skips packages of authors that aren't in `01mailrc.txt.gz`, which comes from upstream. `LOCAL` is in there. The page warns if the namespace is another one.
+- Carton falls back to public mirrors, which can't be turned off; the page warns about it.
 
 Verify exact commands and mirror-only behavior for supported client versions before publishing generated instructions. Include UPT instructions based on its actual interface; add tested instructions for Carton, Carmel and CPANPLUS where appropriate. Explain lockfile behavior, refreshing cached indexes, and reinstalling patched packages with unchanged versions. For authenticated instances, use verified credential configuration mechanisms rather than embedding secrets in displayed commands. For LAN installations, display the configured LAN address and distinguish plaintext HTTP from HTTPS.
 
