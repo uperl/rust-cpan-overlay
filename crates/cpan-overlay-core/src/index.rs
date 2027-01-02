@@ -4,7 +4,8 @@
 //! instances have a 128 MB heap. Rows therefore borrow `&str` slices of the
 //! decompressed text (and of the manifest) instead of owning strings, the
 //! sort does not allocate per-row keys, and output is streamed straight into
-//! the gzip encoder. Peak memory is roughly the text plus 48 bytes per row.
+//! the gzip encoder. Peak memory is roughly the text plus 48 bytes per row, and
+//! [`Limits`] bounds both before anything is allocated for them.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -15,28 +16,62 @@ use serde::Serialize;
 use crate::manifest::{Distribution, Entry, Kind, Manifest, Policy};
 use crate::{Error, distname, version};
 
-/// Default ceiling for a decompressed upstream index (the real one is
-/// ~25 MB today).
-pub const DEFAULT_MAX_INDEX_BYTES: u64 = 128 * 1024 * 1024;
+/// The largest upstream index that is accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Decompressed.
+    pub bytes: usize,
+    pub rows: usize,
+}
+
+impl Default for Limits {
+    /// For a computer. The real index has about 25 MB and 280,000 rows today.
+    fn default() -> Self {
+        Limits {
+            bytes: 128 * 1024 * 1024,
+            rows: 2_000_000,
+        }
+    }
+}
+
+/// The header has a few hundred bytes. Its values are copied.
+const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 /// Decompress (if gzipped) an upstream index into text, refusing to
 /// inflate beyond `max_bytes`.
-pub fn decode_index(data: &[u8], max_bytes: u64) -> Result<String, Error> {
-    let mut text = String::new();
-    let result = if data.starts_with(&[0x1f, 0x8b]) {
-        flate2::read::GzDecoder::new(data)
-            .take(max_bytes + 1)
-            .read_to_string(&mut text)
-    } else {
-        data.take(max_bytes + 1).read_to_string(&mut text)
-    };
-    result.map_err(|e| Error::Index(e.to_string()))?;
-    if text.len() as u64 > max_bytes {
-        return Err(Error::Index(format!(
-            "decompressed index exceeds {max_bytes} bytes"
-        )));
+///
+/// The text never moves to a larger buffer, as it and its copy may not both fit
+/// into memory.
+pub fn decode_index(data: &[u8], max_bytes: usize) -> Result<String, Error> {
+    let invalid = |e: String| Error::Index(e);
+    let too_long = || invalid(format!("decompressed index exceeds {max_bytes} bytes"));
+    if !data.starts_with(&[0x1f, 0x8b]) {
+        if data.len() > max_bytes {
+            return Err(too_long());
+        }
+        let text = std::str::from_utf8(data).map_err(|e| invalid(e.to_string()))?;
+        return Ok(text.to_string());
     }
-    Ok(text)
+    // Gzip has the length at the end.
+    let len = data.last_chunk().map_or(0, |b| u32::from_le_bytes(*b)) as usize;
+    if len > max_bytes {
+        return Err(too_long());
+    }
+    let mut text = Vec::new();
+    text.reserve_exact(len);
+    let mut decoder = flate2::read::GzDecoder::new(data);
+    let read = decoder.by_ref().take(len as u64).read_to_end(&mut text);
+    // At the end, this also checks the checksum.
+    let more = read.and_then(|_| decoder.read(&mut [0]));
+    if more.map_err(|e| invalid(e.to_string()))? > 0 {
+        return Err(invalid("the gzip data has more than it says".into()));
+    }
+    String::from_utf8(text).map_err(|e| invalid(e.to_string()))
+}
+
+/// The start of something in a message, as there can be a lot of it.
+fn excerpt(s: &str) -> &str {
+    &s[..s.floor_char_boundary(200)]
 }
 
 /// The single, well-formed `Line-Count` header value.
@@ -88,6 +123,11 @@ impl<'a> Index<'a> {
     /// end with a newline. An index that fails here must never be merged,
     /// cached or served.
     pub fn parse(text: &'a str) -> Result<Self, Error> {
+        Self::parse_limited(text, Limits::default().rows)
+    }
+
+    /// The same, but refusing more than `max_rows`.
+    pub fn parse_limited(text: &'a str, max_rows: usize) -> Result<Self, Error> {
         if !text.ends_with('\n') {
             return Err(Error::Index(
                 "index does not end with a newline (truncated?)".into(),
@@ -96,14 +136,25 @@ impl<'a> Index<'a> {
         let mut lines = text.lines().enumerate();
         let mut header = Vec::new();
         let mut boundary = false;
+        let mut header_len = 0;
         for (n, line) in &mut lines {
+            header_len += line.len() + 1;
+            if header_len > MAX_HEADER_BYTES {
+                return Err(Error::Index(format!(
+                    "the header has more than {MAX_HEADER_BYTES} bytes"
+                )));
+            }
             if line.trim().is_empty() {
                 boundary = true;
                 break;
             }
-            let (k, v) = line
-                .split_once(':')
-                .ok_or_else(|| Error::Index(format!("invalid header line {}: {line:?}", n + 1)))?;
+            let (k, v) = line.split_once(':').ok_or_else(|| {
+                Error::Index(format!(
+                    "invalid header line {}: {:?}",
+                    n + 1,
+                    excerpt(line)
+                ))
+            })?;
             header.push((k.trim(), v.trim().to_string()));
         }
         if !boundary {
@@ -112,33 +163,48 @@ impl<'a> Index<'a> {
             ));
         }
         let declared = declared_line_count(&header)?;
-        let mut rows = Vec::with_capacity(declared.min(1 << 20));
+        if declared > max_rows {
+            return Err(Error::Index(format!(
+                "the index has {declared} package lines, and {max_rows} is the most"
+            )));
+        }
+        let mut rows = Vec::with_capacity(declared);
+        let mut found = 0;
         for (n, line) in lines {
             let mut f = line.split_ascii_whitespace();
             match (f.next(), f.next(), f.next(), f.next()) {
                 (None, ..) => continue,
-                (Some(package), Some(version), Some(path), None) => rows.push(Row {
-                    package,
-                    version,
-                    path,
-                }),
+                (Some(package), Some(version), Some(path), None) => {
+                    found += 1;
+                    // Never more than there is room for.
+                    if found <= declared {
+                        rows.push(Row {
+                            package,
+                            version,
+                            path,
+                        });
+                    }
+                }
                 _ => {
                     return Err(Error::Index(format!(
-                        "invalid package line {}: {line:?}",
-                        n + 1
+                        "invalid package line {}: {:?}",
+                        n + 1,
+                        excerpt(line)
                     )));
                 }
             }
         }
-        if rows.len() != declared {
+        if found != declared {
             return Err(Error::Index(format!(
-                "Line-Count declares {declared} package lines but {} were found (truncated or corrupt index)",
-                rows.len()
+                "Line-Count declares {declared} package lines but {found} were found (truncated or corrupt index)"
             )));
         }
         rows.sort_by(|a, b| package_order(a.package, b.package));
         if let Some(w) = rows.windows(2).find(|w| w[0].package == w[1].package) {
-            return Err(Error::Index(format!("duplicate package {}", w[0].package)));
+            return Err(Error::Index(format!(
+                "duplicate package {}",
+                excerpt(w[0].package)
+            )));
         }
         Ok(Index { header, rows })
     }
@@ -1069,7 +1135,7 @@ mod tests {
         }
         let gz = Index::parse(FIXTURE).unwrap().to_gz_bytes().unwrap();
         for cut in 0..gz.len() {
-            let accepted = decode_index(&gz[..cut], DEFAULT_MAX_INDEX_BYTES)
+            let accepted = decode_index(&gz[..cut], Limits::default().bytes)
                 .ok()
                 .is_some_and(|text| Index::parse(&text).is_ok());
             assert!(!accepted, "accepted gzip index truncated to {cut} bytes");
@@ -1079,8 +1145,60 @@ mod tests {
     #[test]
     fn decode_is_bounded() {
         let gz = Index::parse(FIXTURE).unwrap().to_gz_bytes().unwrap();
-        assert_eq!(decode_index(&gz, DEFAULT_MAX_INDEX_BYTES).unwrap(), FIXTURE);
+        assert_eq!(decode_index(&gz, Limits::default().bytes).unwrap(), FIXTURE);
         let err = decode_index(&gz, 100).unwrap_err().to_string();
         assert!(err.contains("exceeds 100 bytes"), "{err}");
+    }
+
+    #[test]
+    fn decoding_is_bounded_and_exact() {
+        let gz = Index::parse(FIXTURE).unwrap().to_gz_bytes().unwrap();
+        let len = decode_index(&gz, 1 << 20).unwrap().len();
+        // The buffer never had to grow, which takes twice the memory.
+        let text = decode_index(&gz, len).unwrap();
+        assert_eq!((text.len(), text.capacity()), (len, len));
+        let message = |data: &[u8], max| decode_index(data, max).unwrap_err().to_string();
+        assert!(message(&gz, len - 1).contains("exceeds"));
+        assert_eq!(decode_index(text.as_bytes(), len).unwrap(), text);
+        assert!(message(text.as_bytes(), len - 1).contains("exceeds"));
+
+        // A wrong length at the end: more than that, less, and far too much.
+        let with = |declared: u32| {
+            let mut gz = gz.clone();
+            let at = gz.len() - 4;
+            gz[at..].copy_from_slice(&declared.to_le_bytes());
+            message(&gz, len)
+        };
+        assert!(with(len as u32 - 1).contains("more than it says"));
+        assert!(with(0).contains("more than it says"));
+        assert!(with(u32::MAX).contains("exceeds"));
+        assert!(decode_index(&[0x1f, 0x8b], len).is_err());
+    }
+
+    #[test]
+    fn rows_and_header_are_bounded() {
+        let err = |text: &str, max| Index::parse_limited(text, max).unwrap_err().to_string();
+        assert_eq!(Index::parse_limited(FIXTURE, 8).unwrap().len(), 8);
+        assert!(err(FIXTURE, 7).contains("has 8 package lines, and 7 is the most"));
+        // What it declares counts, even if there is less, and no row is kept beyond it.
+        let many = FIXTURE.replace("Line-Count:   8", "Line-Count: 99999999999");
+        assert!(err(&many, 8).contains("99999999999 package lines"));
+        let few = FIXTURE.replace("Line-Count:   8", "Line-Count: 1");
+        assert!(err(&few, 8).contains("declares 1 package lines but 8"));
+
+        let header = |len: usize| format!("X: {}\nLine-Count: 0\n\n", "x".repeat(len));
+        let most = MAX_HEADER_BYTES - header(0).len();
+        assert!(Index::parse(&header(most)).unwrap().is_empty());
+        assert!(err(&header(most + 1), 8).contains("the header has more than"));
+        assert!(err(&":\n".repeat(MAX_HEADER_BYTES), 8).contains("the header has more than"));
+
+        // Messages don't repeat all of a long line.
+        let long = "é".repeat(10_000);
+        let bad = format!("Line-Count: 2\n\n{long} 1 x y\n");
+        let twice = format!("Line-Count: 2\n\n{long} 1 x\n{long} 1 x\n");
+        for text in [&bad, &twice, &format!("{long}\n\n")] {
+            let err = err(text, 8);
+            assert!(err.contains('é') && err.len() < 300, "{err}");
+        }
     }
 }

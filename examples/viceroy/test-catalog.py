@@ -18,6 +18,7 @@ import http.server
 import json
 import os
 import pathlib
+import random
 import re
 import shutil
 import statistics
@@ -845,6 +846,79 @@ def mounting(w):
             for path in ("/", "/a/", PUBLIC):
                 assert o.request_raw(path)[0] == 503, (bad, path)
     assert w.cpan.seen == [], w.cpan.seen
+
+
+# As in crates/cpan-overlay-compute/src/app.rs.
+MAX_TEXT, MAX_ROWS, MAX_DOWNLOAD = 48 << 20, 600_000, 10 << 20
+
+
+def big_index(size, rows, declared=None):
+    """An index with this many bytes, as gzip and as text, that compresses like a real one."""
+    head = f"File: 02packages.details.txt\nWritten-By: test\nLine-Count: {declared or rows}\n\n"
+    width = (size - len(head)) // rows
+    random_part = random.Random(1).randbytes(7 * rows).hex()
+    lines = []
+    for i in range(rows):
+        line = f"P{i:07}::{random_part[14 * i:14 * i + 14]} 1 A/AU/AUTHOR/Dist-{i // 3}.tar.gz"
+        lines.append(line.ljust(width - 1, "x")[:width - 1])
+    lines[-1] += "x" * (size - len(head) - width * rows)
+    text = (head + "\n".join(lines) + "\n").encode()
+    assert len(text) == size, len(text)
+    return gzip.compress(text, 1, mtime=0), text
+
+
+@test
+def the_largest_index(w):
+    """At all limits at once. Returns how much memory that takes."""
+    index = "/modules/02packages.details.txt"
+    data, text = big_index(MAX_TEXT, MAX_ROWS)
+    assert 0.85 * MAX_DOWNLOAD < len(data) <= MAX_DOWNLOAD, len(data)
+    w.cpan.files[index + ".gz"] = data
+    one = w.put("Foo", "1.0")
+    for first in ("", ".gz"):
+        with Overlay(w, settings(w.manifest(one), w.catalog(one))) as o:
+            status, got, headers = o.request(index + first)
+            assert status == 200, (status, got[:200], o.log()[-2000:])
+            plain = gzip.decompress(got) if first else got
+            assert plain.count(b"\n") == text.count(b"\n") + 1 and b"/LOCAL/Foo-1.0.tar.gz" in plain
+            assert headers["content-length"] == str(len(got)), headers
+            # From the cache, in the other form.
+            status, got, headers = o.request(index + (".gz" if not first else ""))
+            assert status == 200 and (got if first else gzip.decompress(got)) == plain, status
+            used = int(re.search(r"(\d+) MiB of memory", o.log())[1])
+            assert used <= 104, used
+    return f"{used} of 128 MiB"
+
+
+@test
+def indexes_that_are_too_large(w):
+    """They are an error that the overlay survives, with its last index if there is one."""
+    index = "/modules/02packages.details.txt"
+    good = w.cpan.files[index + ".gz"]
+    noise = random.Random(1).randbytes(MAX_DOWNLOAD + 1 - 2)
+    bad = {
+        "decompressed index exceeds": big_index(MAX_TEXT + 1, 1000)[0],
+        "is the most": big_index(20 << 20, MAX_ROWS + 1)[0],
+        # Keeping all these rows would take 192 MiB.
+        "declares 1 package lines but 8000000": gzip.compress(
+            b"Line-Count: 1\n\n" + b"a 1 b\n" * 8_000_000, 1),
+        "the header has more than": gzip.compress(b"a:\n" * (MAX_TEXT // 3), 1),
+        "the download exceeds": b"\x1f\x8b" + noise,
+    }
+    s = settings(w.manifest(upstream={"backend": "cpan", "refresh_seconds": 1}), w.catalog())
+    for why, data in bad.items():
+        w.cpan.files[index + ".gz"] = data
+        with Overlay(w, s) as o:
+            status, got, headers = o.request(index + ".gz")
+            assert (status, headers.get("retry-after")) == (503, "60"), (why, status, got[:200])
+            assert why in o.log(), (why, o.log()[-2000:])
+            # It recovers, and then keeps what it has.
+            w.cpan.files[index + ".gz"] = good
+            o.public_works()
+            w.cpan.files[index + ".gz"] = data
+            time.sleep(1.2)
+            o.public_works()
+            assert "serving last-known-good index" in o.log(), why
 
 
 @test
