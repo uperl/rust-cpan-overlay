@@ -32,6 +32,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import urllib.parse
 
 HERE = pathlib.Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("test_metacpan", HERE / "test-metacpan.py")
@@ -228,7 +229,8 @@ class Front:
     """Passes requests on to an overlay, at an address that is known before it starts:
     answers of the API have complete URLs of its archives."""
 
-    def __init__(self):
+    def __init__(self, path=""):
+        """With a path, that isn't passed on."""
         self.seen = []
         front = self
 
@@ -237,7 +239,11 @@ class Front:
                 front.seen.append(self.path)
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 c = http.client.HTTPConnection("127.0.0.1", front.port, timeout=30)
-                c.request(self.command, self.path, body)
+                # Clients may escape more of it than was configured.
+                asked = urllib.parse.unquote(self.path)
+                if not asked.startswith(path):
+                    return self.send_error(404)
+                c.request(self.command, asked[len(path):] if path else self.path, body)
                 r = c.getresponse()
                 data = r.read()
                 c.close()
@@ -253,7 +259,7 @@ class Front:
                 pass
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        self.url = f"http://127.0.0.1:{self.server.server_port}{path}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def __enter__(self):
@@ -670,13 +676,14 @@ def for_configuring(w):
     return foo
 
 
-def configured(prefix, run, api=False):
-    """Run this with an overlay that has its own address on the page."""
+def configured(prefix, run, api=False, path=""):
+    """Run this with an overlay that has its own address on the page. `path` is one that
+    only a proxy knows."""
     w = metacpan.World()
     w.prefix = prefix
     try:
         foo = for_configuring(w)
-        with Front() as front:
+        with Front(path) as front:
             if api:
                 release = ours(w, "Foo", "1.0")
                 o = front.overlay(w, [release], [release])
@@ -684,7 +691,7 @@ def configured(prefix, run, api=False):
                 site = {"public_url": front.url}
                 o = overlay(w, w.manifest(foo, site=site), w.catalog(foo))
             with o:
-                front.port = o.port
+                front.port, front.address = o.port, front.url + prefix
                 with Configured(o) as client:
                     return run(w, client, front)
     finally:
@@ -700,6 +707,13 @@ def shells(_, client, front):
                        PERL_CPANM_OPT="-L local --from http://elsewhere.example"))
     client.installs(sh(block("cpanm-always"), "cpanm -L local Foo"))
     client.asks_elsewhere(sh(block("cpanm-always"), block("cpanm-undo"), "cpanm -L local Foo || :"))
+    # It keeps the other options, and the undo does too.
+    for before in ("", "-L local", "-L local --from http://elsewhere.example"):
+        ok, out = sh(block("cpanm-always"), 'echo "<$PERL_CPANM_OPT>"', block("cpanm-undo"),
+                     'printenv PERL_CPANM_OPT | sed "s/.*/<&>/"', PERL_CPANM_OPT=before)
+        assert ok and out == f"<{before} --from {front.address}>\n<{before}>\n", out
+        if before:
+            client.installs(sh(block("cpanm-always"), "cpanm Foo", PERL_CPANM_OPT=before))
     # The same version again.
     ok, out = sh(block("cpanm-once"), **library)
     assert ok, out
@@ -758,36 +772,63 @@ def carton_keeps_a_snapshot_until_it_is_updated(w):
             assert ok and client.has("Foo", "1.1"), out
 
 
+def refreshed(out):
+    """Whether `reload index` has worked, by what the page says."""
+    return re.search(r"^Reading '.*/02packages\.details\.txt\.gz'$", out, re.M) is not None
+
+
 def cpan_sessions(w, client, front):
     block, cpan = client.block, client.cpan
+    install = block("cpan-install")
     mirror = f"o conf pushy_https 0\no conf urllist {w.cpan.url}\no conf commit\nreload index\n"
     # The first configuration, with which everything is from cpan.org.
     ok, out = cpan("o conf init")
     assert ok, out
-    client.asks_elsewhere(cpan("install Foo"))
-    ok, out = cpan(block("cpan-show"))
-    assert ok and re.search(r"pushy_https\s+\[1\]", out), out
+    ok, before = cpan(block("cpan-show"))
+    assert ok and re.search(r"pushy_https\s+\[1\]", before), before
+    client.asks_elsewhere(cpan(install))
     # There is an index already, which doesn't have it.
-    ok, out = cpan(mirror + "install Foo\no conf pushy_https 1\no conf commit")
-    assert client.installed("Foo") is None and client.public.seen == [], out
-    client.installs(cpan(block("cpan-once")))
+    ok, out = cpan(mirror + install + "\no conf pushy_https 1\no conf commit")
+    assert refreshed(out) and client.installed("Foo") is None and client.public.seen == [], out
+
+    # While the overlay doesn't answer, or not with an index, the old one stays.
+    files = dict(w.cpan.files)
+
+    def once(url):
+        commands, n = re.subn("(?m)^o conf urllist .*$", f"o conf urllist {url}", block("cpan-once"))
+        assert n == 1, commands
+        return cpan(commands + "\n" + block("cpan-check"))
+
+    for broken in ("/authors/01mailrc.txt.gz", "/modules/02packages.details.txt.gz"):
+        ok, out = once(w.cpan.url + "/nowhere")
+        assert not refreshed(out), out
+        del w.cpan.files[broken]
+        ok, out = once(w.cpan.url)
+        assert not refreshed(out), (broken, out)
+        w.cpan.files.update(files)
+
+    ok, out = cpan(block("cpan-once") + "\n" + block("cpan-check") + "\n" + install)
+    assert refreshed(out) and "L/LO/LOCAL/Foo-1.0.tar.gz" in out.split("Module id = Foo")[1], out
+    client.installs((ok, out))
     # That isn't saved. Here cpan.org doesn't answer, so the index is still the old one.
     ok, out = cpan("reload index")
-    assert ok and "https://cpan.org" in client.public.seen, (client.public.seen, out)
+    assert "https://cpan.org" in client.public.seen and not refreshed(out), out
+
     ok, out = cpan(block("cpan-always"))
-    assert ok and client.public.seen == [], (client.public.seen, out)
+    assert ok and refreshed(out) and client.public.seen == [], (client.public.seen, out)
     ok, out = cpan(block("cpan-show"))
-    assert ok and re.search(r"pushy_https\s+\[0\]", out) and front.url in out, out
-    client.installs(cpan("install Foo"))
-    ok, out = cpan("install Foo\nforce install Foo")
+    assert ok and re.search(r"pushy_https\s+\[0\]", out) and front.address in out, out
+    client.installs(cpan(install))
+    ok, out = cpan(f"{install}\nforce {install}")
     client.installs((ok, out))
+
     ok, out = cpan(block("cpan-undo"))
-    assert ok and client.public.seen, out
-    ok, out = cpan(block("cpan-show"))
-    assert ok and re.search(r"pushy_https\s+\[1\]", out), out
+    assert client.public.seen and not refreshed(out), out
+    # Both settings are what they were.
+    assert cpan(block("cpan-show")) == (True, before)
     # As with a CPAN.pm that had another mirror: the overlay's index is forgotten.
-    ok, out = cpan(mirror + "install Foo")
-    assert client.installed("Foo") is None and client.public.seen == [], out
+    ok, out = cpan(mirror + install)
+    assert refreshed(out) and client.installed("Foo") is None and client.public.seen == [], out
 
 
 @test
@@ -807,19 +848,26 @@ def cpanplus_sessions(_, client, front):
         my $conf = CPANPLUS::Backend->new->configure_object;
         $conf->set_program(sudo => ""); $conf->save'""")
     assert ok, out
+    ok, out = sh(block("cpanplus-show"))
+    assert ok and "http://www.cpan.org" in out, out
+    # If the overlay doesn't answer, it says so.
+    ok, out = sh(block("cpanplus-always").replace("127.0.0.1:", "127.0.0.1:1") + " || :")
+    assert "Fetch failed" in out, out
     ok, out = sh(block("cpanplus-always"))
-    assert ok and client.public.seen == [], (client.public.seen, out)
+    assert ok and "Fetch failed" not in out and client.public.seen == [], (client.public.seen, out)
     client.installs(sh(block("cpanplus-install")))
     ok, out = sh("cpanp -i --force Foo")
     client.installs((ok, out))
     sh(block("cpanplus-undo") + " || :")
     assert any("www.cpan.org" in u for u in client.public.seen), client.public.seen
+    ok, out = sh(block("cpanplus-show"))
+    assert ok and "http://www.cpan.org" in out and "127.0.0.1" not in out, out
 
 
-def with_cpanplus(prefix):
+def with_cpanplus(prefix, path=""):
     if subprocess.run(["perl", "-MCPANPLUS", "-e1"], capture_output=True).returncode:
         return "not run: there is no CPANPLUS"
-    return configured(prefix, cpanplus_sessions)
+    return configured(prefix, cpanplus_sessions, path=path)
 
 
 @test
@@ -830,6 +878,27 @@ def the_commands_on_the_page_for_cpanplus(_):
 @test
 def the_commands_on_the_page_for_cpanplus_below_a_prefix(_):
     return with_cpanplus("/perl/cpan")
+
+
+# What a manifest can have in `site.public_url`, and what means something in a shell, Perl
+# or TOML.
+ODD = """/a;b@c$HOME'd"e&(f)*"""
+
+
+@test
+def the_commands_on_the_page_with_an_odd_address(_):
+    configured("", shells, path=ODD)
+
+
+@test
+def the_commands_on_the_page_for_cpan_pm_with_an_odd_address(_):
+    configured("", cpan_sessions, path=ODD)
+
+
+@test
+def the_commands_on_the_page_for_cpanplus_with_an_odd_address(_):
+    # The page says that CPANPLUS can't use one with this after a port.
+    return with_cpanplus("", ODD.replace("@", ""))
 
 
 def check_tools():

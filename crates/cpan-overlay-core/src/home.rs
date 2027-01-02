@@ -39,7 +39,7 @@ pub fn render(
     );
 
     html.push_str("<h2>Use it</h2><pre>");
-    html.push_str(&esc(&format!("cpanm --from {url} Some::Module")));
+    html.push_str(&esc(&format!("cpanm --from {} Some::Module", word(&url))));
     html.push_str(
         "</pre><p><a href=\"configure\">How to configure cpanm, upt, CPAN.pm, Carton and \
          CPANPLUS</a>, for one installation or for all of them.</p>",
@@ -67,21 +67,29 @@ pub fn render(
     html
 }
 
-/// The address of the overlay for clients, without a slash at the end, and with nothing
-/// in it that ends a string or has a meaning in one in a shell, Perl or TOML.
+/// The address of the overlay for clients, without a slash at the end. It is as it was
+/// configured, so commands have to quote it; see [`word`].
 pub(crate) fn address(manifest: &Manifest, prefix: &Prefix) -> String {
-    let Some(url) = &manifest.site.public_url else {
-        return format!("https://this-overlay.example{prefix}");
-    };
-    let mut out = String::new();
-    for c in url.trim_end_matches('/').chars() {
-        if c.is_ascii_alphanumeric() || "-._~:/[]%+=,".contains(c) {
-            out.push(c);
-        } else {
-            out.push_str(&format!("%{:02X}", u32::from(c)));
-        }
+    match &manifest.site.public_url {
+        Some(url) => url.trim_end_matches('/').to_string(),
+        None => format!("https://this-overlay.example{prefix}"),
     }
-    out
+}
+
+/// Text as one word of a command, for a shell and also for the one of CPAN.pm.
+pub(crate) fn word(s: &str) -> String {
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-._~:/%+=,@".contains(c))
+    {
+        s.to_string()
+    } else {
+        quoted(s)
+    }
+}
+
+/// The same, always with quotes.
+pub(crate) fn quoted(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 /// A page up to the start of its body.
@@ -266,6 +274,20 @@ mod tests {
         m.site.public_url = None;
         let html = render(&m, &prefix, None);
         assert!(html.contains("https://this-overlay.example/perl/cpan Some::Module"));
+    }
+
+    #[test]
+    fn the_command_has_a_quoted_address() {
+        for (url, want) in [
+            ("http://[::1]:7676", "&#39;http://[::1]:7676&#39;"),
+            ("https://a.example/b;c", "&#39;https://a.example/b;c&#39;"),
+            ("https://a.example/@b", "https://a.example/@b"),
+        ] {
+            let mut v = sample();
+            v["site"]["public_url"] = url.into();
+            let html = page(&v, None);
+            assert!(html.contains(&format!("<pre>cpanm --from {want} Some::Module</pre>")));
+        }
     }
 
     /// The row of the distribution `name`, and the one with its details.

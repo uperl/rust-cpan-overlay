@@ -2,7 +2,7 @@
 //! the commands on it, which it finds by the ids of their blocks.
 
 use crate::Prefix;
-use crate::home::{address, esc, head};
+use crate::home::{address, esc, head, quoted, word};
 use crate::manifest::{DEFAULT_NAMESPACE, Manifest};
 
 /// Where CPANPLUS gets everything from by default.
@@ -85,20 +85,36 @@ fn cpanm(html: &mut String, url: &str) {
         &format!("cpanm --from {} Some::Module", word(url)),
     );
     html.push_str(
-        "<p>For all of them, put this in the startup file of your shell. If you have other options \
-         in that variable, keep them.</p>",
+        "<p>For all of them, put this in the startup file of your shell, after other lines that \
+         set that variable. It keeps the options that you have.</p>",
     );
+    // cpanm splits this at spaces, and knows no quotes in it.
+    let value = if word(url) == url {
+        format!("\"$PERL_CPANM_OPT --from {url}\"")
+    } else {
+        format!("\"$PERL_CPANM_OPT --from \"{}", quoted(url))
+    };
     block(
         html,
         "cpanm-always",
-        &format!("export PERL_CPANM_OPT=\"--from {url}\""),
+        &format!("export PERL_CPANM_OPT={value}"),
     );
-    html.push_str("<p>To undo that, remove the line, and in a shell that is already open:</p>");
-    block(html, "cpanm-undo", "unset PERL_CPANM_OPT");
+    html.push_str(
+        "<p>To undo that, remove the line. In a shell that is already open, this takes out what \
+         it added, and leaves your other options:</p>",
+    );
+    block(
+        html,
+        "cpanm-undo",
+        &format!(
+            "PERL_CPANM_OPT=${{PERL_CPANM_OPT%{}}}",
+            quoted(&format!(" --from {url}"))
+        ),
+    );
     html.push_str(
         "<p>Don't use <code>--mirror</code> alone: cpanm then still asks public services where a \
          module is. A <code>--from</code> in <code>PERL_CPANM_OPT</code> also takes precedence \
-         over <code>--mirror</code>, but not over another <code>--from</code>.</p>",
+         over <code>--mirror</code>, but not over a later <code>--from</code>.</p>",
     );
 }
 
@@ -121,14 +137,20 @@ fn upt(html: &mut String, url: &str, api: bool) {
     );
     html.push_str(
         "<p>For all of them, set this in the configuration file. <code>upt --help</code> says where \
-         that is.</p>",
+         that is. If it has a <code>[cpan]</code> section, put the settings in there, and if they \
+         are set already, note what they are.</p>",
     );
     block(
         html,
         "upt-always",
-        &format!("[cpan]\nsource = \"{source}\"\n{setting} = \"{base}\""),
+        &format!(
+            "[cpan]\nsource = \"{source}\"\n{setting} = \"{}\"",
+            base.replace('"', "\\\"")
+        ),
     );
-    html.push_str("<p>To undo that, remove the two settings.</p>");
+    html.push_str(
+        "<p>To undo that, set them to what they were, or remove those that you didn't have.</p>",
+    );
     if api {
         html.push_str(
             "<p>This uses the part of the MetaCPAN API that this overlay has, which knows the \
@@ -142,37 +164,46 @@ fn cpan(html: &mut String, url: &str) {
     html.push_str(
         "<p>Since version 2.29, CPAN.pm ignores the configured mirrors, also those given with \
          <code>cpan -M</code>, and only uses <code>cpan.org</code>, unless \
-         <code>pushy_https</code> is off. Start <code>cpan</code>, and first see what you have, \
-         so that you can go back to it. An older version warns that it doesn't know \
-         <code>pushy_https</code>, and doesn't need it.</p>",
+         <code>pushy_https</code> is off. An older version warns that it doesn't know \
+         <code>pushy_https</code>, and doesn't need it.</p>\
+         <p>Start <code>cpan</code>, and first note what you have, so that you can go back to \
+         it:</p>",
     );
     block(html, "cpan-show", "o conf pushy_https\no conf urllist");
     html.push_str("<p>For this session:</p>");
-    let set = format!("o conf pushy_https 0\no conf urllist {url}\n");
-    block(
-        html,
-        "cpan-once",
-        &format!("{set}reload index\ninstall Some::Module"),
-    );
-    html.push_str(
-        "<p>CPAN.pm keeps the index for a day, so start the next session with \
-         <code>reload index</code>. If <code>auto_commit</code> is on, the settings are saved \
-         too.</p><p>For all sessions:</p>",
-    );
+    let set = format!("o conf pushy_https 0\no conf urllist {}\n", word(url));
+    block(html, "cpan-once", &format!("{set}reload index"));
+    html.push_str("<p>Or for all sessions:</p>");
     block(
         html,
         "cpan-always",
         &format!("{set}o conf commit\nreload index"),
     );
-    html.push_str("<p>To undo that, and use <code>cpan.org</code> again:</p>");
+    html.push_str(
+        "<p><strong>Look at what <code>reload index</code> says before you install \
+         anything.</strong> If it can't get the new index, CPAN.pm goes on with the one that it \
+         had, and may install the public release. It has worked if it says \
+         <code>Reading</code> with a file name that ends with \
+         <code>02packages.details.txt.gz</code>. If not, try <code>reload index</code> again. Then see which release you would get, and if it is the \
+         right one, install it:</p>",
+    );
+    block(html, "cpan-check", "m Some::Module");
+    block(html, "cpan-install", "install Some::Module");
+    html.push_str(
+        "<p>CPAN.pm keeps the index for a day. So after a session with this overlay, start the \
+         next one with <code>reload index</code>, and look at what it says in the same way. If \
+         <code>auto_commit</code> is on, the settings are saved for all sessions.</p>\
+         <p>To undo it, set both to what you noted. Several mirrors have spaces between them. This \
+         has the defaults of CPAN.pm 2.38:</p>",
+    );
     block(
         html,
         "cpan-undo",
-        "o conf pushy_https 1\no conf commit\nreload index",
+        "o conf pushy_https 1\no conf urllist https://cpan.org/\no conf commit\nreload index",
     );
     html.push_str(
-        "<p>If <code>pushy_https</code> was off before, or isn't known, set \
-         <code>urllist</code> to what it was instead.</p>",
+        "<p>Here too, only install something if <code>reload index</code> has worked. Until then, \
+         CPAN.pm has the index of this overlay.</p>",
     );
 }
 
@@ -184,13 +215,19 @@ fn carton(html: &mut String, url: &str) {
         "carton-once",
         &format!("PERL_CARTON_MIRROR={} carton install", word(url)),
     );
-    html.push_str("<p>For all of them, put this in the startup file of your shell:</p>");
+    html.push_str(
+        "<p>For all of them, put this in the startup file of your shell. If the variable has a value \
+         already, note it.</p>",
+    );
     block(
         html,
         "carton-always",
         &format!("export PERL_CARTON_MIRROR={}", word(url)),
     );
-    html.push_str("<p>To undo that, remove the line, and in a shell that is already open:</p>");
+    html.push_str(
+        "<p>To undo that, remove the line. In a shell that is already open, set the variable to the \
+         value that it had, or if it had none:</p>",
+    );
     block(html, "carton-undo", "unset PERL_CARTON_MIRROR");
     html.push_str(
         "<p>A release that is in <code>cpanfile.snapshot</code> stays as it is. To get the one that \
@@ -210,14 +247,33 @@ fn cpanplus(html: &mut String, url: &str, namespace: &str) {
             esc(namespace)
         ));
     }
+    // File::Fetch takes all of that for a user and a password.
+    if let Some((before, _)) = url.split_once("://").and_then(|(_, u)| u.split_once('@'))
+        && before.contains(':')
+    {
+        html.push_str(
+            "<p><strong>CPANPLUS can't use the address of this overlay</strong>, because it has an \
+             <code>@</code> after a colon.</p>",
+        );
+    }
     html.push_str(
-        "<p>It has no option for one installation. This replaces the configured mirrors, and gets \
-         the index:</p>",
+        "<p>It has no option for one installation. First note the mirrors that you have, so that \
+         you can go back to them:</p>",
     );
+    block(html, "cpanplus-show", "cpanp 's mirrors'");
+    html.push_str("<p>This replaces them, and gets the index:</p>");
     block(html, "cpanplus-always", &cpanplus_hosts(url));
-    html.push_str("<p>Then install as usual:</p>");
+    html.push_str(
+        "<p><strong>If that says <code>Fetch failed</code>, don't install anything \
+         yet</strong>: CPANPLUS goes on with the index that it had, and may install the public \
+         release. Otherwise, install as usual:</p>",
+    );
     block(html, "cpanplus-install", "cpanp -i Some::Module");
-    html.push_str("<p>To undo that, and use the default mirror again:</p>");
+    html.push_str(
+        "<p>To undo that, do the same with the mirrors that you noted, with one \
+         <code>{&hellip;}</code> for each of them, and commas between them. This has the \
+         default one:</p>",
+    );
     block(html, "cpanplus-undo", &cpanplus_hosts(CPANPLUS_DEFAULT));
 }
 
@@ -225,13 +281,28 @@ fn cpanplus(html: &mut String, url: &str, namespace: &str) {
 fn cpanplus_hosts(url: &str) -> String {
     let (scheme, rest) = url.split_once("://").unwrap_or(("https", url));
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-    format!(
-        "perl -MCPANPLUS::Backend -e '\n  \
-         my $conf = CPANPLUS::Backend->new->configure_object;\n  \
+    let [host, path] = [host, path].map(perl_escaped);
+    let program = format!(
+        "\n  my $conf = CPANPLUS::Backend->new->configure_object;\n  \
          $conf->set_conf(hosts => [{{scheme => \"{scheme}\", host => \"{host}\", path => \"/{path}\"}}]);\n  \
-         $conf->save'\n\
-         cpanp 'x --update_source'"
+         $conf->save"
+    );
+    format!(
+        "perl -MCPANPLUS::Backend -e {}\ncpanp 'x --update_source'",
+        quoted(&program)
     )
+}
+
+/// For a string in double quotes in Perl.
+fn perl_escaped(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if matches!(c, '"' | '$' | '@' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn section(html: &mut String, id: &str, title: &str) {
@@ -241,16 +312,6 @@ fn section(html: &mut String, id: &str, title: &str) {
 /// Something to copy.
 fn block(html: &mut String, id: &str, text: &str) {
     html.push_str(&format!("<pre id=\"{id}\">{}</pre>", esc(text)));
-}
-
-/// For a shell. [`address`] leaves nothing in a URL that has a meaning in quotes, but
-/// the brackets of an IPv6 address are a pattern.
-fn word(url: &str) -> String {
-    if url.contains(['[', ']']) {
-        format!("'{url}'")
-    } else {
-        url.to_string()
-    }
 }
 
 #[cfg(test)]
@@ -292,7 +353,7 @@ mod tests {
                 ("cpanm-once", format!("cpanm --from {want} Some::Module")),
                 (
                     "cpanm-always",
-                    format!("export PERL_CPANM_OPT=&quot;--from {want}&quot;"),
+                    format!("export PERL_CPANM_OPT=&quot;$PERL_CPANM_OPT --from {want}&quot;"),
                 ),
                 (
                     "carton-once",
@@ -377,21 +438,72 @@ mod tests {
         );
     }
 
-    /// Nothing in a URL ends a string or a command, in a shell, Perl or TOML.
+    /// The address stays as it is, quoted for the shell, Perl or TOML that reads it.
     #[test]
-    fn urls_are_safe_to_paste() {
-        let html = with_url("https://a.example/a'b\"c$(d)`e`;f&g|h<i>@j*");
-        let url = "https://a.example/a%27b%22c%24%28d%29%60e%60%3Bf%26g%7Ch%3Ci%3E%40j%2A";
-        assert_eq!(
-            get(&html, "cpanm-once"),
-            format!("cpanm --from {url} Some::Module")
-        );
-        assert!(get(&html, "cpanplus-always").contains(&url["https://a.example".len()..]));
+    fn urls_are_quoted_where_they_are() {
+        let html = with_url("https://a.example/a'b\"c$d;@e");
+        let shell = r#"'https://a.example/a'\''b"c$d;@e'"#;
+        for (id, want) in [
+            ("cpanm-once", format!("cpanm --from {shell} Some::Module")),
+            (
+                "cpanm-always",
+                format!("export PERL_CPANM_OPT=\"$PERL_CPANM_OPT --from \"{shell}"),
+            ),
+            (
+                "cpanm-undo",
+                format!(
+                    "PERL_CPANM_OPT=${{PERL_CPANM_OPT%' --from {}}}",
+                    &shell[1..]
+                ),
+            ),
+            (
+                "carton-once",
+                format!("PERL_CARTON_MIRROR={shell} carton install"),
+            ),
+            (
+                "upt-always",
+                r#"[cpan]
+source = "mirror"
+mirror-base-url = "https://a.example/a'b\"c$d;@e""#
+                    .into(),
+            ),
+            (
+                "cpan-once",
+                format!("o conf pushy_https 0\no conf urllist {shell}\nreload index"),
+            ),
+        ] {
+            assert_eq!(get(&html, id), esc(&want));
+        }
+        let perl = r#"path => "/a'\''b\"c\$d;\@e""#;
+        assert!(get(&html, "cpanplus-always").contains(&esc(perl)), "{html}");
+
         let html = with_url("http://[::1]:7676");
         assert_eq!(
             get(&html, "cpanm-once"),
             "cpanm --from &#39;http://[::1]:7676&#39; Some::Module"
         );
+    }
+
+    #[test]
+    fn cpanplus_cannot_use_some_addresses() {
+        for (url, bad) in [
+            ("https://a.example:81/@b", true),
+            ("https://a.example/@b", false),
+            ("https://a.example:81/b", false),
+        ] {
+            assert_eq!(with_url(url).contains("CPANPLUS can't use"), bad, "{url}");
+        }
+    }
+
+    /// An index that couldn't be updated must not be used right away.
+    #[test]
+    fn nothing_is_installed_with_a_refresh() {
+        let html = page(|_| (), "");
+        for id in ["cpan-once", "cpan-always", "cpan-undo", "cpanplus-always"] {
+            let commands = get(&html, id);
+            assert!(!commands.contains("install") && !commands.contains("cpanp -i"));
+            assert!(commands.ends_with("reload index") || commands.contains("update_source"));
+        }
     }
 
     #[test]
