@@ -280,13 +280,25 @@ class World(catalog.World):
             rows[m] for m in sorted(rows, key=str.lower))
         self.cpan.files["/modules/02packages.details.txt.gz"] = catalog.gzip.compress(text.encode())
 
-    def release(self, name, version, modules, kind="personal"):
+    def release(self, name, version, modules, kind="personal", backend="old"):
         """A release of the overlay, for the manifest. Everything else takes it from there."""
-        new = {**self.put(name, version), "kind": kind, "provides": modules,
+        new = {**self.put(name, version, backend), "kind": kind, "provides": modules,
                "mtime": "2026-11-26", "md5": "1" * 32}
         if kind == "patched":
             new["upstream"] = {"version": "1.0", "path": f"A/AU/AUTHOR/{name}-1.0.tar.gz"}
         return new
+
+    def describe(self, r, prerequisites):
+        """Publish a metadata document for a release, next to its archive."""
+        document = {k: r[k] for k in ("name", "version", "path", "sha256", "kind", "provides", "upstream")
+                    if k in r}
+        text = json.dumps({"metadata_version": 1, **document, "prerequisites": prerequisites})
+        name = f"{r['name']}-{r['version']}.json"
+        if r["backend"] == "kv":
+            self.kv[name] = text
+        else:
+            self.old.files["/" + name] = text.encode()
+        r["metadata"] = {"object": name, "sha256": sha256(text)}
 
     def settings(self, all, active=(), index=True, metacpan=True, **more):
         """With all of these releases in the catalog. `active` can have suppressions."""
@@ -296,12 +308,15 @@ class World(catalog.World):
         records = [withdrawn(r) if full.get("gone") else r for r, full in zip(records, all)]
         api = {"metacpan": {"backend": "metacpan"}, "site": {"public_url": SITE}} if metacpan else {}
         m = self.manifest(backends=("cpan", "old") + (("metacpan",) if metacpan else ()), **{**api, **more})
-        m["distributions"] = list(active)
+        m["distributions"] = [{k: v for k, v in r.items() if k != "metadata"} for r in active]
         s = settings(m, self.catalog(*records))
         if index:
             modules = {"modules_version": 1, "patched": {}, "personal": {}}
             for r in all:
-                modules[r["kind"]][r["object"]] = {"sha256": r["sha256"], "provides": r["provides"]}
+                known = {"sha256": r["sha256"], "provides": r["provides"]}
+                if "metadata" in r and not r.get("gone"):
+                    known["metadata"] = r["metadata"]["sha256"]
+                modules[r["kind"]][r["object"]] = known
             text = json.dumps(modules)
             s["modules_1"] = json.dumps({"first": 0, "parts": 1, "sha256": sha256(text)})
             s["modules_1_0"] = text
@@ -352,6 +367,20 @@ def whole(o, name, status=200):
         found = [m for m in v["module"] if m["name"] == name]
         assert found and numify(found[0].get("version")) == max(numify(m.get("version")) for m in found), v
     return v
+
+
+def one(o, name, status=200):
+    """The release document for `AUTHOR/Foo-Bar-1.0`."""
+    got, data, headers = o.request(f"/metacpan/v1/release/{name}")
+    v = json.loads(data)
+    assert got == status, (name, got, v, o.log()[-1500:])
+    assert headers["content-type"] == "application/json; charset=utf-8", headers
+    if status == 200:
+        assert headers["cache-control"] == "private" and v["total"] == 1, (v, headers)
+        author, release = name.split("/")
+        assert (v["release"]["author"], v["release"]["name"]) == (author, release), v
+        return v["release"]
+    assert v["code"] == status and headers["cache-control"] == "no-store", (v, headers)
 
 
 def agrees(o, *names):
@@ -530,6 +559,7 @@ def archives_that_cannot_be_downloaded(w):
                     v = ask(o, name, query, status)
                     assert (v is None) == (status != 200), v
                 whole(o, name, status)
+            one(o, "LOCAL/Foo-Bar-1.2402", status)
             if status == 410:
                 data = o.request("/metacpan/v1/download_url/Foo::Bar")[1]
                 assert json.loads(data)["message"] == "withdrawn on 2026-12-01 (security): Use another"
@@ -565,7 +595,7 @@ def what_an_answer_looks_like(w):
             for name in ("Foo%20Bar", "Foo-Bar", "%C3%A9"):
                 status, data, _ = o.request(f"/metacpan/v1/download_url/{name}")
                 assert (status, json.loads(data)["code"]) == (404, 404), name
-            for path in ("", "/", "/v1", "/v1/release/AUTHOR/Foo-Bar-1.24", "/v1/author/X",
+            for path in ("", "/", "/v1", "/v1/release/versions/Foo-Bar", "/v1/author/X",
                          "/v1/file/_search", "/v1/release/recent", "/v0/download_url/Try::It"):
                 for method in ("GET", "POST"):
                     status, data, headers = o.request("/metacpan" + path, method)
@@ -612,6 +642,94 @@ def documents_of_releases(w):
             for name in ("Try::It", "Try-It"):
                 whole(o, name, 502)
             whole(o, "Foo::Bar"), whole(o, "Foo-Bar")
+
+
+@test
+def one_release(w):
+    """By author and name, whatever the overlay would choose."""
+    all = foo_bar(w)
+    for active in ([all[1]], [], [SUPPRESSED]):
+        with Overlay(w, w.settings(all, active)) as o:
+            for version in ("1.24", "1.25"):
+                v = one(o, f"AUTHOR/Foo-Bar-{version}")
+                assert v["version"] == version and v["dependency"] == [], v
+                assert not {"metadata", "provides"} & set(v), v
+            assert one(o, "AUTHOR/Try-It-0.30")["status"] == "backpan"
+            one(o, "AUTHOR/Foo-Bar-1.2402", 404)
+            one(o, "OTHER/Foo-Bar-1.24", 404)
+            assert w.api.asked() == ["/v1/release/_search"] * 5
+            for version in ("1.2401", "1.2402"):
+                v = one(o, f"LOCAL/Foo-Bar-{version}")
+                is_active = active == [all[1]] and version == "1.2402"
+                assert v["status"] == ("latest" if is_active else "cpan"), v
+                assert v["download_url"] == f"{SITE}/authors/id/L/LO/LOCAL/Foo-Bar-{version}.tar.gz", v
+            if active == [all[1]]:
+                assert one(o, "LOCAL/Foo-Bar-1.2402") == whole(o, "Foo-Bar")
+            for name in ("Foo-Bar-1.24", "Foo-Bar", "Foo-Bar-1.2402.tar.gz"):
+                one(o, f"LOCAL/{name}", 404)
+            assert o.request("/metacpan/v1/release/LOCAL/Foo-Bar-1.2402", "HEAD")[:2] == (200, b"")
+            assert w.api.asked() == []
+    with Overlay(w, w.settings(all)) as o:
+        for reply in ((500, {}), (404, {"code": 404}), (200, {}), (200, {"release": None}),
+                      (200, b" " * 5_000_000)):
+            w.api.replace = {"_search": reply}
+            one(o, "AUTHOR/Foo-Bar-1.24", 502)
+
+
+@test
+def prerequisites(w):
+    """From metadata documents, whatever they are stored in."""
+    def listed(v):
+        return [tuple(d[k] for k in ("phase", "relationship", "module", "version")) for d in v["dependency"]]
+
+    all = foo_bar(w)
+    all.append(w.release("In-Kv", "1.0", {"In::Kv": "1.0"}, backend="kv"))
+    phases = {"runtime": {"requires": {"perl": "5.010", "Carp": ">= 1, < 2"}}, "test": {"suggests": {"X": "0"}}}
+    want = [("runtime", "requires", "Carp", ">= 1, < 2"), ("runtime", "requires", "perl", "5.010"),
+            ("test", "suggests", "X", "0")]
+    w.describe(all[1], {"status": "complete", "phases": phases})
+    w.describe(all[2], {"status": "unknown"})
+    w.describe(all[3], {"status": "dynamic", "phases": phases})
+    s = w.settings(all, all[1:2])
+    with Overlay(w, s) as o:
+        for v in (one(o, "LOCAL/Foo-Bar-1.2402"), whole(o, "Foo-Bar")):
+            assert listed(v) == want and v["x_overlay"] == {"prerequisites": "complete"}, v
+        v = one(o, "LOCAL/In-Kv-1.0")
+        assert listed(v) == want and v["x_overlay"] == {"prerequisites": "dynamic"}, v
+        # It has a document that says so, or none.
+        for name in ("Secret-Tools-1.0", "Foo-Bar-1.2401"):
+            v = one(o, f"LOCAL/{name}")
+            assert "dependency" not in v and v["x_overlay"] == {"prerequisites": "unknown"}, v
+        # Nothing else needs a document.
+        w.old.seen.clear()
+        assert which(o, "Foo::Bar") == which(o, "Foo-Bar") == "LOCAL Foo-Bar-1.2402"
+        whole(o, "Foo::Bar")
+        assert w.old.seen == [], w.old.seen
+    document = w.old.files["/Foo-Bar-1.2402.json"]
+    for broken, why in ((None, "returned 404"), (document + b" ", "its SHA-256 is"),
+                        (b"x" * 5_000_000, "more than")):
+        w.old.files.pop("/Foo-Bar-1.2402.json", None)
+        if broken:
+            w.old.files["/Foo-Bar-1.2402.json"] = broken
+        w.kv.pop("In-Kv-1.0.json", None)
+        with Overlay(w, s) as o:
+            one(o, "LOCAL/Foo-Bar-1.2402", 502)
+            one(o, "LOCAL/In-Kv-1.0", 502)
+            whole(o, "Foo-Bar", 502)
+            assert which(o, "Foo::Bar") == "LOCAL Foo-Bar-1.2402"
+            assert one(o, "LOCAL/Foo-Bar-1.2401")
+            assert "metadata document Foo-Bar-1.2402.json: " in o.log() and why in o.log(), o.log()
+
+    # As on GitHub, where clients are sent to the archive, but can't be sent to this.
+    w.old.files["/Foo-Bar-1.2402.json"], w.old.files["/elsewhere"] = "/elsewhere", document
+    w.backends["old"]["delivery"] = "redirect"
+    for policy, status in ({}, 502), ({"redirects": {"allow": []}}, 200):
+        w.backends["old"].update(policy)
+        with Overlay(w, w.settings(all, all[1:2])) as o:
+            assert o.request("/authors/id/" + all[1]["path"])[0] == 302
+            v = one(o, "LOCAL/Foo-Bar-1.2402", status)
+            assert status == 502 or listed(v) == want, v
+    assert w.api.asked() == []
 
 
 @test
@@ -694,8 +812,13 @@ def private_names(w):
                     assert got == 404 or got.startswith("LOCAL "), (name, query, got)
                 agrees(o, name)
             for name in ("Secret%3A%3ATools", "Secret-Tools"):
-                for path in ("module", "release", "release/LOCAL"):
-                    o.request(f"/metacpan/v1/{path}/{name}")
+                for path in ("module", "release", "release/LOCAL", "release/AUTHOR"):
+                    assert o.request(f"/metacpan/v1/{path}/{name}")[0] in (200, 404), (path, name)
+            for name in ("Secret-Tools", "Secret%3A%3ATools", "Hidden", "Foo-Bar-Internal", "Foo-0.6"):
+                for version in ("1.0", "9", "v1.2-TRIAL", "latest"):
+                    one(o, f"AUTHOR/{name}-{version}", 404)
+            one(o, "LOCAL/Hidden-2.0", 410)
+            one(o, "LOCAL/Hidden-2.1", 404)
             assert w.api.asked() == [], active
             assert which(o, "Hidden") == 404 and which(o, "Hidden::Plan", "version===2") == 404
 
@@ -706,11 +829,11 @@ def private_names(w):
                 "Referer": "https://secret.example.com/", "X-Forwarded-For": "192.0.2.1"})
             assert c.getresponse().status == 200
             c.close()
-            which(o, "Try::It"), whole(o, "Try::It"), whole(o, "Try-It")
+            which(o, "Try::It"), whole(o, "Try::It"), whole(o, "Try-It"), one(o, "AUTHOR/Try-It-0.30")
             search_releases(o, LIST_PERLS)
             seen, w.api.seen = w.api.seen, []
             # The other is known here if it is active or suppressed.
-            assert len(seen) == 4 if active in ([all[1]], [SUPPRESSED]) else len(seen) >= 5, seen
+            assert len(seen) == 5 if active in ([all[1]], [SUPPRESSED]) else len(seen) >= 6, seen
             for method, path, body, headers in seen:
                 said = f"{path} {body} {headers}"
                 for word in ("ecret", "Hidden", "192.0.2.1", "LOCAL", "Authorization", "Cookie", SITE, "Foo-Bar"):
@@ -757,6 +880,8 @@ def when_something_is_missing(w):
             for name in ("Try::It", "Try-It", "Secret::Tools"):
                 ask(o, name, status=503)
                 whole(o, name, 503)
+            one(o, "AUTHOR/Try-It-0.32", 503)
+            assert one(o, "LOCAL/Foo-Bar-1.2401")["status"] == "cpan"
             search_releases(o, LIST_PERLS, 503)
             assert "module index" in o.log(), o.log()
     # The catalog.
@@ -766,6 +891,7 @@ def when_something_is_missing(w):
         ask(o, "Foo::Bar", status=503)
         ask(o, "Foo::Bar", "version===1.2401", 503)
         ask(o, "Try::It", status=503)
+        one(o, "LOCAL/Foo-Bar-1.2402", 503)
         assert "catalog is missing" in o.log(), o.log()
         assert o.request("/modules/02packages.details.txt.gz")[0] == 200
     # The upstream index.

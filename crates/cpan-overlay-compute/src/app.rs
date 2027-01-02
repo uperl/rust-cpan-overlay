@@ -376,7 +376,11 @@ fn serve_metacpan(config: &Config, call: Call, req: &mut Request) -> Response {
                 })
             }),
         Call::Document(name) => ask_metacpan(config, |manifest, stored, names, ask| {
-            metacpan::document(manifest, stored, names, name, ask)
+            metacpan::document(manifest, stored, names, name, ask, read_object)
+        }),
+        Call::Release { author, name } => ask_metacpan(config, |manifest, stored, names, ask| {
+            let release = (author.as_str(), name.as_str());
+            metacpan::release(manifest, stored, names, release, ask, read_object)
         }),
         Call::SearchReleases => PerlSearch::parse(req.take_body()).and_then(|search| {
             ask_metacpan(config, |manifest, stored, names, ask| {
@@ -444,6 +448,30 @@ fn ask_metacpan(
         }
         other => other,
     })
+}
+
+/// Read a metadata document. The caller has its checksum.
+fn read_object(o: &metacpan::Object) -> Result<String, String> {
+    let (status, body) = match o.backends.get(o.backend) {
+        Some(Backend::Http { base_url, .. }) => {
+            let url = origin_url(base_url, o.object, None);
+            let got = fetch(o.backends, o.backend, &Method::GET, &url, Sent::default());
+            let got = got.map_err(|e| e.to_string())?;
+            (got.status, got.response.into_body())
+        }
+        Some(Backend::Kv { store }) => {
+            let open = KVStore::open(store).map_err(|e| format!("KV store {store}: {e:?}"))?;
+            let open = open.ok_or_else(|| format!("KV store {store} is not linked"))?;
+            let found = open.lookup(o.object);
+            let mut found = found.map_err(|e| format!("KV store {store}: {e:?}"))?;
+            (200, found.take_body())
+        }
+        None => return Err(format!("there is no backend {}", o.backend)),
+    };
+    match status {
+        200 => Ok(metacpan::Reply::read(status, body)?.body),
+        other => Err(format!("backend {} returned {other}", o.backend)),
+    }
 }
 
 /// The names that go with the index, which is built if they aren't cached.

@@ -675,9 +675,13 @@ impl World {
             false => Name::Distribution(name.into()),
         };
         let (stored, mut asked) = (self.stored(), Vec::new());
-        let got = document(&self.manifest, &stored, &self.names(&stored), name, |ask| {
+        let ask = |ask: &Ask| {
             asked.push(ask.clone());
             Ok(reply.clone().unwrap())
+        };
+        let names = self.names(&stored);
+        let got = document(&self.manifest, &stored, &names, name, ask, |_| {
+            panic!("there is no document")
         });
         let got = got.map(|s| serde_json::from_str(&s).unwrap());
         (got.map_err(|e| e.status()), asked)
@@ -1008,4 +1012,316 @@ fn searches_for_perl() {
     let stored = covered.stored();
     assert!(stored.modules.is_some());
     assert_eq!(covered.search_perl(&PerlSearch::List, Some(some)), Err(501));
+}
+
+/// Ask for one release like `LOCAL/Foo-Bar-1.0`. `documents` are the metadata documents
+/// by name.
+fn one(
+    w: &World,
+    stored: &Stored,
+    release: &str,
+    reply: Option<Reply>,
+    documents: &BTreeMap<String, String>,
+) -> (Result<Value, Failure>, Vec<Ask>) {
+    let Call::Release { author, name } = Call::new("GET", &format!("/v1/release/{release}")) else {
+        panic!("{release}");
+    };
+    let mut asked = Vec::new();
+    let ask = |ask: &Ask| {
+        asked.push(ask.clone());
+        Ok(reply.clone().unwrap())
+    };
+    let read = |o: &Object| {
+        assert!(o.backends.contains_key(o.backend), "{o:?}");
+        documents
+            .get(o.object)
+            .cloned()
+            .ok_or("no such object".into())
+    };
+    let names = w.names(stored);
+    let got = super::release(&w.manifest, stored, &names, (&author, &name), ask, read);
+    (got.map(|s| serde_json::from_str(&s).unwrap()), asked)
+}
+
+/// The same without documents, and with only the status of an error.
+fn status(w: &World, stored: &Stored, release: &str) -> Result<Value, u16> {
+    let (got, asked) = one(w, stored, release, None, &BTreeMap::new());
+    assert!(asked.is_empty());
+    got.map_err(|e| e.status())
+}
+
+#[test]
+fn one_release_of_the_overlay() {
+    let w = World::new();
+    let stored = w.stored();
+    let got = status(&w, &stored, "LOCAL/Foo-Bar-1.24.1").unwrap();
+    // The same document as by distribution, but MetaCPAN has more around this one.
+    let document = w.document("Foo-Bar", None).0.unwrap();
+    assert_eq!(got, json!({"release": document, "total": 1}));
+    assert_eq!(document["x_overlay"]["prerequisites"], "unknown");
+
+    // By identity: not active, and not the one that a name without a version finds.
+    let old = status(&w, &stored, "LOCAL/Old-Public-1.0").unwrap();
+    assert_eq!(old["release"]["status"], "cpan");
+    assert_eq!(old["release"]["name"], "Old-Public-1.0");
+    for none in ["Old-Public-2.0", "Old-Public", "Foo-Bar-1.24.1.tar.gz", "X"] {
+        assert_eq!(status(&w, &stored, &format!("LOCAL/{none}")), Err(404));
+    }
+
+    // That doesn't need the module index. Without a catalog, only the active one is known.
+    let no_index = Stored::new(Some(w.catalog.clone()), None);
+    let legacy = Stored::new(None, None);
+    let mut missing = Stored::new(None, None);
+    missing.catalog = Err("x".into());
+    let both = |stored| {
+        ["LOCAL/Foo-Bar-1.24.1", "LOCAL/Old-Public-1.0"]
+            .map(|r| status(&w, stored, r).map_or_else(|e| e, |_| 200))
+    };
+    assert_eq!(both(&no_index), [200, 200]);
+    assert_eq!(both(&legacy), [200, 503]);
+    assert_eq!(both(&missing), [503, 503]);
+}
+
+#[test]
+fn one_release_that_cannot_be_downloaded() {
+    let w = World::new();
+    let position = |c: &Catalog, name: &str| c.artifacts.iter().position(|a| a.name == name);
+    let withdraw = |a: &mut catalog::Artifact| {
+        (a.backend, a.object) = (None, None);
+        a.withdrawn = Some(catalog::Withdrawn {
+            date: "2026-12-01".into(),
+            category: catalog::Category::Legal,
+            note: None,
+        });
+    };
+    for name in ["Foo-Bar-1.24.1", "Old-Secret-1.0"] {
+        let mut c = w.catalog.clone();
+        let i = position(&c, name.rsplit_once('-').unwrap().0).unwrap();
+        withdraw(&mut c.artifacts[i]);
+        let release = format!("LOCAL/{name}");
+        let stored = Stored::new(Some(c.clone()), None);
+        assert_eq!(status(&w, &stored, &release), Err(410), "{name}");
+
+        // Another archive of the same release, whatever the order.
+        if name == "Old-Secret-1.0" {
+            let mut zip = w.catalog.artifacts[i].clone();
+            zip.path = zip.path.replace(".tar.gz", ".zip");
+            for at in [0, c.artifacts.len()] {
+                let mut c = c.clone();
+                c.artifacts.insert(at, zip.clone());
+                let got = status(&w, &Stored::new(Some(c), None), &release).unwrap();
+                assert_eq!(got["release"]["archive"], "Old-Secret-1.0.zip");
+            }
+        }
+    }
+    // The manifest is newer than the catalog.
+    let mut c = w.catalog.clone();
+    c.artifacts.remove(position(&c, "Foo-Bar").unwrap());
+    let stored = Stored::new(Some(c), None);
+    assert_eq!(status(&w, &stored, "LOCAL/Foo-Bar-1.24.1"), Err(503));
+}
+
+#[test]
+fn a_selected_release_that_is_not_in_the_index() {
+    // A patch until there is a newer public release, and there is one.
+    let mut w = World::new();
+    for d in &mut w.manifest.distributions {
+        if let Entry::Release(d) = d
+            && d.name == "Foo-Bar"
+        {
+            d.policy = Some(crate::manifest::Policy::UntilNewer);
+        }
+    }
+    let index = "Line-Count: 1\n\nFoo::Bar 9 A/AU/AUTHOR/Foo-Bar-9.tar.gz\n";
+    let upstream = Index::parse(index).unwrap();
+    let merged = merge(&upstream, &w.manifest).unwrap();
+    let mut without = w.catalog.clone();
+    without.artifacts.retain(|a| a.name != "Foo-Bar");
+    for (catalog, want) in [
+        (Some(w.catalog.clone()), Ok("cpan")),
+        // Legacy mode.
+        (None, Ok("cpan")),
+        (Some(without), Err(503)),
+    ] {
+        let stored = Stored::new(catalog, None);
+        let names = Names::new(&stored.overlay(&w.manifest), &upstream, &merged);
+        let release = ("LOCAL", "Foo-Bar-1.24.1");
+        let no_ask = |_: &Ask| panic!("asked MetaCPAN");
+        let no_read = |_: &Object| panic!("there is no document");
+        let got = super::release(&w.manifest, &stored, &names, release, no_ask, no_read);
+        let got = got.map(|s| serde_json::from_str::<Value>(&s).unwrap());
+        let got = got.map(|v| v["release"]["status"].as_str().unwrap().to_string());
+        assert_eq!(got.as_deref().map_err(|e| e.status()), want);
+    }
+}
+
+#[test]
+fn prerequisites_of_the_overlay() {
+    let w = World::new();
+    let all = json!({
+        "develop": {"recommends": {"Test::X": ">= 1.2, < 2"}},
+        "runtime": {
+            "conflicts": {"Bad": "<= 1"},
+            "requires": {"Carp": "0", "perl": "5.010"},
+        },
+    });
+    let list = json!([
+        {"module": "Test::X", "phase": "develop", "relationship": "recommends", "version": ">= 1.2, < 2"},
+        {"module": "Bad", "phase": "runtime", "relationship": "conflicts", "version": "<= 1"},
+        {"module": "Carp", "phase": "runtime", "relationship": "requires", "version": "0"},
+        {"module": "perl", "phase": "runtime", "relationship": "requires", "version": "5.010"},
+    ]);
+    let optional = json!({"x": {"phases": {"runtime": {"requires": {"Optional": "1"}}}}});
+    let i = w.catalog.artifacts.iter();
+    let i = i.clone().position(|a| a.name == "Old-Secret").unwrap();
+    // The catalog and the document with these prerequisites.
+    let described = |prerequisites: &Value| {
+        let mut c = w.catalog.clone();
+        let a = &mut c.artifacts[i];
+        let document = json!({
+            "metadata_version": 1, "name": a.name, "version": a.version, "path": a.path,
+            "sha256": a.sha256, "kind": "personal", "provides": {"Old::Secret": "1.0"},
+            "prerequisites": prerequisites,
+        })
+        .to_string();
+        a.metadata = Some(catalog::Metadata {
+            object: "x/Old-Secret-1.0.json".into(),
+            sha256: sha256_hex(document.as_bytes()),
+        });
+        (c, document)
+    };
+    let get = |c: Catalog, document: Option<&str>| {
+        let documents = document.map(|d| ("x/Old-Secret-1.0.json".to_string(), d.to_string()));
+        let stored = Stored::new(Some(c), None);
+        let documents = documents.into_iter().collect();
+        let (got, asked) = one(&w, &stored, "LOCAL/Old-Secret-1.0", None, &documents);
+        assert!(asked.is_empty());
+        got.map(|mut v| v["release"].take())
+    };
+    for (prerequisites, status, want) in [
+        (
+            json!({"status": "complete", "phases": all}),
+            "complete",
+            Some(&list),
+        ),
+        (
+            json!({"status": "dynamic", "phases": all, "optional_features": optional}),
+            "dynamic",
+            Some(&list),
+        ),
+        // None, which is something else than not knowing.
+        (
+            json!({"status": "complete", "phases": {}}),
+            "complete",
+            Some(&json!([])),
+        ),
+        (json!({"status": "unknown"}), "unknown", None),
+    ] {
+        let (c, document) = described(&prerequisites);
+        let got = get(c, Some(&document)).unwrap();
+        assert_eq!(got["x_overlay"], json!({"prerequisites": status}));
+        assert_eq!(got.get("dependency"), want, "{prerequisites}");
+    }
+
+    // A document that can't be used is an error, and not `unknown`.
+    let (c, document) = described(&json!({"status": "complete", "phases": all}));
+    let mut of_another = c.clone();
+    of_another.artifacts[i].version = "1.1".into();
+    for (c, document, why) in [
+        (c.clone(), None, "no such object"),
+        (c, Some(document.replace("Carp", "Cart")), "SHA-256"),
+        (of_another, Some(document), "version is 1.0"),
+    ] {
+        let failure = get(c, document.as_deref()).unwrap_err();
+        assert_eq!(failure.status(), 502);
+        assert!(failure.to_string().contains(why), "{failure}");
+        // Where it is stored is nobody's business.
+        assert!(!failure.json().contains("x/Old"), "{}", failure.json());
+    }
+}
+
+#[test]
+fn one_public_release() {
+    let w = World::new();
+    let stored = w.stored();
+    let hit = |name: &str, version: &str| {
+        let mut hit = release_hit(name, version);
+        hit["_source"]["status"] = "backpan".into();
+        hit["_source"]["dependency"] = json!([{"module": "X"}]);
+        hit
+    };
+    let ask = |release: &str, reply: Reply| {
+        let (got, asked) = one(&w, &stored, release, Some(reply), &BTreeMap::new());
+        (got.map_err(|e| e.status()), asked)
+    };
+    // The overlay replaces this, but it is still there.
+    let original = hit("Foo-Bar", "1.24");
+    let (got, asked) = ask("AUTHOR/Foo-Bar-1.24", found(vec![original.clone()]));
+    assert_eq!(got, Ok(json!({"release": original["_source"], "total": 1})));
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].path, "release/_search");
+    let body: Value = serde_json::from_str(asked[0].body.as_ref().unwrap()).unwrap();
+    // In particular without conditions for its status.
+    assert_eq!(
+        body,
+        json!({
+            "query": {"bool": {"must": [
+                {"term": {"author": "AUTHOR"}},
+                {"term": {"name": "Foo-Bar-1.24"}},
+            ]}},
+            "size": 1,
+            "_source": {"excludes": ["metadata", "provides"]},
+        })
+    );
+
+    assert_eq!(ask("AUTHOR/Foo-Bar-1.24", found(vec![])).0, Err(404));
+    let mut other_author = original.clone();
+    other_author["_source"]["author"] = "OTHER".into();
+    let mut no_url = original;
+    no_url["_source"]["download_url"] = Value::Null;
+    for bad in [
+        found(vec![other_author]),
+        found(vec![hit("Foo-Bar", "1.25")]),
+        found(vec![no_url]),
+        reply(200, json!({"release": null})),
+        reply(404, json!({"code": 404})),
+    ] {
+        assert_eq!(ask("AUTHOR/Foo-Bar-1.24", bad).0, Err(502));
+    }
+}
+
+#[test]
+fn private_releases() {
+    let w = World::new();
+    let stored = w.stored();
+    for name in [
+        "Old-Secret-1.0",
+        "Old-Secret-9",
+        "Old-Secret-v9.1-TRIAL",
+        "Old-Secret",
+        "Old-Secret-latest",
+        "Old-Secret-1.0-latest",
+        "Old::Secret-1.0",
+        "Old%3A%3ASecret-1.0",
+        "Personal-Tools-0.01",
+    ] {
+        assert_eq!(
+            status(&w, &stored, &format!("AUTHOR/{name}")),
+            Err(404),
+            "{name}"
+        );
+    }
+    // These only look similar.
+    for name in ["Old-Secret-Service-1.0", "Old-1.0", "Old-Public-1.0"] {
+        let release = format!("AUTHOR/{name}");
+        let (got, asked) = one(&w, &stored, &release, Some(found(vec![])), &BTreeMap::new());
+        assert_eq!((got, asked.len()), (Err(Failure::NotFound), 1), "{name}");
+    }
+    // Nobody knows what is private.
+    for stored in [
+        Stored::new(Some(w.catalog.clone()), None),
+        Stored::new(None, None),
+    ] {
+        assert_eq!(status(&w, &stored, "AUTHOR/Old-Public-1.0"), Err(503));
+    }
 }

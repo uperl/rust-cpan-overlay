@@ -52,7 +52,8 @@ def find_viceroy():
 
 
 class Origin:
-    """An HTTP server for a dict of path to body, which counts requests."""
+    """An HTTP server for a dict of path to body, which counts requests. A string instead
+    of bytes is where to redirect to."""
 
     def __init__(self, files):
         self.files, self.seen = files, []
@@ -63,11 +64,19 @@ class Origin:
                 if self.path != "/":  # Viceroy asks for that when it starts.
                     origin.seen.append(self.path)
                 body = origin.files.get(self.path)
-                self.send_response(404 if body is None else 200)
+                if isinstance(body, str):
+                    self.send_response(302)
+                    self.send_header("Location", body)
+                    body = b""
+                else:
+                    self.send_response(404 if body is None else 200)
                 self.send_header("Content-Length", str(len(body or b"")))
                 self.end_headers()
                 if self.command == "GET":
-                    self.wfile.write(body or b"")
+                    try:
+                        self.wfile.write(body or b"")
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass  # The overlay doesn't read everything if it is too much.
 
             do_HEAD = do_GET
 

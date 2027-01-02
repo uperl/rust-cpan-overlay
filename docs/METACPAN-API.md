@@ -1,7 +1,7 @@
 # MetaCPAN-compatible API — Design Proposal
 
 **Issues:** [#18](https://github.com/uperl/rust-cpan-overlay/issues/18), and the module index of [#24](https://github.com/uperl/rust-cpan-overlay/issues/24)  
-**Status:** Accepted; implemented are steps 1 and 2 of section 12  
+**Status:** Accepted; implemented are steps 1 to 3 of section 12  
 **Date:** 2026-12-30
 
 ## 1. Problem
@@ -242,6 +242,19 @@ The documents lack the fields that make them too long for the limit in section 8
 A public file document must have the module, with the version that the search selected, or it is a 502. If
 the file has the package more than once, the selected one is put first in `module[]`: `upt` takes the first.
 
+`release/{author}/{release}` has the same document as `release/{distribution}`, but inside of `release`:
+`{"release": {…}, "total": 1}`. MetaCPAN does that too.
+
+- If there is no such release, MetaCPAN answers 200, with `"release": null`. The overlay's answer is a 404:
+  clients that expect a document can't read the other one.
+- Only IDs in capitals are authors. `release/versions/Foo` and the like are other queries, and a 501.
+- A `LOCAL` release that isn't active is found too, with the status `cpan`. That needs the catalog, but
+  not the module index, and the one in the manifest is also found in legacy mode. If there are several
+  archives of the same release, such as a `.zip`, one that isn't withdrawn is preferred.
+- The name of a release doesn't always say what the distribution is. If *any* reading of it is private,
+  the answer is a 404, and MetaCPAN isn't asked: `Foo-0.6-1` can be of `Foo` or of `Foo-0.6`. Without
+  anything like a version, as in `Foo-Bar-latest`, each part may be the name.
+
 The searches for `perl` are compared as a whole, and written anew for MetaCPAN: one lists all releases, and
 the other finds one by name or version. The answer has the fields that the client uses. If there is a `LOCAL`
 release of `perl`, active or in the history, or `perl` is suppressed, they are a 501: the client expects
@@ -356,6 +369,15 @@ Its values are `complete`, `dynamic` and `unknown`. With `unknown`, there is no 
 field, so that nobody takes it for an empty list. A release without a document is
 `unknown` as well.
 
+- `release/{distribution}` has them too, so that both queries give the same document. Nothing else
+  reads a metadata document, in particular not `download_url` and `module`.
+- `dependency` has the version ranges as they are in the document, and also the required version of
+  Perl, as the module `perl`. Like MetaCPAN's, it doesn't have those of optional features.
+- The overlay reads the document itself, also if clients are redirected to the archives. So its
+  [backend](HISTORICAL-ARTIFACTS.md#7-release-metadata) must be linked to the Fastly service, and allow
+  the redirects that this needs.
+- A document that can't be read, or isn't the one in the catalog, is an error, and not `unknown`.
+
 ## 7. Module index
 
 The history needs to know which modules each release provides, with their versions, and whether
@@ -439,9 +461,10 @@ Alternatives considered:
 | Situation | Answer |
 |---|---|
 | MetaCPAN is needed, and fails, times out, or answers something unexpected or more than 1 MiB | 502 |
+| The metadata document of a `LOCAL` release can't be read, or has the wrong SHA-256 | 502, for release documents only |
 | The chosen `LOCAL` release was withdrawn | 410 |
 | The catalog is required and unavailable, for any `LOCAL` release, or it doesn't match the manifest | 503 |
-| Legacy mode, and the active `LOCAL` release isn't the answer | 503 |
+| Legacy mode, and the active `LOCAL` release isn't the answer, or by name, no release in the manifest is | 503 |
 | There is no module index, and neither the active `LOCAL` release nor the catalog alone gives the answer | 503, and the log says why. MetaCPAN isn't asked. |
 | MetaCPAN's search has more distributions than fit in one answer | 502 |
 | A search that isn't one of those for `perl`, or `perl` is covered | 501, and 400 if it isn't JSON |
